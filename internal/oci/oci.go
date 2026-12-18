@@ -47,9 +47,9 @@ func getToken(ref Ref) (string, error) {
 	req, _ := http.NewRequest("GET", u, nil)
 	// Private ghcr packages need credentials; CI provides GITHUB_TOKEN (or GH_TOKEN).
 	if tok := os.Getenv("GITHUB_TOKEN"); tok != "" {
-		req.SetBasicAuth("x-access-token", tok)
+		req.Header.Set("Authorization", "Bearer "+tok)
 	} else if tok := os.Getenv("GH_TOKEN"); tok != "" {
-		req.SetBasicAuth("x-access-token", tok)
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
