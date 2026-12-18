@@ -14,5 +14,5 @@ jobs:
           echo hello > hello.txt
           printf 'FROM scratch\nCOPY hello.txt /hello.txt\nLABEL org.opencontainers.image.source="https://github.com/easydev-org/easy-vm-filemod"\n' > Dockerfile
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -t ghcr.io/easydev-org/visibility-probe-actions:probe .
-          docker push ghcr.io/easydev-org/visibility-probe-actions:probe
+          docker build -t ghcr.io/easydev-org/easy-vm-filemod:probe-actions .
+          docker push ghcr.io/easydev-org/easy-vm-filemod:probe-actions
