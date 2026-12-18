@@ -1,0 +1,77 @@
+name: publish-disks
+
+# Publish the 7 FileOS appliance disks (ghcr.io/easydev-org/easy-vm-filemod:disk-<os>)
+# from the GitHub Release assets. Must run from Actions with GITHUB_TOKEN so the GHCR
+# package stays linked to this public repository and public (there is no API to change
+# visibility of an org package after creation).
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "release tag holding the .raw.zst assets"
+        required: false
+        default: "disks-v1"
+      only:
+        description: "single OS (empty = all seven)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install crane
+        run: |
+          set -eu
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ inputs.release || 'disks-v1' }}
+        run: |
+          set -eu
+          mkdir -p assets
+          gh release download "$REL" -R "${{ github.repository }}" -D assets
+          ls -la assets
+      - name: Push OCI artifacts to ghcr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -eu
+          echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
+          declare -A FILES=(
+            [linux]=linux_rust.zst
+            [netbsd]=netbsd_rust.zst
+            [openbsd]=openbsd_rust.zst
+            [freebsd]=freebsd_rust.zst
+            [dragonfly]=dragonfly_rust.zst
+            [illumos]=illumos_rust.zst
+            [solaris]=solaris_final.zst
+          )
+          declare -A TITLES=(
+            [linux]=FileOS-1.0-linux-amd64
+            [netbsd]=FileOS-1.0-netbsd-amd64
+            [openbsd]=FileOS-1.0-openbsd-amd64
+            [freebsd]=FileOS-1.0-freebsd-amd64
+            [dragonfly]=FileOS-1.0-dragonfly-amd64
+            [illumos]=FileOS-1.0-illumos-amd64
+            [solaris]=FileOS-1.0-solaris-amd64
+          )
+          for os in linux netbsd openbsd freebsd dragonfly illumos solaris; do
+            if [ -n "$ONLY" ] && [ "$os" != "$ONLY" ]; then continue; fi
+            echo "=== $os ==="
+            python3 scripts/build-oci.py "assets/${FILES[$os]}" "${TITLES[$os]}" "/tmp/oci-$os"
+            crane push "/tmp/oci-$os" "ghcr.io/${{ github.repository }}:disk-$os"
+          done
