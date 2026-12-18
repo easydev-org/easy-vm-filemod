@@ -1,0 +1,142 @@
+name: e2e
+
+# End-to-end validation of the 7 FileOS appliance disks published as
+# ghcr.io/easydev-org/easy-vm-filemod:disk-<os>:
+#   boot the appliance under KVM (q35 + OVMF, 1C/2G), hot-plug a fresh target disk over QMP,
+#   mkfs + mount + write + read it with the appliance's own native tools.
+#
+# CPU profiles (all <= x86-64-v3, no AVX-512):
+#   quick = vendor-neutral qemu64 (regression default on workflow_dispatch)
+#   intel = Skylake-Client-v4
+#   amd   = EPYC-Rome-v3
+# A push to main runs all three profiles; manual dispatch defaults to quick.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "single OS (empty = all seven)"
+        required: false
+        default: ""
+      profile:
+        description: "quick | intel | amd | all"
+        required: false
+        default: "quick"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          OS_FILTER: ${{ inputs.os }}
+          PROFILE: ${{ github.event_name == 'push' && 'all' || github.event_name == 'pull_request' && 'quick' || inputs.profile || 'quick' }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import os, json
+          osf = (os.environ.get("OS_FILTER") or "").strip()
+          prof = (os.environ.get("PROFILE") or "quick").strip() or "quick"
+          CPUs = {"quick": "qemu64", "intel": "Skylake-Client-v4", "amd": "EPYC-Rome-v3"}
+          profs = ["quick", "intel", "amd"] if prof == "all" else [prof]
+          for p in profs:
+              if p not in CPUs:
+                  raise SystemExit("unknown profile: %s" % p)
+          # (os, filesystems to exercise)
+          OSS = [
+              ("linux", ["ext4", "xfs", "btrfs", "vfat"]),
+              ("netbsd", ["ffs"]),
+              ("openbsd", ["ffs2"]),
+              ("freebsd", ["ufs2"]),
+              ("dragonfly", ["hammer2"]),
+              ("illumos", ["illumos-ufs", "illumos-zfs"]),
+              ("solaris", ["solaris-ufs", "solaris-zfs"]),
+          ]
+          if osf:
+              OSS = [o for o in OSS if o[0] == osf]
+              if not OSS:
+                  raise SystemExit("unknown os: %s" % osf)
+          inc = []
+          for p in profs:
+              for osname, fss in OSS:
+                  inc.append({"os": osname, "fss": " ".join(fss), "profile": p, "cpu": CPUs[p]})
+          print(json.dumps({"include": inc}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          echo "matrix: $M"
+
+  e2e:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 21
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat
+
+      - name: Require KVM
+        run: |
+          set -eu
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+
+      - name: Build vmfilemod
+        run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
+
+      - name: Pull ${{ matrix.os }} appliance from ghcr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p /tmp/cache
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
+          ls -la /tmp/cache
+
+      - name: Edit target disk with ${{ matrix.os }} [${{ matrix.profile }}]
+        env:
+          OSNAME: ${{ matrix.os }}
+          FSS: ${{ matrix.fss }}
+          CPU: ${{ matrix.cpu }}
+          PROFILE: ${{ matrix.profile }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          for fs in $FSS; do
+            echo "=== $OSNAME / $fs (cpu=$CPU profile=$PROFILE) ==="
+            rm -rf /tmp/w-$fs /tmp/t-$fs.raw /tmp/in-$fs /tmp/out-$fs
+            truncate -s 512M /tmp/t-$fs.raw
+            echo "e2e-$OSNAME-$fs-$(date +%s%N)" > /tmp/in-$fs
+            /tmp/vmfilemod edit \
+              --fs "$fs" \
+              --source /tmp/t-$fs.raw --source-format raw \
+              --appliance "/tmp/cache/disk-$OSNAME.raw" \
+              --work /tmp/w-$fs \
+              --cpu "$CPU" \
+              --mkfs --mount \
+              --put /tmp/in-$fs:/who \
+              --get /who:/tmp/out-$fs \
+              --ls /
+            got=$(cat /tmp/out-$fs)
+            want=$(cat /tmp/in-$fs)
+            test "$got" = "$want" || { echo "::error::mismatch: got '$got' want '$want'"; exit 1; }
+            echo "PASS $OSNAME/$fs"
+          done
