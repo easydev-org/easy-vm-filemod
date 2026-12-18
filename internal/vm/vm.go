@@ -62,6 +62,12 @@ type Config struct {
 	AgentPort   int
 	BootTimeout time.Duration
 	Quiet       bool
+	// Mode selects the reverse-channel transport:
+	//   "unix" (default): host listens on a per-instance Unix socket; QEMU's user-net guestfwd at
+	//           10.0.2.2:47590 connects to it. No fixed host TCP port -> many appliances can run in
+	//           parallel on one host. Requires a `socat` (or equivalent) helper on the host.
+	//   "tcp":  host listens on 127.0.0.1:47590 (one appliance per host; no helper required).
+	AgentMode string
 }
 
 // VM is a running appliance.
@@ -154,11 +160,39 @@ func Start(cfg Config) (*VM, error) {
 	console := filepath.Join(cfg.WorkDir, "console.log")
 	_ = os.Remove(console)
 
-	rev, err := agent.Listen(cfg.AgentPort, "")
-	if err != nil {
-		return nil, err
+	mode := cfg.AgentMode
+	if mode == "" {
+		mode = "unix"
+	}
+	var rev *agent.Server
+	var guestfwd string
+	if mode == "unix" {
+		sock := filepath.Join(cfg.WorkDir, "agent.sock")
+		rev, err = agent.ListenUnix(sock, "")
+		if err != nil {
+			return nil, err
+		}
+		// QEMU's user-net forwards guest->10.0.2.2:47590 to our unix socket by spawning a helper that
+		// bridges stdio <-> socket. Traffic is the agent's reverse TCP connection.
+		helper := os.Getenv("VMFILEMOD_GUESTFWD_HELPER")
+		if helper == "" {
+			helper = "socat - UNIX-CONNECT:" + sock
+		}
+		guestfwd = ",guestfwd=tcp:10.0.2.2:" + fmt.Sprint(cfg.AgentPort) + "-cmd:" + helper
+	} else {
+		rev, err = agent.Listen(cfg.AgentPort, "")
+		if err != nil {
+			return nil, err
+		}
 	}
 
+	// unix mode: guestfwd intercepts the guest's dial to 10.0.2.2:47590 and bridges it to our
+	// per-instance unix socket. QEMU rejects a guestfwd rule whose IP equals the slirp host alias
+	// (default 10.0.2.2), so move the host alias to 10.0.2.1.
+	netdev := "user,id=agentnet,net=10.0.2.0/24,host=10.0.2.1"
+	if mode != "unix" {
+		netdev = fmt.Sprintf("user,id=agentnet,hostfwd=tcp:127.0.0.1:0-:%d", cfg.AgentPort)
+	}
 	args := []string{
 		"-machine", "q35,accel=" + cfg.Accel + ",vmport=off",
 		"-cpu", cfg.CPU,
@@ -169,15 +203,20 @@ func Start(cfg Config) (*VM, error) {
 		"-qmp", "unix:" + qmpPath + ",server=on,wait=off",
 		"-drive", "if=pflash,format=raw,readonly=on,file=" + cfg.OVMFCode,
 		"-drive", "if=pflash,format=raw,file=" + vars,
-		"-drive", "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl",
+		// snapshot=on: each VM gets a private writable qcow2 overlay on top of the shared read-only
+		// appliance raw, so several appliance instances can share one cached image concurrently.
+		"-drive", "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl,snapshot=on",
 		"-device", "virtio-blk-pci,drive=appl,bootindex=0",
 		// hostfwd kept for legacy HTTP agents; the reverse agent dials 10.0.2.2:47590 directly.
-		"-netdev", fmt.Sprintf("user,id=agentnet,hostfwd=tcp:127.0.0.1:0-:%d", cfg.AgentPort),
+		"-netdev", netdev + guestfwd,
 		"-device", prof.NIC + ",netdev=agentnet",
 		"-device", prof.UsbCtrl + ",id=" + strings.TrimSuffix(prof.UsbBus, ".0"),
 	}
 	v := &VM{cfg: cfg, prof: prof, work: cfg.WorkDir, rev: rev, console: console}
 	v.cmd = exec.Command("qemu-system-x86_64", args...)
+	if qf, err := os.Create(filepath.Join(cfg.WorkDir, "qemu.log")); err == nil {
+		v.cmd.Stdout, v.cmd.Stderr = qf, qf
+	}
 	if err := v.cmd.Start(); err != nil {
 		rev.Close()
 		return nil, fmt.Errorf("start qemu: %w", err)

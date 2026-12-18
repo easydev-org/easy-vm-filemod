@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -450,7 +451,8 @@ func (c *Client) Shutdown() {
 
 // ---- reverse server ------------------------------------------------------------------
 
-// Server listens on 127.0.0.1:<port> for the guest agent's reverse connection.
+// Server accepts the guest agent's reverse connection. It can listen on a per-instance Unix socket
+// (recommended: no host-wide fixed port, many appliances can run at once) or on 127.0.0.1:<port>.
 type Server struct {
 	ln      net.Listener
 	mu      sync.Mutex
@@ -459,17 +461,32 @@ type Server struct {
 	closed  chan struct{}
 	auth    string
 	onAgent chan *Client
+	addr    string
 }
 
-// Listen starts the reverse-channel listener.
+// Listen starts the reverse-channel listener on 127.0.0.1:<port>.
 func Listen(port int, auth string) (*Server, error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, fmt.Errorf("cannot bind 127.0.0.1:%d for agent reverse channel: %w", port, err)
 	}
-	s := &Server{ln: ln, closed: make(chan struct{}), auth: auth, onAgent: make(chan *Client, 1)}
+	return newServer(ln, auth), nil
+}
+
+// ListenUnix starts the reverse-channel listener on a Unix socket path (one per appliance instance).
+func ListenUnix(path string, auth string) (*Server, error) {
+	_ = osRemove(path)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot bind unix socket %s for agent reverse channel: %w", path, err)
+	}
+	return newServer(ln, auth), nil
+}
+
+func newServer(ln net.Listener, auth string) *Server {
+	s := &Server{ln: ln, closed: make(chan struct{}), auth: auth, onAgent: make(chan *Client, 1), addr: ln.Addr().String()}
 	go s.acceptLoop()
-	return s, nil
+	return s
 }
 
 func (s *Server) acceptLoop() {
@@ -518,7 +535,7 @@ func (s *Server) WaitClient(timeout time.Duration) (*Client, error) {
 			}
 		case <-time.After(500 * time.Millisecond):
 		case <-deadline:
-			return nil, fmt.Errorf("agent never answered on :%d", s.ln.Addr().(*net.TCPAddr).Port)
+			return nil, fmt.Errorf("agent never answered on %s", s.addr)
 		case <-s.closed:
 			return nil, errors.New("server closed")
 		}
@@ -542,5 +559,7 @@ func (s *Server) Close() {
 }
 
 // unused guard so binary import stays when build tags trim
+func osRemove(p string) error { return os.Remove(p) }
+
 var _ = binary.LittleEndian
 var _ = exec.Command
