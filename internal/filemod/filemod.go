@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/easydev-org/easy-vm-filemod/internal/agent"
 	"github.com/easydev-org/easy-vm-filemod/internal/vm"
 )
 
@@ -127,13 +128,16 @@ func (e *Editor) Open(source, format string) error {
 			return err
 		}
 	}
+	// Record the disk list BEFORE hot-plugging: the guest can enumerate the new device within
+	// milliseconds, so taking the baseline after Attach() races and hides the target.
+	baseline := e.diskSet()
 	a, err := e.VM.Attach(source, format)
 	if err != nil {
 		return err
 	}
 	e.att = a
 	e.seq++
-	dev, err := e.discoverDevice()
+	dev, err := e.discoverDevice(baseline)
 	if err != nil {
 		_ = a.Detach()
 		e.att = nil
@@ -158,6 +162,17 @@ func (e *Editor) Close() {
 	}
 }
 
+// agent returns the appliance's current agent client (the guest agent reconnects after a link
+// bounce, so always use the server's latest connection).
+func (e *Editor) agent() *agent.Client {
+	if e.VM != nil {
+		if cl := e.VM.Agent(); cl != nil {
+			return cl
+		}
+	}
+	return nil
+}
+
 // Run executes a shell line in the appliance.
 func (e *Editor) Run(line string, timeout time.Duration) (int, string, error) {
 	return e.VM.Exec(line, timeout)
@@ -172,13 +187,13 @@ var devRe = regexp.MustCompile(`^(/dev/(?:rdsk/)?(?:sd|da|vd|ld|c)[a-zA-Z0-9]+)`
 
 // discoverDevice finds the newly hot-plugged disk. It records the baseline disk list before attach,
 // so the target is always "the new one".
-func (e *Editor) discoverDevice() (string, error) {
-	baseline := e.diskSet()
+func (e *Editor) discoverDevice(baseline map[string]bool) (string, error) {
 	deadline := time.Now().Add(90 * time.Second)
 	first := true
 	for time.Now().Before(deadline) {
 		if !first && (e.FS.OS == "illumos" || e.FS.OS == "solaris") {
-			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm -C 2>/dev/null; /usr/sbin/devfsadm 2>/dev/null; true", 60*time.Second)
+			// `devfsadm` creates the nodes; `-C` (clean) can hang while a USB disk is attached.
+			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm 2>/dev/null; true", 90*time.Second)
 		}
 		first = false
 		now := e.diskSet()
@@ -201,12 +216,24 @@ func (e *Editor) diskSet() map[string]bool {
 		cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
 	case "netbsd", "openbsd":
 		cmd = "sysctl -n hw.disknames 2>/dev/null"
-	case "freebsd", "dragonfly":
+	case "freebsd":
 		cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
+	case "dragonfly":
+		// `ls` in the slim DragonFly appliance is a broken ncurses-linked binary; use the shell's
+		// own glob expansion instead.
+		cmd = "echo /dev/da[0-9]*"
 	case "illumos", "solaris":
-		cmd = "ls /dev/rdsk 2>/dev/null"
+		// /dev/rdsk in the slim images carries STALE cXtYdZ symlinks from build time (e.g. a
+		// leftover c5t0d0 pointing at a storage@1 that no longer exists). A name-only baseline
+		// would then mask the newly hot-plugged disk that reuses the same cXtYdZ name.
+		// `ls -lL` dereferences: only names whose device node actually exists are listed as
+		// block devices (dangling stale links print nothing and go to stderr).
+		cmd = "ls -lL /dev/dsk/c*t*d*s2 2>/dev/null | awk '{print $NF}'"
 	}
-	_, o, _ := e.VM.Exec(cmd, 60*time.Second)
+	rc, o, err := e.VM.Exec(cmd, 60*time.Second)
+	if os.Getenv("VMFILEMOD_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "vmfilemod: diskSet(%s) cmd=%q rc=%d err=%v out=%q\n", e.FS.OS, cmd, rc, err, o)
+	}
 	switch e.FS.OS {
 	case "netbsd", "openbsd":
 		for _, part := range regexp.MustCompile(`[,\s]+`).Split(o, -1) {
@@ -216,16 +243,20 @@ func (e *Editor) diskSet() map[string]bool {
 			}
 		}
 	case "freebsd", "dragonfly":
-		for _, ln := range strings.Split(o, "\n") {
-			nm := strings.TrimSpace(ln)
-			if strings.HasPrefix(nm, "/dev/da") {
+		// freebsd: `ls -1` gives one per line; dragonfly: shell glob gives one space-separated line.
+		for _, nm := range strings.Fields(o) {
+			if strings.HasPrefix(nm, "/dev/da") && !strings.Contains(nm, "*") {
 				out[strings.TrimPrefix(nm, "/dev/")] = true
 			}
 		}
 	case "illumos", "solaris":
-		re := regexp.MustCompile(`^c[0-9]+(?:t[0-9]+)?d[0-9]+$`)
+		// Each line is a path like /dev/dsk/c5t0d0s2 (only real block devices; stale links are
+		// dropped by ls -L above). Require the cXtYdZ form.
+		re := regexp.MustCompile(`^c[0-9]+t[0-9]+d[0-9]+$`)
 		for _, ln := range strings.Split(o, "\n") {
-			nm := regexp.MustCompile(`[sp][0-9]+$`).ReplaceAllString(strings.TrimSpace(ln), "")
+			nm := strings.TrimSpace(ln)
+			nm = strings.TrimPrefix(nm, "/dev/dsk/")
+			nm = regexp.MustCompile(`s[0-9]+$`).ReplaceAllString(nm, "")
 			if re.MatchString(nm) {
 				out[nm] = true
 			}
@@ -263,6 +294,15 @@ func (e *Editor) DeviceForMount() string {
 			// UFS can mount the whole slice; if a GPT/label partition exists the caller supplies --partition
 			return d
 		}
+	case "illumos", "solaris":
+		// mount(8) wants the block-device slice node (/dev/dsk/cXtYdZs2), not the whole-disk
+		// raw node (/dev/rdsk/cXtYdZ) that mkfs/discovery use.
+		base := strings.TrimPrefix(strings.TrimPrefix(d, "/dev/rdsk/"), "/dev/dsk/")
+		base = strings.TrimPrefix(strings.TrimPrefix(base, "/dev/"), "/dev/")
+		if !regexp.MustCompile(`[sp][0-9]+$`).MatchString(base) {
+			base += "s2"
+		}
+		return "/dev/dsk/" + base
 	}
 	return d
 }
@@ -349,7 +389,9 @@ func (e *Editor) Mkfs(label, extra string) error {
 		cmd = fmt.Sprintf("newfs%s /dev/rdsk/%s%s", lab, base, x)
 	case "illumos-zfs", "solaris-zfs":
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
-		cmd = fmt.Sprintf("zpool create -f%s tank %s%s", lab, base, x)
+		// The slim appliances carry a stale pool named "tank" in their ZFS cache from build
+		// time; destroy/clear it before creating the target pool.
+		cmd = fmt.Sprintf("zpool destroy -f tank 2>/dev/null; zpool labelclear -f /dev/rdsk/%s 2>/dev/null; zpool create -f%s tank %s%s", base, lab, base, x)
 	default:
 		return fmt.Errorf("no mkfs for %s", e.FS.Name)
 	}
@@ -368,6 +410,15 @@ func (e *Editor) Mount(partDevice, subvol string) error {
 	}
 	if e.FS.Name == "btrfs" {
 		return e.mountBtrfs(dev, subvol)
+	}
+	if e.FS.Name == "hammer2" {
+		// HAMMER2 volumes are not UFS; mount(8) must be told the filesystem type explicitly.
+		if _, err := e.Must(fmt.Sprintf("mount -t hammer2 %s %s", dev, e.MountPt), time.Minute); err != nil {
+			return err
+		}
+		e.Mounted = true
+		e.subvol = subvol
+		return nil
 	}
 	if e.FS.OS == "openbsd" && strings.HasPrefix(dev, "/dev/sd") {
 		base := strings.TrimPrefix(dev, "/dev/")
@@ -418,6 +469,13 @@ func (e *Editor) Umount() error {
 	if !e.Mounted {
 		return nil
 	}
+	// ZFS datasets are unmounted/exported by pool, not by mountpoint; a plain umount of /mnt fails
+	// with "not in mnttab" when the pool was only imported without mounting (or already exported).
+	if e.FS.Name == "illumos-zfs" || e.FS.Name == "solaris-zfs" {
+		_, _, _ = e.VM.Exec("zfs unmount -f /mnt 2>/dev/null; umount /mnt 2>/dev/null; true", time.Minute)
+		e.Mounted = false
+		return nil
+	}
 	_, err := e.Must("sync; umount "+e.MountPt, time.Minute)
 	e.Mounted = false
 	return err
@@ -432,12 +490,12 @@ func (e *Editor) targetPath(p string) string {
 
 // Ls lists a directory inside the mounted target.
 func (e *Editor) Ls(path string) ([]string, error) {
-	return e.VM.Agent().List(e.targetPath(path))
+	return e.agent().List(e.targetPath(path))
 }
 
 // Read reads a file from the mounted target.
 func (e *Editor) Read(path string) ([]byte, error) {
-	return e.VM.Agent().ReadFile(e.targetPath(path))
+	return e.agent().ReadFile(e.targetPath(path))
 }
 
 // Write writes a file into the mounted target (creating parent dirs).
@@ -447,7 +505,7 @@ func (e *Editor) Write(path string, data []byte, mode uint32) error {
 	if _, err := e.Must("mkdir -p "+shellQuote(parent), time.Minute); err != nil {
 		return err
 	}
-	if err := e.VM.Agent().WriteFile(full, data, mode); err != nil {
+	if err := e.agent().WriteFile(full, data, mode); err != nil {
 		return err
 	}
 	if mode != 0 {

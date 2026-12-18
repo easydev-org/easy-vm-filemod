@@ -289,8 +289,13 @@ func (c *Client) roundtrip(opField int, body []byte, timeout time.Duration) ([]k
 
 // Ping returns true when the agent answers.
 func (c *Client) Ping() bool {
+	return c.PingErr() == nil
+}
+
+// PingErr pings the agent and returns the error, if any.
+func (c *Client) PingErr() error {
 	_, err := c.roundtrip(reqPing, nil, 5*time.Second)
-	return err == nil
+	return err
 }
 
 // Info describes the guest agent.
@@ -503,6 +508,9 @@ func (s *Server) acceptLoop() {
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
+		if os.Getenv("VMFILEMOD_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "vmfilemod: agent accepted on %s\n", s.addr)
+		}
 		cl := NewClient(c, s.auth)
 		s.mu.Lock()
 		old := s.conn
@@ -525,8 +533,12 @@ func (s *Server) WaitClient(timeout time.Duration) (*Client, error) {
 		s.mu.Lock()
 		cl := s.client
 		s.mu.Unlock()
-		if cl != nil && cl.Ping() {
-			return cl, nil
+		if cl != nil {
+			if err := cl.PingErr(); err == nil {
+				return cl, nil
+			} else if os.Getenv("VMFILEMOD_DEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "vmfilemod: agent ping failed: %v\n", err)
+			}
 		}
 		select {
 		case cl := <-s.onAgent:
@@ -540,6 +552,14 @@ func (s *Server) WaitClient(timeout time.Duration) (*Client, error) {
 			return nil, errors.New("server closed")
 		}
 	}
+}
+
+// Current returns the most recently accepted agent connection (the guest agent reconnects when its
+// link bounces, so callers must not cache an older *Client forever).
+func (s *Server) Current() *Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client
 }
 
 // Close stops listening and drops the connection.

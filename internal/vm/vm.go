@@ -39,8 +39,10 @@ var Profiles = map[string]Profile{
 	"freebsd":   {OS: "freebsd", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "virtio-net-pci"},
 	"dragonfly": {OS: "dragonfly", UsbCtrl: "usb-ehci", UsbBus: "ehci.0", NIC: "virtio-net-pci"},
 	"illumos":   {OS: "illumos", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "virtio-net-pci"},
-	// Solaris 11.4: vtionet does not attach to virtio-net-pci (no network -> agent never dials out),
-	// and its xHCI driver does not enumerate QEMU USB3 disks -> e1000 + EHCI.
+	// Solaris 11.4: vtionet does not attach to virtio-net-pci (no network -> agent never dials out)
+	// -> e1000. QEMU's xHCI does not enumerate a runtime-hotplugged usb-storage device on Solaris
+	// 11.4 (no PCI function appears at all), but EHCI (USB2) does: storage@1 -> scsa2usb ->
+	// /dev/rdsk/cXtYdZ after devfsadm. So Solaris uses usb-ehci.
 	"solaris": {OS: "solaris", UsbCtrl: "usb-ehci", UsbBus: "ehci.0", NIC: "e1000"},
 }
 
@@ -191,7 +193,9 @@ func Start(cfg Config) (*VM, error) {
 	// (default 10.0.2.2), so move the host alias to 10.0.2.1.
 	netdev := "user,id=agentnet,net=10.0.2.0/24,host=10.0.2.1"
 	if mode != "unix" {
-		netdev = fmt.Sprintf("user,id=agentnet,hostfwd=tcp:127.0.0.1:0-:%d", cfg.AgentPort)
+		// tcp mode: keep the default slirp host alias 10.0.2.2 (the guest dials 10.0.2.2:<port>,
+		// which slirp maps to host loopback at the same port; no hostfwd rule needed).
+		netdev = "user,id=agentnet"
 	}
 	args := []string{
 		"-machine", "q35,accel=" + cfg.Accel + ",vmport=off",
@@ -256,12 +260,33 @@ func (v *VM) ConsoleTail(n int) string {
 
 // Exec runs a shell command in the guest.
 func (v *VM) Exec(line string, timeout time.Duration) (int, string, error) {
-	return v.agent.Exec(line, timeout)
+	if os.Getenv("VMFILEMOD_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "vmfilemod: exec %q (timeout %s)\n", line[:min(len(line), 60)], timeout)
+	}
+	defer func(t0 time.Time) {
+		if os.Getenv("VMFILEMOD_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "vmfilemod: exec done in %s\n", time.Since(t0))
+		}
+	}(time.Now())
+	cl := v.agent
+	if v.rev != nil {
+		if cur := v.rev.Current(); cur != nil {
+			cl = cur
+		}
+	}
+	return cl.Exec(line, timeout)
 }
 
 // MustExec runs a shell command in the guest and errors on non-zero exit.
 func (v *VM) MustExec(line string, timeout time.Duration) (string, error) {
-	return v.agent.Must(line, timeout)
+	code, out, err := v.Exec(line, timeout)
+	if err != nil {
+		return out, err
+	}
+	if code != 0 {
+		return out, fmt.Errorf("command failed (%d): %s", code, out)
+	}
+	return out, nil
 }
 
 // Attach hot-plugs a disk image into the running VM as USB mass storage and returns a handle.
@@ -313,9 +338,14 @@ func (v *VM) Stop() {
 	if v.cmd != nil && v.cmd.Process != nil {
 		done := make(chan struct{})
 		go func() { _ = v.cmd.Wait(); close(done) }()
+		// Solaris/illumos clean shutdown takes 30-60s; give it time so the disk is not left dirty.
+		waitShutdown := 20 * time.Second
+		if v.prof.OS == "solaris" || v.prof.OS == "illumos" {
+			waitShutdown = 90 * time.Second
+		}
 		select {
 		case <-done:
-		case <-time.After(20 * time.Second):
+		case <-time.After(waitShutdown):
 			if v.qmp != nil {
 				_, _ = v.qmp.Execute("quit", nil)
 			}
