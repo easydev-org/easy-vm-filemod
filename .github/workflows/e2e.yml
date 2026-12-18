@@ -104,6 +104,8 @@ jobs:
       - name: Pull ${{ matrix.os }} appliance from ghcr
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
         run: |
           set -eu
           mkdir -p /tmp/cache
