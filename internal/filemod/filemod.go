@@ -1,0 +1,545 @@
+// Package filemod implements the host-side libguestfs-style API: boot a FileOS appliance VM, hot-plug
+// a target disk image over QMP (USB mass storage), and create/mount/read/write/chroot inside it using
+// the appliance's own native filesystem tools.
+package filemod
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/easydev-org/easy-vm-filemod/internal/vm"
+)
+
+// FS describes how a target filesystem is made and mounted by an appliance OS.
+type FS struct {
+	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, illumos-ufs, illumos-zfs, solaris-ufs, solaris-zfs
+	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, solaris
+	Partition bool   // mount a disklabel/partition 'a' node rather than the whole disk
+}
+
+// Supported maps filesystem names to the appliance OS and mkfs/mount rules.
+var Supported = map[string]FS{
+	"ext4":          {Name: "ext4", OS: "linux"},
+	"xfs":           {Name: "xfs", OS: "linux"},
+	"btrfs":         {Name: "btrfs", OS: "linux"},
+	"vfat":          {Name: "vfat", OS: "linux"},
+	"fat":           {Name: "vfat", OS: "linux"},
+	"msdos":         {Name: "vfat", OS: "linux"},
+	"ffs":           {Name: "ffs", OS: "netbsd", Partition: true},
+	"ffs2":          {Name: "ffs", OS: "openbsd", Partition: true},
+	"ufs":           {Name: "ufs", OS: "freebsd"},
+	"ufs2":          {Name: "ufs2", OS: "freebsd"},
+	"hammer2":       {Name: "hammer2", OS: "dragonfly"},
+	"dragonfly-ufs": {Name: "dragonfly-ufs", OS: "dragonfly"},
+	"illumos-ufs":   {Name: "illumos-ufs", OS: "illumos"},
+	"illumos-zfs":   {Name: "illumos-zfs", OS: "illumos"},
+	"solaris-ufs":   {Name: "solaris-ufs", OS: "solaris"},
+	"solaris-zfs":   {Name: "solaris-zfs", OS: "solaris"},
+}
+
+// Editor drives one appliance VM and an attached target disk.
+type Editor struct {
+	Config  vm.Config
+	FS      FS
+	VM      *vm.VM
+	Device  string // whole-disk device path inside the guest (e.g. /dev/sda, /dev/da0, /dev/rdsk/c2t0d0)
+	Mounted bool
+	MountPt string
+	subvol  string
+	att     *vm.Attached
+	seq     int
+}
+
+// New constructs an Editor for a filesystem name (see Supported).
+func New(fsName string, cfg vm.Config) (*Editor, error) {
+	fs, ok := Supported[strings.ToLower(fsName)]
+	if !ok {
+		return nil, fmt.Errorf("unsupported fs %q; known: %s", fsName, knownFS())
+	}
+	cfg.OS = fs.OS
+	if cfg.WorkDir == "" {
+		d, err := os.MkdirTemp("", "vmfilemod-")
+		if err != nil {
+			return nil, err
+		}
+		cfg.WorkDir = d
+	}
+	if cfg.Appliance == "" {
+		// default cache location: $VMFILEMOD_CACHE or /var/cache/easy-vm-filemod
+		cache := os.Getenv("VMFILEMOD_CACHE")
+		if cache == "" {
+			cache = "/var/cache/easy-vm-filemod"
+		}
+		cfg.Appliance = filepath.Join(cache, "disk-"+fs.OS+".raw")
+	}
+	return &Editor{Config: cfg, FS: fs, MountPt: "/mnt"}, nil
+}
+
+func knownFS() string {
+	var names []string
+	for k := range Supported {
+		names = append(names, k)
+	}
+	return strings.Join(names, ", ")
+}
+
+// Start boots the appliance VM (no target attached yet).
+func (e *Editor) Start() error {
+	v, err := vm.Start(e.Config)
+	if err != nil {
+		return err
+	}
+	e.VM = v
+	return nil
+}
+
+// Stop powers the VM off.
+func (e *Editor) Stop() {
+	if e.VM != nil {
+		e.VM.Stop()
+		e.VM = nil
+	}
+}
+
+// SetFS switches the filesystem profile (and thus the required appliance OS). Only valid before Start.
+func (e *Editor) SetFS(fsName string) error {
+	fs, ok := Supported[strings.ToLower(fsName)]
+	if !ok {
+		return fmt.Errorf("unsupported fs %q; known: %s", fsName, knownFS())
+	}
+	if e.VM != nil && fs.OS != e.FS.OS {
+		return fmt.Errorf("cannot switch fs from %s to %s without restarting the appliance", e.FS.Name, fs.Name)
+	}
+	e.FS = fs
+	e.Config.OS = fs.OS
+	return nil
+}
+
+// Open hot-plugs the target disk image into the running VM and discovers its guest device path.
+func (e *Editor) Open(source, format string) error {
+	if e.VM == nil {
+		if err := e.Start(); err != nil {
+			return err
+		}
+	}
+	a, err := e.VM.Attach(source, format)
+	if err != nil {
+		return err
+	}
+	e.att = a
+	e.seq++
+	dev, err := e.discoverDevice()
+	if err != nil {
+		_ = a.Detach()
+		e.att = nil
+		return err
+	}
+	e.Device = dev
+	return nil
+}
+
+// Close detaches the target disk (leaving the VM running for further opens).
+func (e *Editor) Close() {
+	if e.Mounted {
+		_ = e.Umount()
+	}
+	if e.att != nil {
+		if e.FS.OS == "illumos" || e.FS.OS == "solaris" {
+			_, _, _ = e.VM.Exec("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; done; true", 60*time.Second)
+		}
+		_ = e.att.Detach()
+		e.att = nil
+		e.Device = ""
+	}
+}
+
+// Run executes a shell line in the appliance.
+func (e *Editor) Run(line string, timeout time.Duration) (int, string, error) {
+	return e.VM.Exec(line, timeout)
+}
+
+// Must runs a shell line and errors on non-zero exit.
+func (e *Editor) Must(line string, timeout time.Duration) (string, error) {
+	return e.VM.MustExec(line, timeout)
+}
+
+var devRe = regexp.MustCompile(`^(/dev/(?:rdsk/)?(?:sd|da|vd|ld|c)[a-zA-Z0-9]+)`)
+
+// discoverDevice finds the newly hot-plugged disk. It records the baseline disk list before attach,
+// so the target is always "the new one".
+func (e *Editor) discoverDevice() (string, error) {
+	baseline := e.diskSet()
+	deadline := time.Now().Add(90 * time.Second)
+	first := true
+	for time.Now().Before(deadline) {
+		if !first && (e.FS.OS == "illumos" || e.FS.OS == "solaris") {
+			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm -C 2>/dev/null; /usr/sbin/devfsadm 2>/dev/null; true", 60*time.Second)
+		}
+		first = false
+		now := e.diskSet()
+		for d := range now {
+			if !baseline[d] {
+				return e.devicePath(d), nil
+			}
+		}
+		time.Sleep(1 * time.Second)
+	}
+	return "", fmt.Errorf("hot-plugged disk never appeared in the guest (os=%s)", e.FS.OS)
+}
+
+// diskSet lists candidate block device base names the guest sees.
+func (e *Editor) diskSet() map[string]bool {
+	out := map[string]bool{}
+	var cmd string
+	switch e.FS.OS {
+	case "linux":
+		cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
+	case "netbsd", "openbsd":
+		cmd = "sysctl -n hw.disknames 2>/dev/null"
+	case "freebsd", "dragonfly":
+		cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
+	case "illumos", "solaris":
+		cmd = "ls /dev/rdsk 2>/dev/null"
+	}
+	_, o, _ := e.VM.Exec(cmd, 60*time.Second)
+	switch e.FS.OS {
+	case "netbsd", "openbsd":
+		for _, part := range regexp.MustCompile(`[,\s]+`).Split(o, -1) {
+			nm := strings.Split(part, ":")[0]
+			if (strings.HasPrefix(nm, "sd") || strings.HasPrefix(nm, "ld")) && len(nm) > 2 {
+				out[nm] = true
+			}
+		}
+	case "freebsd", "dragonfly":
+		for _, ln := range strings.Split(o, "\n") {
+			nm := strings.TrimSpace(ln)
+			if strings.HasPrefix(nm, "/dev/da") {
+				out[strings.TrimPrefix(nm, "/dev/")] = true
+			}
+		}
+	case "illumos", "solaris":
+		re := regexp.MustCompile(`^c[0-9]+(?:t[0-9]+)?d[0-9]+$`)
+		for _, ln := range strings.Split(o, "\n") {
+			nm := regexp.MustCompile(`[sp][0-9]+$`).ReplaceAllString(strings.TrimSpace(ln), "")
+			if re.MatchString(nm) {
+				out[nm] = true
+			}
+		}
+	default:
+		for _, f := range strings.Fields(o) {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+func (e *Editor) devicePath(name string) string {
+	if strings.HasPrefix(name, "/dev/") {
+		return name
+	}
+	switch e.FS.OS {
+	case "illumos", "solaris":
+		return "/dev/rdsk/" + name
+	case "netbsd", "openbsd", "freebsd", "dragonfly", "linux":
+		return "/dev/" + name
+	}
+	return "/dev/" + name
+}
+
+// DeviceForMount returns the device path to pass to mount (handles disklabel 'a' for BSD FFS).
+func (e *Editor) DeviceForMount() string {
+	d := e.Device
+	switch e.FS.OS {
+	case "netbsd", "openbsd":
+		// FFS on disklabel partition 'a'
+		return d + "a"
+	case "freebsd":
+		if e.FS.Name == "ufs" || e.FS.Name == "ufs2" {
+			// UFS can mount the whole slice; if a GPT/label partition exists the caller supplies --partition
+			return d
+		}
+	}
+	return d
+}
+
+// PartitionDevices enumerates partitions on the attached disk (for --partition).
+func (e *Editor) PartitionDevices() []string {
+	switch e.FS.OS {
+	case "linux":
+		base := strings.TrimPrefix(e.Device, "/dev/")
+		_, o, _ := e.VM.Exec(fmt.Sprintf(
+			"blockdev --rereadpt %s 2>/dev/null; partprobe %s 2>/dev/null; "+
+				"for d in /sys/block/%s/%s[0-9]*/dev; do [ -e \"$d\" ] || continue; n=$(basename $(dirname \"$d\")); dev=$(cat \"$d\"); [ -e /dev/$n ] || mknod /dev/$n b ${dev%%:*} ${dev##*:}; done; "+
+				"for d in /dev/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done", e.Device, e.Device, base, base, base), 60*time.Second)
+		return strings.Fields(o)
+	case "freebsd":
+		var out []string
+		for i := 1; i <= 16; i++ {
+			p := fmt.Sprintf("%sp%d", e.Device, i)
+			if _, o, _ := e.VM.Exec("[ -e "+p+" ] && echo yes", 30*time.Second); strings.TrimSpace(o) == "yes" {
+				out = append(out, p)
+			}
+		}
+		return out
+	case "netbsd":
+		var out []string
+		for _, c := range "abcdefghijklmnop" {
+			p := e.Device + string(c)
+			if _, o, _ := e.VM.Exec("[ -e "+p+" ] && echo yes", 30*time.Second); strings.TrimSpace(o) == "yes" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// Mkfs creates the filesystem on the target device using the appliance's native tool.
+func (e *Editor) Mkfs(label, extra string) error {
+	dev := e.Device
+	if dev == "" {
+		return fmt.Errorf("no disk attached (Open first)")
+	}
+	lab := ""
+	if label != "" {
+		lab = " -L " + shellQuote(label)
+	}
+	x := ""
+	if extra != "" {
+		x = " " + extra
+	}
+	var cmd string
+	switch e.FS.Name {
+	case "ext4":
+		cmd = fmt.Sprintf("mkfs.ext4 -F%s %s%s", lab, dev, x)
+	case "xfs":
+		cmd = fmt.Sprintf("mkfs.xfs -f%s %s%s", lab, dev, x)
+	case "btrfs":
+		cmd = fmt.Sprintf("mkfs.btrfs -f%s %s%s", lab, dev, x)
+	case "vfat":
+		cmd = fmt.Sprintf("mkfs.vfat%s %s%s", lab, dev, x)
+	case "ffs":
+		if e.FS.OS == "netbsd" {
+			raw := strings.Replace(dev, "/dev/", "/dev/r", 1)
+			cmd = fmt.Sprintf("disklabel -rw %s auto 2>/dev/null || true; newfs%s %sa%s", raw, lab, raw, x)
+		} else { // openbsd
+			r := strings.Replace(dev, "/dev/sd", "/dev/rsd", 1)
+			cmd = fmt.Sprintf("disklabel -w -A %sc auto; newfs%s %sa%s", r, lab, r, x)
+		}
+	case "ufs", "ufs2":
+		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
+	case "hammer2":
+		cmd = fmt.Sprintf("newfs_hammer2%s %s%s", lab, dev, x)
+	case "dragonfly-ufs":
+		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
+	case "illumos-ufs", "solaris-ufs":
+		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
+		if !strings.Contains(base, "s") {
+			base += "s2"
+		}
+		cmd = fmt.Sprintf("newfs%s /dev/rdsk/%s%s", lab, base, x)
+	case "illumos-zfs", "solaris-zfs":
+		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
+		cmd = fmt.Sprintf("zpool create -f%s tank %s%s", lab, base, x)
+	default:
+		return fmt.Errorf("no mkfs for %s", e.FS.Name)
+	}
+	_, err := e.Must(cmd, 2*time.Hour)
+	return err
+}
+
+// Mount mounts the target filesystem at /mnt (or a given partition device / subvol).
+func (e *Editor) Mount(partDevice, subvol string) error {
+	if _, err := e.Must("mkdir -p "+e.MountPt, time.Minute); err != nil {
+		return err
+	}
+	dev := e.DeviceForMount()
+	if partDevice != "" {
+		dev = partDevice
+	}
+	if e.FS.Name == "btrfs" {
+		return e.mountBtrfs(dev, subvol)
+	}
+	if e.FS.OS == "openbsd" && strings.HasPrefix(dev, "/dev/sd") {
+		base := strings.TrimPrefix(dev, "/dev/")
+		base = strings.TrimSuffix(base, "a")
+		_, _ = e.Must(fmt.Sprintf("cd /dev && (sh MAKEDEV %s 2>/dev/null || true); (sh MAKEDEV %sa 2>/dev/null || true)", base, base), time.Minute)
+	}
+	if _, err := e.Must(fmt.Sprintf("mount %s %s", dev, e.MountPt), time.Minute); err != nil {
+		return err
+	}
+	e.Mounted = true
+	e.subvol = subvol
+	return nil
+}
+
+func (e *Editor) mountBtrfs(dev, subvol string) error {
+	top := e.MountPt + "_top"
+	if _, err := e.Must("mkdir -p "+top, time.Minute); err != nil {
+		return err
+	}
+	if _, err := e.Must(fmt.Sprintf("mount %s %s", dev, top), time.Minute); err != nil {
+		return err
+	}
+	if subvol == "" {
+		for _, name := range []string{"@", "@root", "@rootfs", "root", "ROOT"} {
+			if _, o, _ := e.VM.Exec(fmt.Sprintf("[ -d %s/%s/etc ] || [ -d %s/%s/usr ] && echo yes", top, name, top, name), 30*time.Second); strings.TrimSpace(o) == "yes" {
+				subvol = name
+				break
+			}
+		}
+	}
+	_, _ = e.Must("umount "+top, time.Minute)
+	if subvol != "" {
+		if _, err := e.Must(fmt.Sprintf("mount -o subvol=%s %s %s", subvol, dev, e.MountPt), time.Minute); err != nil {
+			return err
+		}
+	} else {
+		if _, err := e.Must(fmt.Sprintf("mount %s %s", dev, e.MountPt), time.Minute); err != nil {
+			return err
+		}
+	}
+	e.Mounted = true
+	e.subvol = subvol
+	return nil
+}
+
+// Umount unmounts the target.
+func (e *Editor) Umount() error {
+	if !e.Mounted {
+		return nil
+	}
+	_, err := e.Must("sync; umount "+e.MountPt, time.Minute)
+	e.Mounted = false
+	return err
+}
+
+func (e *Editor) targetPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimRight(e.MountPt, "/") + p
+}
+
+// Ls lists a directory inside the mounted target.
+func (e *Editor) Ls(path string) ([]string, error) {
+	return e.VM.Agent().List(e.targetPath(path))
+}
+
+// Read reads a file from the mounted target.
+func (e *Editor) Read(path string) ([]byte, error) {
+	return e.VM.Agent().ReadFile(e.targetPath(path))
+}
+
+// Write writes a file into the mounted target (creating parent dirs).
+func (e *Editor) Write(path string, data []byte, mode uint32) error {
+	full := e.targetPath(path)
+	parent := filepath.Dir(full)
+	if _, err := e.Must("mkdir -p "+shellQuote(parent), time.Minute); err != nil {
+		return err
+	}
+	if err := e.VM.Agent().WriteFile(full, data, mode); err != nil {
+		return err
+	}
+	if mode != 0 {
+		_, _ = e.Must(fmt.Sprintf("chmod %o %s", mode, shellQuote(full)), time.Minute)
+	}
+	return nil
+}
+
+// Chroot runs a shell command with the mounted target as root.
+func (e *Editor) Chroot(command string, timeout time.Duration) (int, string, error) {
+	return e.Run("chroot "+e.MountPt+" sh -c "+shellQuote(command), timeout)
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON "script" convenience for the CLI: describe an edit as a sequence of operations.
+// ---------------------------------------------------------------------------------------------
+
+// Op is one edit operation.
+type Op struct {
+	Verb  string `json:"verb"` // mkfs | mount | umount | ls | read | write | run | chroot | stat | delete
+	Path  string `json:"path,omitempty"`
+	Data  string `json:"data,omitempty"`
+	Mode  uint32 `json:"mode,omitempty"`
+	Sh    string `json:"sh,omitempty"`
+	Label string `json:"label,omitempty"`
+	Part  string `json:"partition,omitempty"`
+}
+
+// Apply executes a JSON-encoded []Op script.
+func (e *Editor) Apply(script []byte) ([]any, error) {
+	var ops []Op
+	if err := json.Unmarshal(script, &ops); err != nil {
+		return nil, err
+	}
+	var results []any
+	for _, op := range ops {
+		switch op.Verb {
+		case "mkfs":
+			if err := e.Mkfs(op.Label, ""); err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "mkfs", "ok": true})
+		case "mount":
+			if err := e.Mount(op.Part, op.Label); err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "mount", "ok": true})
+		case "umount":
+			if err := e.Umount(); err != nil {
+				return results, err
+			}
+		case "ls":
+			ls, err := e.Ls(op.Path)
+			if err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "ls", "path": op.Path, "entries": ls})
+		case "read":
+			b, err := e.Read(op.Path)
+			if err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "read", "path": op.Path, "size": len(b), "data": string(b)})
+		case "write":
+			if err := e.Write(op.Path, []byte(op.Data), op.Mode); err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "write", "path": op.Path, "bytes": len(op.Data)})
+		case "run":
+			code, out, err := e.Run(op.Sh, 2*time.Hour)
+			if err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "run", "code": code, "output": out})
+			if code != 0 {
+				return results, fmt.Errorf("run failed (%d): %s", code, out)
+			}
+		case "chroot":
+			code, out, err := e.Chroot(op.Sh, 2*time.Hour)
+			if err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "chroot", "code": code, "output": out})
+		case "delete":
+			_, err := e.Must("rm -rf "+shellQuote(e.targetPath(op.Path)), time.Minute)
+			if err != nil {
+				return results, err
+			}
+			results = append(results, map[string]any{"verb": "delete", "path": op.Path})
+		default:
+			return results, fmt.Errorf("unknown verb %q", op.Verb)
+		}
+	}
+	return results, nil
+}
