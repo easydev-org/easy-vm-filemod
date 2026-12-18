@@ -1,0 +1,18 @@
+name: probe-visibility
+on: workflow_dispatch
+permissions:
+  contents: read
+  packages: write
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: push tiny image with GITHUB_TOKEN
+        run: |
+          set -eu
+          mkdir -p /tmp/p && cd /tmp/p
+          echo hello > hello.txt
+          printf 'FROM scratch\nCOPY hello.txt /hello.txt\nLABEL org.opencontainers.image.source="https://github.com/easydev-org/easy-vm-filemod"\n' > Dockerfile
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t ghcr.io/easydev-org/visibility-probe-actions:probe .
+          docker push ghcr.io/easydev-org/visibility-probe-actions:probe
