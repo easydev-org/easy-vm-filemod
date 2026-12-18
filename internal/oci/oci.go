@@ -42,14 +42,22 @@ func ParseRef(s string) (Ref, error) {
 
 var client = &http.Client{Timeout: 30 * time.Minute}
 
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return os.Getenv(d)
+}
+
 func getToken(ref Ref) (string, error) {
 	u := fmt.Sprintf("https://%s/token?scope=repository:%s:pull&service=%s", ref.Registry, ref.Repository, ref.Registry)
 	req, _ := http.NewRequest("GET", u, nil)
 	// Private ghcr packages need credentials; CI provides GITHUB_TOKEN (or GH_TOKEN).
-	if tok := os.Getenv("GITHUB_TOKEN"); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	} else if tok := os.Getenv("GH_TOKEN"); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	// ghcr's token endpoint wants Basic auth (username, token). In Actions the username is the
+	// actor; locally fall back to "x-access-token".
+	if tok := envOr("GITHUB_TOKEN", "GH_TOKEN"); tok != "" {
+		user := envOr("GITHUB_ACTOR", "x-access-token")
+		req.SetBasicAuth(user, tok)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
