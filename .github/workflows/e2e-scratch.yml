@@ -99,17 +99,22 @@ jobs:
                 './libexec/ld.elf_so*' './usr/mdec/bootx64.efi' 2>/dev/null || true
               mkdir -p work/support/usr/lib work/support/boot work/support/usr/libexec
               for l in libc.so.12 libpthread.so.1 libgcc_s.so.1; do
-                real=$(readlink -f work/support/lib/$l 2>/dev/null || echo work/support/lib/$l)
+                real=$(readlink -f work/support/lib/$l)
                 mkdir -p work/support/usr/lib
                 cp -fL "$real" work/support/usr/lib/$l
-                if [ "$real" != "$(readlink -f work/support/lib/$l 2>/dev/null || echo work/support/lib/$l)" ] || [ -L "work/support/lib/$l" ]; then
-                  cp -fL "$real" work/support/lib/$l
+                # replace the symlink in lib/ with a plain copy (temp file + mv avoids same-file cp)
+                if [ -L "work/support/lib/$l" ]; then
+                  cp -fL "$real" "work/support/lib/$l.new"
+                  mv -f "work/support/lib/$l.new" "work/support/lib/$l"
                 fi
               done
-              real=$(readlink -f work/support/libexec/ld.elf_so 2>/dev/null || echo work/support/libexec/ld.elf_so)
+              real=$(readlink -f work/support/libexec/ld.elf_so)
               mkdir -p work/support/usr/libexec
               cp -fL "$real" work/support/usr/libexec/ld.elf_so
-              cp -fL "$real" work/support/libexec/ld.elf_so
+              if [ -L "work/support/libexec/ld.elf_so" ]; then
+                cp -fL "$real" "work/support/libexec/ld.elf_so.new"
+                mv -f "work/support/libexec/ld.elf_so.new" "work/support/libexec/ld.elf_so"
+              fi
               cp -L work/support/usr/mdec/bootx64.efi work/support/boot/bootx64.efi
               ls -la work/support/lib work/support/boot work/support/usr/lib work/support/libexec ;;
           esac
