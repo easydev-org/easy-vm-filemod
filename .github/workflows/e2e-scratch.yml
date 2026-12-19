@@ -82,7 +82,7 @@ jobs:
               curl -fsSL -o work/base.txz https://download.freebsd.org/releases/amd64/amd64/15.2-RELEASE/base.txz
               tar -xJf work/base.txz -C work/support --strip-components=0 \
                 ./lib/libc.so.7 ./lib/libthr.so.3 ./lib/libgcc_s.so.1 ./lib/libsys.so.7 \
-                ./libexec/ld-elf.so.1 ./boot/loader.efi ./boot/lua ./boot/defaults ./boot/loader.conf
+                ./libexec/ld-elf.so.1 ./boot/loader.efi ./boot/lua ./boot/defaults
               mkdir -p work/support/boot
               mv work/support/loader.efi work/support/boot/loader.efi 2>/dev/null || true
               ls -la work/support work/support/lib work/support/boot ;;
