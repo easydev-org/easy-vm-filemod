@@ -1,0 +1,210 @@
+name: fileos-rebuild
+
+# Rebuild the 7 FileOS appliance disks from scratch, on GitHub Actions:
+#
+#   kernels-v1 release (self-built kernels; Solaris uses the official image and skips the kernel)
+#     + old FileOS appliance disk (ghcr easy-vm-filemod:disk-<os>) as the native-tool builder
+#     -> fetch the mature distro rootfs -> slim -> 64 MiB ESP + 1 GiB empty disk (Solaris 3 GiB)
+#     -> import files, inject the NEW kernel + Rust easy-hypervisor-agent, install bootloader
+#     -> zstd -> ghcr easy-vm-filemod:disk-<os>
+#     -> e2e-fileos (qemu64 / Skylake-Client-v4 / EPYC-Rome-v3)
+#
+# Manual trigger, optionally for a single OS.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "single OS (empty = all seven)"
+        required: false
+        default: ""
+      publish:
+        description: "push rebuilt disks to ghcr (otherwise artifacts only)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          ONLY: ${{ inputs.os }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import json, os
+          only = (os.environ.get("ONLY") or "").strip()
+          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos", "solaris"]
+          sel = [only] if only else all_os
+          if only and only not in all_os:
+              raise SystemExit("unknown os: %s" % only)
+          print(json.dumps({"os": sel}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  rebuild:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖（qemu + OVMF + zstd + mtools + grub + e2fs + easyvm-client）
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
+            grub-efi-amd64-bin grub-common xorriso curl openssh-client
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+          [ -e /dev/kvm ] || { echo "::error::/dev/kvm 不存在"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=qemu64" >> "$GITHUB_ENV"
+
+      - name: 拉取自编内核（kernels-v1）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          mkdir -p work/kernels
+          gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
+          ls -la work/kernels
+          # map the release assets to the per-OS names the builders expect
+          case "$OS" in
+            linux)     cp work/kernels/linux-microvm-vmlinux work/kernel.elf; cp work/kernels/linux-microvm-bzImage work/kernel.bzImage ;;
+            netbsd)    cp work/kernels/netbsd-netbsd-MICROVM work/kernel ;;
+            freebsd)   cp work/kernels/freebsd-freebsd-kern.bin work/kernel ;;
+            openbsd)   cp work/kernels/openbsd-bsd work/kernel ;;
+            dragonfly) cp work/kernels/dragonfly-kernel work/kernel ;;
+            illumos)   : ;;  # disk carries the self-built r151060 unix + matching modules
+            solaris)   : ;;  # official image, no kernel rebuild
+          esac
+          ls -la work/kernel* 2>/dev/null || true
+
+      - name: 拉取旧 FileOS 盘（作为原生工具 builder）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          osname = os.environ["OS"]
+          d = pathlib.Path("work"); d.mkdir(parents=True, exist_ok=True)
+          reg = Registry("ghcr.io", "easydev-org/easy-vm-filemod", token=os.environ["GH_TOKEN"])
+          got = pathlib.Path(reg.pull("disk-%s" % osname, d / ("old-%s.raw.zst" % osname)))
+          raw = d / ("old-%s.raw" % osname)
+          with open(got, "rb") as f:
+              magic = f.read(4)
+          if magic == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(got), "-o", str(raw)], check=True)
+              got.unlink(missing_ok=True)
+          else:
+              got.rename(raw)
+          print("old disk:", raw, raw.stat().st_size)
+          PY
+
+      - name: FreeBSD toolchain（makefs，供 freebsd/netbsd 建 UFS2 根）
+        if: ${{ matrix.os == 'freebsd' || matrix.os == 'netbsd' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easy-vm-filemod
+        run: |
+          set -eu
+          python3 fileos/builder/freebsd-toolchain.py --work "$PWD/work" --pull
+
+      - name: 重建 FileOS ${{ matrix.os }} 盘（拉 rootfs → 裁剪 → 64MiB ESP + 1GiB 空盘 → 导入 → 注入内核+agent）
+        env:
+          OS: ${{ matrix.os }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, ".")
+          from fileos.builder import fileos_rebuild as R
+          osname = os.environ["OS"]
+          work = pathlib.Path("work") / osname
+          old = pathlib.Path("work") / ("old-%s.raw" % osname)
+          if osname == "linux":
+              out = R.build_linux(work, old, kernel_vmlinux=pathlib.Path("work/kernel.elf"),
+                                  kernel_bzimage=pathlib.Path("work/kernel.bzImage"))
+          elif osname == "netbsd":
+              out = R.build_netbsd(work, old, pathlib.Path("work/kernel"))
+          elif osname == "freebsd":
+              out = R.build_freebsd(work, old, pathlib.Path("work/kernel"))
+          elif osname == "openbsd":
+              out = R.build_openbsd(work, old, pathlib.Path("work/kernel"))
+          elif osname == "dragonfly":
+              out = R.build_dragonfly(work, old, pathlib.Path("work/kernel"))
+          elif osname == "illumos":
+              # The old FileOS illumos disk already carries the self-built r151060 unix AND its
+              # matching module set; replacing unix alone (without modules) breaks module loading.
+              out = R.build_illumos(work, old, None)
+          elif osname == "solaris":
+              out = R.build_solaris(work, old, None)
+          else:
+              raise SystemExit("unknown os: %s" % osname)
+          print("REBUILT:", out, out.stat().st_size)
+          PY
+
+      - name: 上传重建盘 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fileos-rebuilt-${{ matrix.os }}
+          path: work/${{ matrix.os }}/*.raw.zst
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, rebuild]
+    if: ${{ always() && !cancelled() && inputs.publish != false }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 下载重建盘
+        uses: actions/download-artifact@v4
+        with:
+          name: fileos-rebuilt-${{ matrix.os }}
+          path: dist
+      - name: 推送到 ghcr（disk-${{ matrix.os }}）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          osname = os.environ["OS"]
+          files = sorted(pathlib.Path("dist").glob("*.raw.zst"))
+          assert files, "no rebuilt disk artifact"
+          reg = Registry("ghcr.io", "easydev-org/easy-vm-filemod", token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("disk-%s" % osname, files[0])]))
+          print("pushed disk-%s" % osname, files[0].stat().st_size)
+          PY

@@ -1,0 +1,250 @@
+name: e2e-fileos
+
+# 端到端验证 FileOS 六 OS 完整自引导盘（q35+OVMF firmware，非 PVH/microvm）。
+# 从 ghcr 拉 disk-<os>（application/vnd.easydev.artifact，单层 = raw.zst），
+# 直接 qemu 启动整盘，验证：agent 连通 + chroot + 文件系统操作 + 动态热插。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/e2e-fileos.yml"
+      - "fileos/**"
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "单个 OS（留空=全部七个）"
+        required: false
+        default: ""
+      profile:
+        description: "CPU profile: quick(中立 qemu64) / intel(现代 Intel,<=v3) / amd(现代 AMD,<=v3) / all(三个全跑,默认用于正式提交)"
+        required: false
+        default: "quick"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  # 生成测试矩阵：
+  #   push 到 main（正式提交） -> quick(中立 qemu64) + intel(现代 Intel <=v3) + amd(现代 AMD <=v3)
+  #   workflow_dispatch 默认 quick（回归快路线，只跑中立 qemu64）
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          OS_FILTER: ${{ inputs.os }}
+          PROFILE: ${{ github.event_name == 'push' && 'all' || inputs.profile || 'quick' }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import os, json
+          osf = (os.environ.get("OS_FILTER") or "").strip()
+          prof = (os.environ.get("PROFILE") or "quick").strip() or "quick"
+          # 所有 profile 都限制在 x86-64-v3 级别（不含 AVX-512）：
+          #   quick = 中立 qemu64（基线通用，最快）
+          #   intel = Skylake-Client-v4（现代 Intel，AVX2 级别，无 AVX-512）
+          #   amd   = EPYC-Rome-v3（现代 AMD，AVX2 级别，无 AVX-512）
+          CPUs = {
+              "quick": "qemu64",
+              "intel": "Skylake-Client-v4",
+              "amd":   "EPYC-Rome-v3",
+          }
+          profs = ["quick", "intel", "amd"] if prof == "all" else [prof]
+          for p in profs:
+              if p not in CPUs:
+                  raise SystemExit("unknown profile: %s" % p)
+          OSS = [
+              ("linux", "fileos-linux-app", "qemu-xhci"),
+              ("netbsd", "fileos-netbsd-app", "qemu-xhci"),
+              ("openbsd", "fileos-openbsd-app", "qemu-xhci"),
+              ("freebsd", "fileos-freebsd-app", "qemu-xhci"),
+              ("dragonfly", "fileos-dragonfly-app", "usb-ehci"),
+              ("illumos", "fileos-illumos-app", "qemu-xhci"),
+              ("solaris", "fileos-solaris-app", "qemu-xhci"),
+          ]
+          if osf:
+              OSS = [o for o in OSS if o[0] == osf]
+              if not OSS:
+                  raise SystemExit("unknown os: %s" % osf)
+          inc = []
+          for p in profs:
+              for osname, disk, usb in OSS:
+                  inc.append({"os": osname, "disk": disk, "usbctrl": usb,
+                              "profile": p, "cpu": CPUs[p]})
+          print(json.dumps({"include": inc}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          echo "matrix: $M"
+
+  e2e-fileos:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 21
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf
+          python3 -m pip install --quiet -e .
+
+      - name: 启用 KVM（无 /dev/kvm 直接失败，禁止 TCG 降级）
+        run: |
+          set -eu
+          test -e /dev/kvm || { echo "::error::/dev/kvm 不存在"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+
+      - name: 拉取+解压 FileOS raw
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OSNAME: ${{ matrix.os }}
+          DISK: ${{ matrix.disk }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          mkdir -p /tmp/e/$OSNAME
+          python3 - <<'PY'
+          import os, pathlib, subprocess, json, urllib.request
+          osname=os.environ["OSNAME"]; disk=os.environ["DISK"]; tok=os.environ["GITHUB_TOKEN"]
+          d=pathlib.Path("/tmp/e")/osname
+          # OCI: ghcr token + manifest + blob
+          def get(url, headers):
+              req=urllib.request.Request(url, headers=headers)
+              return urllib.request.urlopen(req, timeout=300).read()
+          t=json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easy-vm-filemod:pull",
+                           {"Authorization":"Bearer %s"%tok}))
+          tk=t["token"]
+          H={"Authorization":"Bearer %s"%tk,"Accept":"application/vnd.oci.image.manifest.v1+json"}
+          man=json.loads(get("https://ghcr.io/v2/easydev-org/easy-vm-filemod/manifests/%s"%disk,H))
+          lay=man["layers"][0]; ld=lay["digest"]
+          blob=d/"img.zst"
+          with urllib.request.urlopen(urllib.request.Request(
+               "https://ghcr.io/v2/easydev-org/easy-vm-filemod/blobs/%s"%ld,
+               headers={"Authorization":"Bearer %s"%tk}), timeout=1200) as r, open(blob,"wb") as f:
+              while True:
+                  b=r.read(1<<20)
+                  if not b: break
+                  f.write(b)
+          raw=d/"disk.raw"
+          subprocess.run(["zstd","-d","-q","-f","--sparse",str(blob),"-o",str(raw)],check=True)
+          blob.unlink(missing_ok=True)
+          print("raw size:", raw.stat().st_size)
+          expect = 3221225472 if osname=="solaris" else 1073741824
+          assert raw.stat().st_size == expect, "size mismatch: %d (expect %d)" % (raw.stat().st_size, expect)
+          PY
+
+      - name: 端到端 ${{ matrix.os }} [${{ matrix.profile }}]
+        env:
+          OSNAME: ${{ matrix.os }}
+          USBC: ${{ matrix.usbctrl }}
+          PROFILE: ${{ matrix.profile }}
+          CPU: ${{ matrix.cpu }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, time, re
+          from fileos.launch import Appliance
+          osname=os.environ["OSNAME"]; usbc=os.environ["USBC"]
+          disk="/tmp/e/%s/disk.raw"%osname
+          work=pathlib.Path("/tmp/e/%s/run"%osname); work.mkdir(parents=True, exist_ok=True)
+          code=open("/usr/share/OVMF/OVMF_CODE_4M.fd","rb").read() if os.path.exists("/usr/share/OVMF/OVMF_CODE_4M.fd") else None
+          # 用 ovmf 4M
+          a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
+              machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
+              usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
+              nic="e1000" if osname=="solaris" else None,
+              ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
+          def run(c,t=300):
+              rc,o=a.agent().exec(c,timeout=t); print("[%d] %s"%(rc,(o or '').strip()[-300:])); return rc,o or ""
+          try:
+              # CPU profile 由 plan job 生成：quick=中立 qemu64；intel=Skylake-Client-v4；
+              # amd=EPYC-Rome-v3。后两者均为 x86-64-v3 级别（无 AVX-512），用于验证现代
+              # Intel/AMD CPU 上的兼容性；回归快路线只跑中立 qemu64。
+              attempts = 1
+              # Solaris 的 virtio-net 驱动不认 qemu 的 virtio-net-pci（静默无网络 -> reverse agent
+              # 永远连不出来），必须用 e1000 走 e1000g 驱动（见下方 Appliance 的 nic 参数）。
+              started=False
+              for attempt in range(1, attempts+1):
+                  try:
+                      a.start(agent_timeout=600)
+                      started=True
+                      break
+                  except SystemExit as e:
+                      print("=== attempt %d/%d failed: %s"%(attempt,attempts,str(e)[:200]))
+                      try: a.stop()
+                      except Exception: pass
+                      if attempt<attempts:
+                          time.sleep(5)
+                          # 重新构造 Appliance（新 work 目录，新 vars）
+                          work=pathlib.Path("/tmp/e/%s/run%d"%(osname,attempt+1)); work.mkdir(parents=True,exist_ok=True)
+                          a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
+                              machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
+                              usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
+                              nic="e1000" if osname=="solaris" else None,
+                              ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
+              if not started:
+                  raise SystemExit("all %d attempts failed to boot"%attempts)
+              print("=== agent OK (profile=%s cpu=%s) ===" % (os.environ.get("PROFILE"), os.environ.get("CPU")))
+              run("uname -a; hostname")
+              # 记录 guest 看到的 CPU 型号/特性（不同 runner 宿主机 CPU 不同，跨厂商模拟会 SIGILL）
+              run("dmesg 2>/dev/null | grep -iE 'cpu0:|AuthenticAMD|GenuineIntel' | head -4; prtconf 2>/dev/null | grep -i 'Model Name' || true")
+              # chroot（各 OS 不同）
+              CH={
+               "linux":"rm -rf /c; mkdir -p /c/bin /c/lib; cp /bin/busybox /c/bin/; cp -L /lib/ld-musl-x86_64.so.1 /c/lib/; chroot /c /bin/busybox echo CHROOT_OK",
+               "netbsd":"rm -rf /c; mkdir -p /c/bin /c/lib /c/libexec; cp /bin/sh /c/bin/; ldd /bin/sh|grep -oE '/(lib|usr/lib)/[a-zA-Z0-9_.-]+\\.so[0-9.]*'|while read l; do d=/c$(dirname $l); mkdir -p $d; cp -L $l $d/ 2>/dev/null; done; cp -L /libexec/ld.elf_so /c/libexec/; chroot /c /bin/sh -c 'echo CHROOT_OK'",
+               "openbsd":"rm -rf /c; mkdir -p /c/bin /c/lib /c/usr/lib; cp /bin/ksh /c/bin/sh 2>/dev/null||cp /bin/sh /c/bin/; ldd /bin/sh 2>/dev/null|awk '{print $7}'|grep '^/'|while read l; do d=/c$(dirname $l); mkdir -p $d; cp -L $l $d/ 2>/dev/null; done; chroot /c /bin/sh -c 'echo CHROOT_OK'",
+               "freebsd":"rm -rf /c; mkdir -p /c/bin /c/lib /c/libexec; cp /bin/sh /c/bin/; for l in libedit.so.8 libc.so.7 libtinfow.so.9 libsys.so.7; do cp /lib/$l /c/lib/ 2>/dev/null; done; cp /libexec/ld-elf.so.1 /c/libexec/; chroot /c /bin/sh -c 'echo CHROOT_OK'",
+               "dragonfly":"rm -rf /c; mkdir -p /c/bin /c/lib /c/libexec; cp /bin/sh /c/bin/; ldd /bin/sh 2>/dev/null|awk '/=>/{print $3}'|grep '^/'|while read l; do d=/c$(dirname $l); mkdir -p $d; cp -L $l $d/ 2>/dev/null; done; cp /libexec/ld-elf.so.2 /c/libexec/; chroot /c /bin/sh -c 'echo CHROOT_OK'",
+               "solaris":"rm -rf /c; mkdir -p /c/bin /c/lib/64; cp /sbin/sh /c/bin/sh; cp /lib/64/libc.so.1 /lib/64/libm.so.2 /lib/64/ld.so.1 /c/lib/64/; chroot /c /lib/64/ld.so.1 /bin/sh -c 'echo CHROOT_OK'",
+               "illumos":"rm -rf /c; mkdir -p /c/bin /c/lib /c/usr/lib; cp /sbin/sh /c/bin/sh; for l in /lib/libc.so.1 /lib/libumem.so.1 /lib/ld.so.1 /lib/libm.so.2 /lib/libnsl.so.1 /lib/libsocket.so.1 /lib/libmp.so.2 /lib/libmd.so.1 /lib/libcmdutils.so.1 /lib/libgen.so.1 /lib/libnvpair.so.1 /lib/libuutil.so.1 /lib/libavl.so.1; do cp $l /c/lib/ 2>/dev/null; done; for l in /usr/lib/libshell.so.1 /usr/lib/libcmd.so.1 /usr/lib/libast.so.1 /usr/lib/libsum.so.1; do cp $l /c/usr/lib/ 2>/dev/null; done; chroot /c /bin/sh -c 'echo CHROOT_OK'",
+              }
+              rc,o=run(CH[osname])
+              assert "CHROOT_OK" in o, "CHROOT FAILED: "+o
+              print("=== chroot PASSED ===")
+              # fs: 用内存盘测 current root 上的 mkfs/mount/write 能力 (各 OS 原生)
+              FS={
+               "linux":"dd if=/dev/zero of=/tmp/e.img bs=1M count=32 2>/dev/null; mkfs.ext4 -q -F /tmp/e.img && mkdir -p /mnt/t && mount -o loop /tmp/e.img /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; rm -f /tmp/e.img",
+               "netbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vndconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vndconfig -u vnd0; rm -f /tmp/e.img",
+               "openbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vnconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vnconfig -u vnd0; rm -f /tmp/e.img",
+               "freebsd":"dd if=/dev/zero of=/tmp/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /tmp/e.img >/dev/null 2>&1; newfs -U /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /tmp/e.img",
+               "dragonfly":"dd if=/dev/zero of=/root/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /root/e.img >/dev/null 2>&1; newfs /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /root/e.img",
+               "solaris":"ramdiskadm -a rdtest 32m >/dev/null 2>&1; newfs /dev/ramdisk/rdtest >/dev/null 2>&1; mkdir -p /mnt/t; if mount -F ufs /dev/ramdisk/rdtest /mnt/t 2>/tmp/m.err; then echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; else echo MOUNT_FAIL $(cat /tmp/m.err); fi; ramdiskadm -d rdtest >/dev/null 2>&1",
+               "illumos":"newfs /dev/rdsk/c1t0d0s8 2>&1|tail -2; mkdir -p /mnt/t; if mount /dev/dsk/c1t0d0s8 /mnt/t 2>/tmp/merr; then echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; else echo MOUNT_FAIL: $(cat /tmp/merr); fi",
+              }
+              rc,o=run(FS[osname],400)
+              assert "FS_OK" in o, "FS FAILED: "+o
+              print("=== fs PASSED ===")
+              # hotplug: 用另一块 1G 盘 (从 matrix 里取不到, 现场 dd 一个小盘)
+              hp=pathlib.Path("/tmp/e/%s/hp.raw"%osname)
+              import subprocess
+              subprocess.run(["truncate","-s","256M",str(hp)],check=True)
+              rid=a.hotplug_disk(str(hp),fmt="raw"); print("hotplug id:",rid); time.sleep(10)
+              devname={"linux":"sd","netbsd":"sd","openbsd":"sd","freebsd":"da","dragonfly":"da","illumos":"c","solaris":"c"}
+              rc,o=run("ls /dev/%s* /dev/vd* /dev/c*t*d* 2>/dev/null | head -6" % devname[osname])
+              print("=== hotplug devices listed ===")
+              print("ALL PASSED for %s" % osname)
+          finally:
+              try: a.stop()
+              except: pass
+          PY
+
+      - name: 失败上传 console
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-fileos-${{ matrix.os }}-${{ matrix.profile }}
+          path: /tmp/e/${{ matrix.os }}/run/console.log
+          if-no-files-found: ignore

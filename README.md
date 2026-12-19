@@ -1,25 +1,21 @@
 # easy-vm-filemod
 
-libguestfs-style host tooling: boot a tiny FileOS appliance VM (1 vCPU / 2 GiB, q35 + OVMF,
-vendor-neutral CPU) and **hot-plug** target disk images into it over QMP as USB mass storage, so the
-host can create/mount/read/write/chroot inside ext4, xfs, btrfs, vfat, UFS/FFS, HAMMER2, ZFS and
-illumos/Solaris UFS via the appliance's own native tools — no filesystem code runs on the host.
-
-Go implementation (replaces the legacy Python `easyfsmod`).
+Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 
 ## Layout
 
-- `internal/agent` — easyvm-agent protocol v2 client over the reverse TCP channel (protobuf wire,
-  hand-rolled, zero external deps). Wire-compatible with `easydev-org/easy-hypervisor-agent`.
+- `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot).
+- `internal/agent` — easyvm-agent v2 client over the reverse TCP channel.
 - `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage / blockdev-del).
-- `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`, 1C/2G), per-OS profile (NIC, USB controller),
-  agent wait, disk hot-plug/detach.
-- `internal/filemod` — `Editor` API: `Open`/`Mkfs`/`Mount`/`Ls`/`Read`/`Write`/`Chroot`/`Close`, plus a
-  JSON op script (`Apply`).
-- `internal/oci` — pull appliance disks from ghcr (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
-- `cmd/vmfilemod` — CLI.
+- `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`), per-OS profile, hot-plug/detach.
+- `internal/filemod` — `Editor` API: `Open`/`Mkfs`/`Mount`/`Ls`/`Read`/`Write`/`Chroot`/`Close`.
+- `internal/oci` — pull appliance disks (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
+- `fileos/` — FileOS disk/kernel builders: 7 OS rootfs import, closure trimming, ESP/root disks,
+  kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
+- `.github/workflows/` — `e2e.yml`, `e2e-userland.yml`, `e2e-fileos.yml`, `fileos-rebuild.yml`,
+  `fileos-kernels.yml`, `publish-disks.yml`.
 
-## Appliance disks (7 OS)
+## Appliance disks
 
 Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`:
 

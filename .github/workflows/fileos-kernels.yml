@@ -1,0 +1,254 @@
+name: fileos-kernels
+
+# Build the self-compiled FileOS appliance kernels for Linux + the four BSDs (and illumos), and
+# publish them as the release `kernels-v1`:
+#
+#   linux      microvm-vmlinux (PVH ELF, XEN_ELFNOTE_PHYS32_ENTRY) + microvm-bzImage (UEFI/GRUB)
+#   netbsd     netbsd-MICROVM            (EASYFSMOD, PVH)
+#   freebsd    freebsd-kern.bin          (EASYFSMOD, PVH)   (needs the 30-min kernel-toolchain)
+#   openbsd    bsd                       (EASYFSMOD_MP, q35+OVMF)
+#   dragonfly  kernel                    (EASYFSMOD64, q35+OVMF)
+#   illumos    unix                      (i86pc, built in OmniOS r151060-build VM)
+#
+# Solaris has no public kernel source build; its disk reuses the official anyvm Solaris image.
+#
+# Triggers: manual, and push on builder changes (so the pipeline is kept green).
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "single OS (empty = all six)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/fileos-kernels.yml"
+      - "fileos/builder/kernel.py"
+      - "fileos/builder/netbsd-kernel.py"
+      - "fileos/builder/freebsd-kernel.py"
+      - "fileos/builder/freebsd-toolchain.py"
+      - "fileos/builder/openbsd-kernel.py"
+      - "fileos/builder/dragonfly-kernel.py"
+      - "fileos/builder/illumos-kernel.py"
+      - "fileos/builder/anyvmvm.py"
+      - "fileos/builder/*.conf"
+      - "fileos/builder/linux-appliance.config"
+      - "fileos/builder/freebsd-appliance.patch"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import json, os
+          only = (os.environ.get("ONLY") or "").strip()
+          all_os = ["linux", "netbsd", "freebsd", "openbsd", "dragonfly", "illumos"]
+          sel = [only] if only else all_os
+          if only and only not in all_os:
+              raise SystemExit("unknown os: %s" % only)
+          print(json.dumps({"os": sel}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  # Linux, NetBSD and FreeBSD cross-compile on the Ubuntu runner (no VM needed).
+  build-cross:
+    needs: plan
+    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'linux') || contains(fromJson(needs.plan.outputs.matrix).os, 'netbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'freebsd') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        os: [linux, netbsd, freebsd]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if not selected
+        id: sel
+        env:
+          SEL: ${{ needs.plan.outputs.matrix }}
+          OS: ${{ matrix.os }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          sel = json.loads(os.environ["SEL"])["os"]
+          ok = os.environ["OS"] in sel
+          open(os.environ["GITHUB_OUTPUT"], "a").write("run=%s\n" % ("true" if ok else "false"))
+          PY
+
+      - name: 依赖（交叉编译）
+        if: steps.sel.outputs.run == 'true'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential bmake bc libssl-dev libncurses-dev \
+            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl \
+            gcc-14 g++-14 gcc-14-aarch64-linux-gnu 2>/dev/null || \
+          sudo apt-get install -y build-essential bmake bc libssl-dev libncurses-dev \
+            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl
+          python3 -m pip install --quiet -e .
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          echo "EASYVM_WORK=$GITHUB_WORKSPACE/work-${{ matrix.os }}" >> "$GITHUB_ENV"
+
+      - name: Linux 7.3.9 (PVH vmlinux + bzImage)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'linux'
+        run: |
+          set -eu
+          python3 fileos/builder/kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK"/microvm-vmlinux "$EASYVM_WORK"/microvm-bzImage
+          readelf -n "$EASYVM_WORK/microvm-vmlinux" | grep -q 0x00000012
+
+      - name: NetBSD 11.1 (build.sh cross kernel=EASYFSMOD)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'netbsd'
+        run: |
+          set -eu
+          python3 fileos/builder/netbsd-kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK/netbsd-MICROVM"
+
+      - name: FreeBSD 15.2 toolchain (build-or-reuse published artifact)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'freebsd'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easy-vm-filemod
+        run: |
+          set -eu
+          # Host glue for glibc 2.43 / gcc 15: the wrapper scripts need a modern gcc/g++.
+          python3 fileos/builder/freebsd-toolchain.py --work "$EASYVM_WORK"
+
+      - name: FreeBSD 15.2 kernel (EASYFSMOD)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'freebsd'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          python3 fileos/builder/freebsd-kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK/freebsd-kern.bin"
+
+      - name: 上传内核产物
+        if: steps.sel.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.os }}
+          path: |
+            work-${{ matrix.os }}/microvm-vmlinux
+            work-${{ matrix.os }}/microvm-bzImage
+            work-${{ matrix.os }}/netbsd-MICROVM
+            work-${{ matrix.os }}/freebsd-kern.bin
+          if-no-files-found: ignore
+
+  # OpenBSD / DragonFly / illumos build inside their own OS VM (anyvm builder qcow2) on a KVM runner.
+  build-vm:
+    needs: plan
+    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'openbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'dragonfly') || contains(fromJson(needs.plan.outputs.matrix).os, 'illumos') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        os: [openbsd, dragonfly, illumos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if not selected
+        id: sel
+        env:
+          SEL: ${{ needs.plan.outputs.matrix }}
+          OS: ${{ matrix.os }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          sel = json.loads(os.environ["SEL"])["os"]
+          ok = os.environ["OS"] in sel
+          open(os.environ["GITHUB_OUTPUT"], "a").write("run=%s\n" % ("true" if ok else "false"))
+          PY
+
+      - name: 依赖（qemu + OVMF + ssh + zstd）
+        if: steps.sel.outputs.run == 'true'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl openssh-client
+          python3 -m pip install --quiet -e .
+          [ -e /dev/kvm ] || { echo "::error::/dev/kvm 不存在"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host,kvm=on,l3-cache=on,+hypervisor,migratable=no,+invtsc,pmu=off" >> "$GITHUB_ENV"
+          echo "EASYVM_WORK=$GITHUB_WORKSPACE/work-${{ matrix.os }}" >> "$GITHUB_ENV"
+
+      - name: OpenBSD 8.0 (EASYFSMOD_MP in anyvm builder VM)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'openbsd'
+        run: |
+          set -eu
+          python3 fileos/builder/openbsd-kernel.py --work "$EASYVM_WORK" --jobs 4
+          ls -la "$EASYVM_WORK/bsd"
+
+      - name: DragonFly 6.4.2 (EASYFSMOD64 in anyvm builder VM)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'dragonfly'
+        run: |
+          set -eu
+          python3 fileos/builder/dragonfly-kernel.py --work "$EASYVM_WORK" --jobs 4
+          ls -la "$EASYVM_WORK/kernel"
+
+      - name: illumos r151060 (i86pc unix in OmniOS build VM)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'illumos'
+        run: |
+          set -eu
+          python3 fileos/builder/illumos-kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK/unix"
+
+      - name: 上传内核产物
+        if: steps.sel.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.os }}
+          path: |
+            work-${{ matrix.os }}/bsd
+            work-${{ matrix.os }}/kernel
+            work-${{ matrix.os }}/unix
+          if-no-files-found: ignore
+
+  publish:
+    needs: [plan, build-cross, build-vm]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all kernel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kernel-*
+          path: artifacts
+      - name: Publish kernels-v1 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p rel
+          for d in artifacts/kernel-*; do
+            [ -d "$d" ] || continue
+            os=${d##*kernel-}
+            for f in microvm-vmlinux microvm-bzImage netbsd-MICROVM freebsd-kern.bin bsd kernel unix; do
+              [ -s "$d/$f" ] && cp "$d/$f" "rel/$os-$f"
+            done
+          done
+          ls -la rel
+          test -n "$(ls rel)"
+          gh release view kernels-v1 -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create kernels-v1 -R "${{ github.repository }}" --title "FileOS self-built kernels" \
+              --notes "Self-compiled FileOS appliance kernels: Linux 7.3.9 (PVH+bzImage), NetBSD 11.1, FreeBSD 15.2, OpenBSD 8.0, DragonFly 6.4.2, illumos r151060."
+          gh release upload kernels-v1 rel/* -R "${{ github.repository }}" --clobber

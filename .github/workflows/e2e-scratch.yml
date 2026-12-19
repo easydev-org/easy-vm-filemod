@@ -1,0 +1,79 @@
+name: e2e-scratch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/e2e-scratch.yml"
+      - "fileos/builder/fileos_scratch.py"
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "scratch OS to build+boot (default linux)"
+        required: false
+        default: "linux"
+
+permissions:
+  contents: read
+  packages: read
+  actions: read
+
+jobs:
+  scratch:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
+            gdisk genisoimage
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+      - name: Build self-written userland for ${{ matrix.os }} (HEAD of easy-vm-userland)
+        env:
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          mkdir -p work/ul
+          git clone --depth 1 https://github.com/easydev-org/easy-vm-userland.git work/ul-src
+          rustup target add x86_64-unknown-linux-musl
+          (cd work/ul-src && cargo build --release --target x86_64-unknown-linux-musl)
+          cp work/ul-src/target/x86_64-unknown-linux-musl/release/fileos-userland work/userland
+          chmod +x work/userland
+          file work/userland
+          ./work/userland os
+      - name: Fetch kernel + agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p work/kernels
+          gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
+          cp work/kernels/linux-microvm-bzImage work/kernel.bzImage
+          gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber \
+            -p 'easy-hypervisor-agent-linux-amd64'
+          cp work/agents/easy-hypervisor-agent-linux-amd64 work/agent
+          chmod +x work/agent
+      - name: Build from-empty-disk FileOS Linux (iso9660 root)
+        run: |
+          set -eu
+          python3 fileos/builder/fileos_scratch.py linux \
+            --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel.bzImage
+          python3 - <<'PY2'
+          import pathlib, subprocess
+          p = pathlib.Path("work/scratch/scratch-root.iso")
+          out = subprocess.run(["isoinfo", "-l", "-R", "-i", str(p)], capture_output=True, text=True).stdout
+          for banned in ("busybox", "bash", "dash", "dhclient", "udhcpc", "dhcpcd"):
+              assert banned not in out, "distro binary %r present in ISO9660 root" % banned
+          assert "fileos-userland" in out
+          print("SCRATCH ISO9660 ROOT OK")
+          PY2

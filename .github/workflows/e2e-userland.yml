@@ -1,7 +1,7 @@
 name: e2e-userland
 
 # End-to-end test of `vmfilemod eval` / `vmfilemod boot` on all 7 FileOS appliances:
-#   pull the current FileOS appliance disk (ghcr easyfsmod:fileos-<os>-app), download the self-written
+#   pull the current FileOS appliance disk (ghcr easy-vm-filemod:disk-<os>), download the self-written
 #   userland built by easydev-org/easy-vm-userland, boot the appliance under KVM with
 #   vmfilemod, upload the binary into the guest and run it there:
 #     - `vmfilemod eval --os <os> --upload <bin>:/tmp/fileos-userland --script verify.sh`
@@ -83,7 +83,7 @@ jobs:
           chmod +x /tmp/userland
           file /tmp/userland
 
-      - name: Pull current FileOS appliance ${{ matrix.os }} (easyfsmod:fileos-<os>-app)
+      - name: Pull current FileOS appliance ${{ matrix.os }} (easy-vm-filemod:disk-<os>)
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OSNAME: ${{ matrix.os }}
@@ -98,15 +98,15 @@ jobs:
           tok = os.environ.get("GITHUB_TOKEN", "")
           def get(url, headers):
               return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=300).read()
-          t = json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easyfsmod:pull",
+          t = json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easy-vm-filemod:pull",
                              {"Authorization": "Bearer %s" % tok}))
           tk = t["token"]
           H = {"Authorization": "Bearer %s" % tk, "Accept": "application/vnd.oci.image.manifest.v1+json"}
-          man = json.loads(get("https://ghcr.io/v2/easydev-org/easyfsmod/manifests/fileos-%s-app" % osname, H))
+          man = json.loads(get("https://ghcr.io/v2/easydev-org/easy-vm-filemod/manifests/disk-%s" % osname, H))
           ld = man["layers"][0]["digest"]
           blob = d / "img.zst"
           with urllib.request.urlopen(urllib.request.Request(
-               "https://ghcr.io/v2/easydev-org/easyfsmod/blobs/%s" % ld,
+               "https://ghcr.io/v2/easydev-org/easy-vm-filemod/blobs/%s" % ld,
                headers={"Authorization": "Bearer %s" % tk}), timeout=1200) as r, open(blob, "wb") as f:
               while True:
                   b = r.read(1 << 20)

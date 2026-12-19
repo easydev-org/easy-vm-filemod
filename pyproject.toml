@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fileos"
+version = "0.1.0"
+description = "FileOS appliance disk builders (7 OS) and the Python appliance launcher used by vmfilemod CI."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["fileos*"]
