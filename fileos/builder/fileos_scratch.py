@@ -446,10 +446,60 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     return _zst(disk, "netbsd", disk_mib, "ISO9660")
 
 
+
+
+def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """OpenBSD: ESP (BOOTX64.EFI + /bsd + boot.conf) + read-only ISO9660 root.
+
+    OpenBSD's EFI loader reads /bsd from the root filesystem (FFS by default, ISO9660 with the
+    `cd` fs); we place both /bsd on the ESP and in the ISO root and let the loader find it.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "openbsd agent binary")
+    kernel = _need(kernel, "openbsd kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: openbsd needs --support (libs/loader bundle)")
+    support = pathlib.Path(support)
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    n = _fill_with_tree(tree, userland)
+    p = tree / "sbin/init"
+    if p.exists() or p.is_symlink():
+        p.unlink()
+    shutil.copy2(userland, p)
+    p.chmod(0o755)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n")
+    (tree / "etc/boot.conf").write_text("stty com0 115200\nset tty com0\n")
+    _copy_support(tree, support)
+    shutil.copy2(kernel, tree / "bsd")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("openbsd iso9660 tree: %d applets" % n)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
+                                  [("console", (0, 0)), ("null", (2, 2))])
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "openbsd-scratch.raw", iso.stat().st_size,
+                                        "A600", "OpenBSD disklabel")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "openbsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(support / "boot/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "openbsd", disk_mib, "ISO9660")
+
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
     "netbsd": build_netbsd_scratch,
+    "openbsd": build_openbsd_scratch,
 }
 
 
