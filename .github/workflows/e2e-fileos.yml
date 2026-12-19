@@ -58,13 +58,13 @@ jobs:
               if p not in CPUs:
                   raise SystemExit("unknown profile: %s" % p)
           OSS = [
-              ("linux", "fileos-linux-app", "qemu-xhci"),
-              ("netbsd", "fileos-netbsd-app", "qemu-xhci"),
-              ("openbsd", "fileos-openbsd-app", "qemu-xhci"),
-              ("freebsd", "fileos-freebsd-app", "qemu-xhci"),
-              ("dragonfly", "fileos-dragonfly-app", "usb-ehci"),
-              ("illumos", "fileos-illumos-app", "qemu-xhci"),
-              ("solaris", "fileos-solaris-app", "qemu-xhci"),
+              ("linux", "disk-linux", "qemu-xhci"),
+              ("netbsd", "disk-netbsd", "qemu-xhci"),
+              ("openbsd", "disk-openbsd", "qemu-xhci"),
+              ("freebsd", "disk-freebsd", "qemu-xhci"),
+              ("dragonfly", "disk-dragonfly", "usb-ehci"),
+              ("illumos", "disk-illumos", "qemu-xhci"),
+              ("solaris", "disk-solaris", "qemu-xhci"),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
