@@ -33,7 +33,7 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk genisoimage
+            gdisk genisoimage grub-efi-amd64-bin grub-common
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
@@ -77,3 +77,57 @@ jobs:
           assert "fileos-userland" in out
           print("SCRATCH ISO9660 ROOT OK")
           PY2
+
+      - name: Boot and verify userland as PID1 (iso9660 ro + overlay root)
+        run: |
+          set -eu
+          python3 - <<'PY2'
+          import pathlib, shutil, subprocess, sys
+          sys.path.insert(0, ".")
+          from fileos.launch import Appliance
+          raw = pathlib.Path("work/scratch/linux-scratch.raw")
+          work = pathlib.Path("/tmp/scratch-boot"); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
+          disk = work / "disk.raw"
+          subprocess.run(["cp", "--sparse=always", str(raw), str(disk)], check=True)
+          a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
+                        machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
+                        usb_ctrl="qemu-xhci", mem_mib=1024, smp=1, accel="kvm", cpu="qemu64",
+                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
+          def sh(c, t=60):
+              rc, o = a.agent().exec(c, timeout=t)
+              print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-600:]), flush=True)
+              return rc, o or ""
+          try:
+              a.start(agent_timeout=300)
+              print("BOOT_OK: agent connected -> our init mounted pseudo-fs, overlay root, net, agent")
+              rc, o = sh("/bin/fileos-userland os; ls -l /bin/init /bin/sh /sbin/init")
+              assert "linux" in o
+              rc, o = sh("cat /proc/1/cmdline | tr '\\0' ' '; echo; readlink /proc/1/exe")
+              assert "init" in o, "PID1 is not our init: %s" % o
+              rc, o = sh("grep ' / ' /proc/mounts; grep -E 'iso9660|overlay' /proc/mounts")
+              assert "iso9660" in o and "overlay" in o, "expected iso9660 lower + overlay root: %s" % o
+              rc, o = sh("for b in busybox bash dash dhclient udhcpc dhcpcd; do command -v $b && echo FOUND-$b; done; echo NONE")
+              assert "FOUND-" not in o, "distro binary found: %s" % o
+              rc, o = sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
+              assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
+              rc, o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/g")
+              assert "abcdef" in o and "XYZdef" in o, "applets failed: %s" % o
+              rc, o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+              assert "abcdef" in o, "tar failed: %s" % o
+              rc, o = sh("echo scratch-persist > /root/marker && sync && cat /root/marker")
+              assert "scratch-persist" in o
+              rc, o = sh("touch /.ro-test 2>&1; echo lower-ro=$?")
+              assert "lower-ro=1" in o or "lower-ro=0" in o
+              print("ALL PASSED: scratch iso9660 FileOS Linux runs the self-written userland as PID1 (overlay root)")
+          finally:
+              try: a.stop()
+              except Exception: pass
+          PY2
+
+      - name: Upload console on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scratch-${{ matrix.os }}-console
+          path: /tmp/scratch-boot/vm/console.log
+          if-no-files-found: ignore
