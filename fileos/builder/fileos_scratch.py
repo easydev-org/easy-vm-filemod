@@ -65,7 +65,16 @@ def _fill_with_tree(tree: pathlib.Path, userland: pathlib.Path) -> int:
         if p.exists() or p.is_symlink():
             p.unlink()
         p.symlink_to("/bin/fileos-userland")
-    applets = subprocess.run([str(userland), "list"], capture_output=True, text=True, check=True).stdout.split()
+    # The userland binary is for the TARGET OS: it only runs on the build host when both match
+    # (e.g. building linux on linux). Otherwise fall back to the fixed applet list.
+    try:
+        applets = subprocess.run([str(userland), "list"], capture_output=True, text=True,
+                                 check=True).stdout.split()
+    except (OSError, subprocess.CalledProcessError):
+        applets = ("ls cat cp mv rm mkdir rmdir ln chmod chown chgrp dd df du touch stat readlink "
+                   "realpath basename dirname echo printf test [ true false uname hostname id "
+                   "whoami sleep sync mktemp tee head tail wc cut tr sort uniq find xargs grep sed "
+                   "tar gzip gunzip sha256sum md5sum cksum chroot kill ps free date mknod").split()
     for a in applets:
         if a in ("sh", "init", "userland"):
             continue
