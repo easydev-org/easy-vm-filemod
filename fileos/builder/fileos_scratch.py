@@ -178,17 +178,174 @@ def build_linux_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     return out
 
 
+
+
+def _copy_support(tree: pathlib.Path, support: pathlib.Path | None) -> None:
+    """Copy an OS "support bundle" (root-relative libs + loaders) prepared by CI or the caller.
+
+    The bundle is a directory whose layout mirrors the target root, e.g.:
+        lib/libc.so.7, libexec/ld-elf.so.1, boot/loader.efi, boot/lua/..., boot/defaults/...
+    These are the OS's own runtime libraries (libc etc.) and its boot loader — the only things
+    besides the kernel/agent that a from-empty-disk FileOS needs. No distro userland is taken.
+    """
+    if support is None:
+        return
+    support = pathlib.Path(support)
+    if not support.is_dir():
+        raise SystemExit("fileos_scratch: support bundle is not a directory: %s" % support)
+    for src in sorted(support.rglob("*")):
+        if not (src.is_file() or src.is_symlink()):
+            continue
+        rel = src.relative_to(support)
+        dst = tree / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        if src.is_symlink():
+            dst.symlink_to(os.readlink(src))
+        else:
+            shutil.copy2(src, dst)
+
+
+def _mknod(path: pathlib.Path, mode: int, major: int, minor: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    try:
+        os.mknod(path, mode, os.makedev(major, minor))
+    except OSError:
+        # unprivileged build hosts may not be allowed to create device nodes; the booted OS
+        # mounts devfs/devtmpfs over /dev anyway.
+        pass
+
+
+def _make_iso(work: pathlib.Path, tree: pathlib.Path, name: str = "scratch-root.iso") -> pathlib.Path:
+    iso = work / name
+    iso.unlink(missing_ok=True)
+    subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-r", "-V", "FILEOS_ROOT",
+                    "-o", str(iso), str(tree)], check=True)
+    say("iso9660 root: %d bytes" % iso.stat().st_size)
+    return iso
+
+
+def _new_gpt(work: pathlib.Path, name: str, root_bytes: int, root_type: str = "8300",
+             label: str = "root") -> tuple[pathlib.Path, int, int, int]:
+    """Create a GPT disk: 64 MiB ESP at 2048 + ISO root partition sized to fit root_bytes.
+
+    Returns (disk, p1_start_sector, p2_start_sector, disk_mib).
+    """
+    root_mib = max(ROOT_MIB, (root_bytes + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s, p1e = 2048, 2048 + ESP_SECTORS - 1
+    p2s = (p1e + 1 + 2047) // 2048 * 2048
+    p2e = total - 34
+    disk = work / name
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=2048",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:EFI",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:" + root_type, "-c", "2:" + label,
+                    str(disk)], check=True, capture_output=True)
+    return disk, p1s, p2s, disk_mib
+
+
+def _put_iso(disk: pathlib.Path, p2s: int, iso: pathlib.Path) -> None:
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(iso.read_bytes())
+
+
+def _new_esp(work: pathlib.Path, name: str = "scratch-esp.img", label: str = "EFI") -> pathlib.Path:
+    esp = work / name
+    esp.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % ESP_MIB, str(esp)], check=True)
+    subprocess.run(["mkfs.vfat", "-F", "32", "-n", label, str(esp)], check=True, capture_output=True)
+    return esp
+
+
+def _mtools(esp: pathlib.Path):
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    def mmd(*dirs):
+        subprocess.run(["mmd", "-i", str(esp)] + list(dirs), check=True, env=env)
+    def mcopy(src, dst):
+        subprocess.run(["mcopy", "-o", "-i", str(esp), str(src), dst], check=True, env=env)
+    return mmd, mcopy
+
+
+def _put_esp(disk: pathlib.Path, p1s: int, esp: pathlib.Path) -> None:
+    with open(disk, "r+b") as d, open(esp, "rb") as e:
+        d.seek(p1s * 512)
+        d.write(e.read())
+
+
+def _zst(disk: pathlib.Path, osname: str, disk_mib: int, root_desc: str) -> pathlib.Path:
+    out = disk.with_suffix(".raw.zst")
+    subprocess.run(["zstd", "-q", "-f", "-19", "--sparse", str(disk), "-o", str(out)], check=True)
+    say("%s iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %s)"
+        % (osname, out, out.stat().st_size, disk_mib, root_desc))
+    return out
+
+
+def build_freebsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """FreeBSD: ESP (loader.efi + boot/lua + boot/defaults + loader.conf + kernel) + ISO9660 root
+    (userland + agent + libc/libthr/libsys/libgcc_s + ld-elf.so.1 from the support bundle)."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "freebsd agent binary")
+    kernel = _need(kernel, "freebsd kernel")
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    n = _fill_with_tree(tree, userland)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    (tree / "etc/fstab").write_text("/dev/vtbd0p2 / cd9660 ro 0 0\n"
+                                    "devfs /dev devfs rw 0 0\nproc /proc procfs rw 0 0\n")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    _copy_support(tree, support)
+    say("freebsd iso9660 tree: %d applets" % n)
+    iso = _make_iso(work, tree)
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "freebsd-scratch.raw", iso.stat().st_size, "a503", "root")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "freebsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/lua", "::/boot/defaults")
+    b64 = work / "BOOTX64.EFI"
+    shutil.copy2(support / "boot/loader.efi", b64)
+    mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
+    mcopy(kernel, "::/boot/kernel/kernel")
+    for sub in ("boot/lua", "boot/defaults"):
+        for f in sorted((support / sub).iterdir()):
+            if f.is_file():
+                mcopy(f, "::/%s/%s" % (sub, f.name))
+    lc = work / "loader.conf"
+    lc.write_text('console="comconsole"\nboot_serial="YES"\ncomconsole_speed="115200"\n'
+                  'autoboot_delay="0"\nkernels="kernel"\nvfs.root.mountfrom="cd9660:/dev/vtbd0p2"\n')
+    mcopy(lc, "::/boot/loader.conf")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "freebsd", disk_mib, "ISO9660")
+
+
 BUILDERS = {
     "linux": build_linux_scratch,
+    "freebsd": build_freebsd_scratch,
 }
 
 
 def build_one(osname: str, work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-              kernel: pathlib.Path) -> pathlib.Path:
+              kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
     fn = BUILDERS.get(osname)
     if fn is None:
         raise SystemExit("fileos_scratch: no from-empty-disk builder for %s yet" % osname)
-    return fn(work, userland, agent, kernel)
+    if osname == "linux":
+        return fn(work, userland, agent, kernel)
+    return fn(work, userland, agent, kernel, support)
 
 
 if __name__ == "__main__":
@@ -199,6 +356,9 @@ if __name__ == "__main__":
     ap.add_argument("--userland", required=True)
     ap.add_argument("--agent", required=True)
     ap.add_argument("--kernel", required=True)
+    ap.add_argument("--support", default=None,
+                    help="root-relative support bundle dir (OS libs + boot loader)")
     a = ap.parse_args()
     print(build_one(a.os, pathlib.Path(a.work), pathlib.Path(a.userland),
-                    pathlib.Path(a.agent), pathlib.Path(a.kernel)))
+                    pathlib.Path(a.agent), pathlib.Path(a.kernel),
+                    pathlib.Path(a.support) if a.support else None))
