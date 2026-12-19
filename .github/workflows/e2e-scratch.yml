@@ -40,6 +40,7 @@ jobs:
           sudo chmod 666 /dev/kvm
       - name: Build self-written userland for ${{ matrix.os }} (HEAD of easy-vm-userland)
         env:
+          GH_TOKEN: ${{ github.token }}
           OS: ${{ matrix.os }}
         run: |
           set -eu
