@@ -1,0 +1,144 @@
+name: e2e-userland
+
+# End-to-end test of `vmfilemod eval` / `vmfilemod boot` on all 7 FileOS appliances:
+#   pull the appliance disk (ghcr easy-vm-filemod:disk-<os>), download the self-written
+#   userland built by easydev-org/easy-vm-userland, boot the appliance under KVM with
+#   vmfilemod, upload the binary into the guest and run it there:
+#     - `vmfilemod eval --os <os> --upload <bin>:/tmp/fileos-userland --script verify.sh`
+#     - `vmfilemod boot --os <os> --cmd '...'`
+# This validates the eval/boot subcommands themselves (boot => agent => upload => exec)
+# as well as the 7 OS userland binaries on the published FileOS disks.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "single OS (empty = all seven)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          OS_FILTER: ${{ inputs.os }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import os, json
+          osf = (os.environ.get("OS_FILTER") or "").strip()
+          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos", "solaris"]
+          sel = [osf] if osf else all_os
+          if osf and osf not in all_os:
+              raise SystemExit("unknown os: %s" % osf)
+          print(json.dumps({"os": sel}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  eval:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+
+      - name: Build vmfilemod
+        run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
+
+      - name: Download userland for ${{ matrix.os }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          mkdir -p /tmp/ul
+          RUN=$(gh run list -R easydev-org/easy-vm-userland --workflow e2e-userland.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$RUN" -R easydev-org/easy-vm-userland -n "e2e-userland-$OS-bin" -D /tmp/ul
+          BIN=$(find /tmp/ul -type f -name "userland-*" | head -1)
+          test -n "$BIN" || { echo "::error::no userland artifact"; exit 1; }
+          cp "$BIN" /tmp/userland
+          chmod +x /tmp/userland
+          file /tmp/userland
+
+      - name: Pull appliance ${{ matrix.os }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          mkdir -p /tmp/cache /tmp/work
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
+          ls -la /tmp/cache
+
+      - name: vmfilemod eval on ${{ matrix.os }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OSNAME: ${{ matrix.os }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          cat > /tmp/verify.sh <<'EOF'
+          set -e
+          chmod 755 /tmp/fileos-userland
+          OS=$(/tmp/fileos-userland os)
+          echo "USERLAND_OS=$OS"
+          /tmp/fileos-userland sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'
+          echo abcdef > /tmp/f
+          /tmp/fileos-userland cp /tmp/f /tmp/g
+          /tmp/fileos-userland cat /tmp/g
+          /tmp/fileos-userland md5sum /tmp/g
+          /tmp/fileos-userland sed -n 's/abc/XYZ/p' /tmp/f
+          /tmp/fileos-userland grep abc /tmp/g
+          cd /tmp && /tmp/fileos-userland tar cf t.tar f g && mkdir -p x && cd x && /tmp/fileos-userland tar xf ../t.tar && /tmp/fileos-userland cat f
+          echo EVAL_SCRIPT_OK
+          EOF
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod eval \
+            --os "$OSNAME" \
+            --work /tmp/work \
+            --upload /tmp/userland:/tmp/fileos-userland \
+            --script /tmp/verify.sh > /tmp/eval.out 2>&1 || { cat /tmp/eval.out; exit 1; }
+          cat /tmp/eval.out
+          grep -q "USERLAND_OS=$OSNAME" /tmp/eval.out
+          grep -q "EVAL_SCRIPT_OK" /tmp/eval.out
+          grep -q "XYZdef" /tmp/eval.out
+          echo "PASS vmfilemod eval $OSNAME"
+
+      - name: vmfilemod boot on ${{ matrix.os }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OSNAME: ${{ matrix.os }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod boot \
+            --os "$OSNAME" --work /tmp/work2 \
+            --cmd 'uname -s; echo BOOT_CMD_OK' > /tmp/boot.out 2>&1 || { cat /tmp/boot.out; exit 1; }
+          cat /tmp/boot.out
+          grep -q "BOOT_CMD_OK" /tmp/boot.out
+          echo "PASS vmfilemod boot $OSNAME"
