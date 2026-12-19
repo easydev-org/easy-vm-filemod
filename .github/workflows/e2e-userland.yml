@@ -1,7 +1,7 @@
 name: e2e-userland
 
 # End-to-end test of `vmfilemod eval` / `vmfilemod boot` on all 7 FileOS appliances:
-#   pull the appliance disk (ghcr easy-vm-filemod:disk-<os>), download the self-written
+#   pull the current FileOS appliance disk (ghcr easyfsmod:fileos-<os>-app), download the self-written
 #   userland built by easydev-org/easy-vm-userland, boot the appliance under KVM with
 #   vmfilemod, upload the binary into the guest and run it there:
 #     - `vmfilemod eval --os <os> --upload <bin>:/tmp/fileos-userland --script verify.sh`
