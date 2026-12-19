@@ -168,3 +168,18 @@ jobs:
           cat /tmp/boot.out
           grep -q "BOOT_CMD_OK" /tmp/boot.out
           echo "PASS vmfilemod boot $OSNAME"
+
+      - name: vmfilemod boot on ${{ matrix.os }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OSNAME: ${{ matrix.os }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod boot \
+            --os "$OSNAME" --appliance "/tmp/cache/disk-$OSNAME.raw" --work /tmp/work2 \
+            --cmd 'uname -s; echo BOOT_CMD_OK' > /tmp/boot.out 2>&1 || { cat /tmp/boot.out; exit 1; }
+          cat /tmp/boot.out
+          grep -q "BOOT_CMD_OK" /tmp/boot.out
+          echo "PASS vmfilemod boot $OSNAME"
