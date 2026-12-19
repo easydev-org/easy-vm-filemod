@@ -151,6 +151,12 @@ func main() {
 	case "script":
 		runEdit(args, true)
 		return
+	case "eval":
+		runEval(args)
+		return
+	case "boot":
+		runBoot(args)
+		return
 	default:
 		usage()
 		os.Exit(2)
@@ -441,3 +447,98 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 // helper indirection so main.go doesn't import os/exec directly at top (keeps imports tidy)
 
 func execCommand(name string, args ...string) *exec.Cmd { return exec.Command(name, args...) }
+
+
+func runEval(args []string) {
+	fs := flag.NewFlagSet("eval", flag.ExitOnError)
+	osName := fs.String("os", "", "appliance OS")
+	appliance := fs.String("appliance", "", "appliance raw disk (default: pull ghcr disk-<os>)")
+	work := fs.String("work", "", "work dir")
+	cache := fs.String("cache", envOr("VMFILEMOD_CACHE", "/var/cache/easy-vm-filemod"), "cache dir")
+	script := fs.String("script", "", "shell script to run in the appliance")
+	upload := fs.String("upload", "", "local file:guest-path")
+	cpu := fs.String("cpu", envOr("VMFILEMOD_CPU", vm.DefaultCPU), "CPU model")
+	mem := fs.Int("mem", 2048, "memory MiB")
+	smp := fs.Int("smp", 1, "vCPUs")
+	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")
+	agentMode := fs.String("agent-mode", envOr("VMFILEMOD_AGENT_MODE", "unix"), "unix|tcp")
+	timeout := fs.Int("timeout", 600, "boot timeout seconds")
+	fs.Parse(args)
+	if *osName == "" || *script == "" {
+		fatal("eval requires --os and --script")
+	}
+	raw, err := ensureAppliance(*cache, *osName, *appliance)
+	if err != nil {
+		fatal("%v", err)
+	}
+	workDir := *work
+	if workDir == "" {
+		d, _ := os.MkdirTemp("", "vmfilemod-eval-")
+		workDir = d
+	}
+	v, err := vm.Start(vm.Config{
+		OS: *osName, Appliance: raw, WorkDir: workDir, CPU: *cpu, MemMiB: *mem, SMP: *smp,
+		Accel: *accel, AgentMode: *agentMode, BootTimeout: time.Duration(*timeout) * time.Second,
+	})
+	if err != nil {
+		fatal("start: %v", err)
+	}
+	defer v.Stop()
+	if *upload != "" {
+		parts := strings.SplitN(*upload, ":", 2)
+		if len(parts) != 2 {
+			fatal("--upload wants local:guest")
+		}
+		b, err := os.ReadFile(parts[0])
+		if err != nil {
+			fatal("%v", err)
+		}
+		if err := v.Agent().WriteFile(parts[1], b, 0o755); err != nil {
+			fatal("upload: %v", err)
+		}
+	}
+	b, err := os.ReadFile(*script)
+	if err != nil {
+		fatal("%v", err)
+	}
+	code, out, err := v.Exec(string(b), 2*time.Hour)
+	fmt.Print(out)
+	if err != nil {
+		fatal("eval: %v", err)
+	}
+	if code != 0 {
+		fatal("eval failed (%d)", code)
+	}
+}
+
+// runBoot boots an appliance and runs the given shell command(s) (helper for userland tests).
+func runBoot(args []string) {
+	// alias of eval without file script: --os X --cmd '...'
+	var rest []string
+	var cmd string
+	scriptFile := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--cmd" && i+1 < len(args) {
+			cmd = args[i+1]
+			i++
+			continue
+		}
+		if args[i] == "--script" && i+1 < len(args) {
+			scriptFile = args[i+1]
+			i++
+			continue
+		}
+		rest = append(rest, args[i])
+	}
+	if scriptFile != "" {
+		rest = append(rest, "--script", scriptFile)
+		runEval(rest)
+		return
+	}
+	tmp, _ := os.CreateTemp("", "vmfilemod-cmd-*.sh")
+	tmp.WriteString(cmd)
+	tmp.Close()
+	defer os.Remove(tmp.Name())
+	rest = append(rest, "--script", tmp.Name())
+	runEval(rest)
+}
