@@ -244,9 +244,13 @@ func (e *Editor) diskSet() map[string]bool {
 		}
 	case "freebsd", "dragonfly":
 		// freebsd: `ls -1` gives one per line; dragonfly: shell glob gives one space-separated line.
+		// Only whole disks (daN): the glob also matches slices (da0s4) and GPT partitions (da0p1),
+		// which must not be mistaken for the newly attached disk.
+		daRe := regexp.MustCompile(`^da[0-9]+$`)
 		for _, nm := range strings.Fields(o) {
-			if strings.HasPrefix(nm, "/dev/da") && !strings.Contains(nm, "*") {
-				out[strings.TrimPrefix(nm, "/dev/")] = true
+			base := strings.TrimPrefix(nm, "/dev/")
+			if strings.HasPrefix(nm, "/dev/da") && !strings.Contains(nm, "*") && daRe.MatchString(base) {
+				out[base] = true
 			}
 		}
 	case "illumos", "solaris":

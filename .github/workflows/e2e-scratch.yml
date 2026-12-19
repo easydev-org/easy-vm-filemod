@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd]
+        os: [linux, freebsd, netbsd]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -86,6 +86,22 @@ jobs:
               mkdir -p work/support/boot
               mv work/support/loader.efi work/support/boot/loader.efi 2>/dev/null || true
               ls -la work/support work/support/lib work/support/boot ;;
+            netbsd)
+              cp work/kernels/netbsd-netbsd-MICROVM work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-netbsd-amd64'
+              cp work/agents/easy-hypervisor-agent-netbsd-amd64 work/agent
+              # NetBSD runtime libs + ld.elf_so + UEFI bootx64.efi from the NetBSD 11.1 release sets
+              curl -fsSL -o work/base.tar.xz https://ftp.netbsd.org/pub/NetBSD/NetBSD-11.1/amd64/binary/sets/base.tar.xz
+              tar -xJf work/base.tar.xz -C work/support --strip-components=0 \
+                ./lib/libc.so.12 ./lib/libpthread.so.1 ./lib/libgcc_s.so.1 ./libexec/ld.elf_so \
+                ./usr/mdec/bootx64.efi 2>/dev/null || true
+              # NetBSD also searches /usr/lib: mirror the libs there, and put the loader where expected
+              mkdir -p work/support/usr/lib work/support/boot work/support/usr/libexec
+              cp -L work/support/lib/lib*.so* work/support/usr/lib/ 2>/dev/null || true
+              cp -L work/support/libexec/ld.elf_so work/support/usr/libexec/ld.elf_so
+              cp -L work/support/usr/mdec/bootx64.efi work/support/boot/bootx64.efi 2>/dev/null || \
+                cp -L work/support/usr/mdec/bootx64.efi work/support/boot/bootx64.efi 2>/dev/null || true
+              ls -la work/support work/support/lib work/support/boot work/support/usr/lib ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)

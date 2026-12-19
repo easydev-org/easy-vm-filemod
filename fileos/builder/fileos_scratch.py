@@ -341,9 +341,115 @@ def build_freebsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     return _zst(disk, "freebsd", disk_mib, "ISO9660")
 
 
+
+
+def _patch_rr_dev(iso: bytes, names_devs: dict[tuple[str, tuple[int, int]], tuple[int, int]]) -> bytes:
+    """Patch Rock Ridge PN (device number) records in an ISO9660 image.
+
+    genisoimage copies device numbers from the host; an unprivileged container cannot mknod
+    0,0 (NetBSD/OpenBSD console) or 2,2 etc. This rewrites the PN record for a given entry
+    name (found near the PN record in the RR area) to the requested (major, minor).
+    names_devs maps (entry_name_lower, (src_major, src_minor)) -> (new_major, new_minor).
+    """
+    data = bytearray(iso)
+    off = 0
+    patched = 0
+    while True:
+        idx = data.find(b"PN\x14\x01", off)
+        if idx < 0:
+            break
+        import struct as _st
+        hi = _st.unpack("<I", data[idx + 4:idx + 8])[0]
+        lo = _st.unpack("<I", data[idx + 12:idx + 16])[0]
+        window = bytes(data[max(0, idx - 260):idx + 26]).lower()
+        for (name, src), dst in names_devs.items():
+            if (hi, lo) == src and name.encode() in window:
+                new_hi, new_lo = dst
+                data[idx + 4:idx + 8] = _st.pack("<I", new_hi)
+                data[idx + 8:idx + 12] = _st.pack(">I", new_hi)
+                data[idx + 12:idx + 16] = _st.pack("<I", new_lo)
+                data[idx + 16:idx + 20] = _st.pack(">I", new_lo)
+                patched += 1
+        off = idx + 4
+    return bytes(data)
+
+
+def _make_iso_with_devpatch(work: pathlib.Path, tree: pathlib.Path, name: str,
+                            devspec: list[tuple[str, tuple[int, int]]]) -> pathlib.Path:
+    """Build the ISO; each (name, (major, minor)) in devspec gets its device node hard-patched.
+
+    The tree is expected to contain placeholder char devices (created via mknod with any
+    numbers the host allows, e.g. 5,1); the patch rewrites them to the target OS numbers.
+    """
+    iso = _make_iso(work, tree, name)
+    if devspec:
+        mapping = {}
+        for name, dst in devspec:
+            mapping[(name, (5, 1))] = dst
+            mapping[(name, (1, 3))] = dst
+        iso.write_bytes(_patch_rr_dev(iso.read_bytes(), mapping))
+    return iso
+
+
+def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                         kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """NetBSD: ESP (UEFI bootx64.efi + /netbsd + boot.cfg) + read-only ISO9660 root.
+
+    NetBSD's static /dev has console at char 0,0 (patched into the Rock Ridge PN record), so
+    our init gets stdio without devfs. libc/libpthread/libgcc_s + ld.elf_so come from the
+    support bundle; the root contains no NetBSD userland.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "netbsd agent binary")
+    kernel = _need(kernel, "netbsd kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: netbsd needs --support (libc/libexec/loader bundle)")
+    support = pathlib.Path(support)
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    n = _fill_with_tree(tree, userland)
+    # NetBSD execs /sbin/init and expects a real file (symlink to /bin/fileos-userland works
+    # too, but a copy keeps argv[0] = /sbin/init and avoids any readlink path issue).
+    p = tree / "sbin/init"
+    if p.exists() or p.is_symlink():
+        p.unlink()
+    shutil.copy2(userland, p)
+    p.chmod(0o755)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n"
+                                    "tmpfs /tmp tmpfs rw 0 0\n")
+    _copy_support(tree, support)
+    # NetBSD needs libs under /lib and /usr/lib (we place the bundle as given; CI mirrors both)
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)  # placeholder, patched to 0,0
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)    # placeholder, patched to 2,2
+    say("netbsd iso9660 tree: %d applets" % n)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
+                                  [("console", (0, 0)), ("null", (2, 2))])
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "netbsd-scratch.raw", iso.stat().st_size,
+                                        "A902", "root")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "netbsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/boot", "::/EFI/NetBSD")
+    mcopy(support / "boot/bootx64.efi", "::/EFI/boot/bootx64.efi")
+    mcopy(kernel, "::/netbsd")
+    bc = work / "boot.cfg"
+    bc.write_text("timeout=0\ndefault=0\nconsdev=com0\nmenu=FileOS:boot hd0a:/netbsd\n")
+    mcopy(bc, "::/boot.cfg")
+    mcopy(bc, "::/EFI/NetBSD/boot.cfg")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "netbsd", disk_mib, "ISO9660")
+
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
+    "netbsd": build_netbsd_scratch,
 }
 
 
