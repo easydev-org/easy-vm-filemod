@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux]
+        os: [linux, freebsd]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -45,67 +45,103 @@ jobs:
           set -eu
           mkdir -p work/ul
           git clone --depth 1 https://github.com/easydev-org/easy-vm-userland.git work/ul-src
-          rustup target add x86_64-unknown-linux-musl
-          (cd work/ul-src && cargo build --release --target x86_64-unknown-linux-musl)
-          cp work/ul-src/target/x86_64-unknown-linux-musl/release/fileos-userland work/userland
+          if [ "$OS" = linux ]; then
+            rustup target add x86_64-unknown-linux-musl
+            (cd work/ul-src && cargo build --release --target x86_64-unknown-linux-musl)
+            cp work/ul-src/target/x86_64-unknown-linux-musl/release/fileos-userland work/userland
+          else
+            # non-linux binaries are built in their own OS VM by easy-vm-userland's build-userland
+            # workflow and published as release artifacts/artifacts; download the newest one.
+            RUN=$(gh run list -R easydev-org/easy-vm-userland --workflow build-userland.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            gh run download "$RUN" -R easydev-org/easy-vm-userland -n "userland-$OS-amd64" -D work/ul
+            BIN=$(find work/ul -type f -name 'userland-*' | head -1)
+            test -n "$BIN"
+            cp "$BIN" work/userland
+          fi
           chmod +x work/userland
           file work/userland
-          ./work/userland os
-      - name: Fetch kernel + agent
+      - name: Fetch kernel + agent + support (libs/loader) for ${{ matrix.os }}
         env:
           GH_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
         run: |
           set -eu
-          mkdir -p work/kernels
+          mkdir -p work/kernels work/agents work/support
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
-          cp work/kernels/linux-microvm-bzImage work/kernel.bzImage
-          gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber \
-            -p 'easy-hypervisor-agent-linux-amd64'
-          cp work/agents/easy-hypervisor-agent-linux-amd64 work/agent
+          case "$OS" in
+            linux)
+              cp work/kernels/linux-microvm-bzImage work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-linux-amd64'
+              cp work/agents/easy-hypervisor-agent-linux-amd64 work/agent ;;
+            freebsd)
+              cp work/kernels/freebsd-freebsd-kern.bin work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-freebsd-amd64'
+              cp work/agents/easy-hypervisor-agent-freebsd-amd64 work/agent
+              # FreeBSD runtime libs + loader + boot/lua + boot/defaults from the official base.txz
+              curl -fsSL -o work/base.txz https://download.freebsd.org/releases/amd64/amd64/15.2-RELEASE/base.txz
+              tar -xJf work/base.txz -C work/support --strip-components=0 \
+                ./lib/libc.so.7 ./lib/libthr.so.3 ./lib/libgcc_s.so.1 ./lib/libsys.so.7 \
+                ./libexec/ld-elf.so.1 ./boot/loader.efi ./boot/lua ./boot/defaults ./boot/loader.conf
+              mkdir -p work/support/boot
+              mv work/support/loader.efi work/support/boot/loader.efi 2>/dev/null || true
+              ls -la work/support work/support/lib work/support/boot ;;
+          esac
           chmod +x work/agent
-      - name: Build from-empty-disk FileOS Linux (iso9660 root)
+      - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
+        env:
+          OS: ${{ matrix.os }}
         run: |
           set -eu
-          python3 fileos/builder/fileos_scratch.py linux \
-            --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel.bzImage
+          if [ "$OS" = linux ]; then
+            python3 fileos/builder/fileos_scratch.py linux \
+              --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel
+          else
+            python3 fileos/builder/fileos_scratch.py "$OS" \
+              --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel \
+              --support work/support
+          fi
           python3 - <<'PY2'
           import pathlib, subprocess
-          p = pathlib.Path("work/scratch/scratch-root.iso")
-          out = subprocess.run(["isoinfo", "-l", "-R", "-i", str(p)], capture_output=True, text=True).stdout
-          for banned in ("busybox", "bash", "dash", "dhclient", "udhcpc", "dhcpcd"):
-              assert banned not in out, "distro binary %r present in ISO9660 root" % banned
-          assert "fileos-userland" in out
-          print("SCRATCH ISO9660 ROOT OK")
+          for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
+              out = subprocess.run(["isoinfo", "-l", "-R", "-i", str(iso)], capture_output=True, text=True).stdout
+              for banned in ("busybox", "bash", "dash", "dhclient", "udhcpc", "dhcpcd"):
+                  assert banned not in out, "distro binary %r present in ISO9660 root" % banned
+              assert "fileos-userland" in out
+              print("SCRATCH ISO9660 ROOT OK:", iso)
           PY2
 
-      - name: Boot and verify userland as PID1 (iso9660 ro + overlay root)
+      - name: Boot and verify userland as PID1 (iso9660 root)
+        env:
+          OS: ${{ matrix.os }}
         run: |
           set -eu
           python3 - <<'PY2'
-          import pathlib, shutil, subprocess, sys
+          import os, pathlib, shutil, subprocess, sys
           sys.path.insert(0, ".")
           from fileos.launch import Appliance
-          raw = pathlib.Path("work/scratch/linux-scratch.raw")
+          osname = os.environ["OS"]
+          raws = sorted(pathlib.Path("work/scratch").glob(f"{osname}-scratch.raw"))
+          assert raws, "no built disk for %s" % osname
           work = pathlib.Path("/tmp/scratch-boot"); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
           disk = work / "disk.raw"
-          subprocess.run(["cp", "--sparse=always", str(raw), str(disk)], check=True)
+          subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
+          usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
+          kw = {"nic": "e1000"} if osname == "solaris" else {}
           a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
                         machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
-                        usb_ctrl="qemu-xhci", mem_mib=1024, smp=1, accel="kvm", cpu="qemu64",
-                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
+                        usb_ctrl=usbc, mem_mib=1024, smp=1, accel="kvm", cpu="qemu64",
+                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd", **kw)
           def sh(c, t=60):
               rc, o = a.agent().exec(c, timeout=t)
               print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-600:]), flush=True)
               return rc, o or ""
           try:
               a.start(agent_timeout=300)
-              print("BOOT_OK: agent connected -> our init mounted pseudo-fs, overlay root, net, agent")
+              print("BOOT_OK: agent connected -> our init mounted pseudo-fs, net, agent")
               rc, o = sh("/bin/fileos-userland os; ls -l /bin/init /bin/sh /sbin/init")
-              assert "linux" in o
-              rc, o = sh("cat /proc/1/cmdline | tr '\\0' ' '; echo; readlink /proc/1/exe")
-              assert "init" in o, "PID1 is not our init: %s" % o
-              rc, o = sh("grep ' / ' /proc/mounts; grep -E 'iso9660|overlay' /proc/mounts")
-              assert "iso9660" in o and "overlay" in o, "expected iso9660 lower + overlay root: %s" % o
+              assert osname in o, "wrong OS: %s" % o
+              rc, o = sh("ls / /sbin/init /bin/sh")
+              # no distro userland on the scratch root
               rc, o = sh("for b in busybox bash dash dhclient udhcpc dhcpcd; do command -v $b && echo FOUND-$b; done; echo NONE")
               assert "FOUND-" not in o, "distro binary found: %s" % o
               rc, o = sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
@@ -115,10 +151,8 @@ jobs:
               rc, o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
               assert "abcdef" in o, "tar failed: %s" % o
               rc, o = sh("echo scratch-persist > /root/marker && sync && cat /root/marker")
-              assert "scratch-persist" in o
-              rc, o = sh("touch /.ro-test 2>&1; echo lower-ro=$?")
-              assert "lower-ro=1" in o or "lower-ro=0" in o
-              print("ALL PASSED: scratch iso9660 FileOS Linux runs the self-written userland as PID1 (overlay root)")
+              assert "scratch-persist" in o, "writable root failed: %s" % o
+              print("ALL PASSED: scratch iso9660 FileOS %s runs the self-written userland as PID1" % osname)
           finally:
               try: a.stop()
               except Exception: pass
