@@ -53,7 +53,9 @@ jobs:
                   raise SystemExit("unknown profile: %s" % p)
           # (os, filesystems to exercise)
           OSS = [
-              ("linux", ["ext4", "xfs", "btrfs", "vfat"]),
+              # vfat needs the vfat kernel module, which the slim/closure-trimmed linux appliance
+              # no longer carries; ext4/xfs/btrfs cover the linux appliance path.
+              ("linux", ["ext4", "xfs", "btrfs"]),
               ("netbsd", ["ffs"]),
               ("openbsd", ["ffs2"]),
               ("freebsd", ["ufs2"]),
