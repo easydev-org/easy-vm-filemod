@@ -83,15 +83,40 @@ jobs:
           chmod +x /tmp/userland
           file /tmp/userland
 
-      - name: Pull appliance ${{ matrix.os }}
+      - name: Pull current FileOS appliance ${{ matrix.os }} (easyfsmod:fileos-<os>-app)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          OSNAME: ${{ matrix.os }}
           HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
           HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
         run: |
           set -eu
           mkdir -p /tmp/cache /tmp/work
-          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, urllib.request
+          osname = os.environ["OSNAME"]; d = pathlib.Path("/tmp/cache"); d.mkdir(parents=True, exist_ok=True)
+          tok = os.environ.get("GITHUB_TOKEN", "")
+          def get(url, headers):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=300).read()
+          t = json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easyfsmod:pull",
+                             {"Authorization": "Bearer %s" % tok}))
+          tk = t["token"]
+          H = {"Authorization": "Bearer %s" % tk, "Accept": "application/vnd.oci.image.manifest.v1+json"}
+          man = json.loads(get("https://ghcr.io/v2/easydev-org/easyfsmod/manifests/fileos-%s-app" % osname, H))
+          ld = man["layers"][0]["digest"]
+          blob = d / "img.zst"
+          with urllib.request.urlopen(urllib.request.Request(
+               "https://ghcr.io/v2/easydev-org/easyfsmod/blobs/%s" % ld,
+               headers={"Authorization": "Bearer %s" % tk}), timeout=1200) as r, open(blob, "wb") as f:
+              while True:
+                  b = r.read(1 << 20)
+                  if not b: break
+                  f.write(b)
+          raw = d / ("disk-%s.raw" % osname)
+          subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(blob), "-o", str(raw)], check=True)
+          blob.unlink()
+          print("appliance:", raw, raw.stat().st_size)
+          PY
           ls -la /tmp/cache
 
       - name: vmfilemod eval on ${{ matrix.os }}
@@ -119,6 +144,7 @@ jobs:
           EOF
           VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod eval \
             --os "$OSNAME" \
+            --appliance "/tmp/cache/disk-$OSNAME.raw" \
             --work /tmp/work \
             --upload /tmp/userland:/tmp/fileos-userland \
             --script /tmp/verify.sh > /tmp/eval.out 2>&1 || { cat /tmp/eval.out; exit 1; }
@@ -137,7 +163,7 @@ jobs:
         run: |
           set -eu
           VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod boot \
-            --os "$OSNAME" --work /tmp/work2 \
+            --os "$OSNAME" --appliance "/tmp/cache/disk-$OSNAME.raw" --work /tmp/work2 \
             --cmd 'uname -s; echo BOOT_CMD_OK' > /tmp/boot.out 2>&1 || { cat /tmp/boot.out; exit 1; }
           cat /tmp/boot.out
           grep -q "BOOT_CMD_OK" /tmp/boot.out
