@@ -124,14 +124,17 @@ jobs:
           OS: ${{ matrix.os }}
         run: |
           set -eu
+          # sudo: the NetBSD/OpenBSD roots need static device nodes (mknod) in the ISO tree, and
+          # only root may create them on the runner.
           if [ "$OS" = linux ]; then
-            python3 fileos/builder/fileos_scratch.py linux \
+            sudo -E python3 fileos/builder/fileos_scratch.py linux \
               --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel
           else
-            python3 fileos/builder/fileos_scratch.py "$OS" \
+            sudo -E python3 fileos/builder/fileos_scratch.py "$OS" \
               --work work/scratch --userland work/userland --agent work/agent --kernel work/kernel \
               --support work/support
           fi
+          sudo chmod -R a+rX work/scratch
           python3 - <<'PY2'
           import pathlib, subprocess
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
