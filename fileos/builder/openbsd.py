@@ -46,7 +46,7 @@ VERSION = os.environ.get("OPENBSD_VERSION", "7.9")
 SETS_VER = VERSION.replace(".", "")            # 7.9 -> 79
 MIRROR = os.environ.get("OPENBSD_MIRROR", "https://cdn.openbsd.org/pub/OpenBSD")
 AGENT_PORT = 47590
-AGENT_INSTALL = "/usr/local/bin/easyvm-agent"
+AGENT_INSTALL = "/usr/local/bin/easy-hypervisor-agent"
 HOSTNAME = "easyfsmod-openbsd"
 
 
@@ -110,12 +110,12 @@ def _site_tgz(httpdir: pathlib.Path, agent_port: int) -> None:
     """Build siteVV-<host>.tgz carrying /install.site (runs in the install chroot: installs the agent)."""
     site = """#!/bin/ksh
 set -ex
-ftp -o {agent} http://10.0.2.2:80/easyvm-agent
+ftp -o {agent} http://10.0.2.2:80/easy-hypervisor-agent
 chmod 0755 {agent}
 cat > /etc/rc.local <<'EOF'
 #!/bin/sh
 # v2 reverse channel: dial the host (10.0.2.2 under qemu user-net)
-{agent} -connect 10.0.2.2:{agent_port} >/var/log/easyvm-agent.log 2>&1 &
+{agent} -connect 10.0.2.2:{agent_port} >/var/log/easy-hypervisor-agent.log 2>&1 &
 EOF
 chmod 0755 /etc/rc.local
 echo "easyfsmod: install.site installed agent + rc.local" > /dev/console
@@ -256,14 +256,15 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
                 work / ("install%s.iso" % SETS_VER))
 
     # HTTP server on :80 (the installer's default next-server port) serving:
-    #   install.conf, sets (base79/bsd/bsd.mp), site79-<host>.tgz, index.txt, easyvm-agent
+    #   install.conf, sets (base79/bsd/bsd.mp), site79-<host>.tgz, index.txt, easy-hypervisor-agent
     httpdir = work / "http"
     httpdir.mkdir(parents=True, exist_ok=True)
-    fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
-          httpdir / "easyvm-agent")
+    from .fileos_agent import fetch as fetch_agent
+    agent = fetch_agent(work, "openbsd")
+    (httpdir / "easy-hypervisor-agent").write_bytes(agent.read_bytes())
     (httpdir / "install.conf").write_text(
         _install_conf(os.environ.get("EASYVM_PASSWORD", "vmpass"), 80))
-    names = _serve_sets(httpdir, 80)   # install.site fetches agent from 10.0.2.2:80/easyvm-agent
+    names = _serve_sets(httpdir, 80)   # install.site fetches agent from 10.0.2.2:80/easy-hypervisor-agent
     say("serving on :80: install.conf, sets=%r, agent" % names)
 
     import http.server
@@ -504,12 +505,12 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         run("cd /mnt/nb/dev && sh MAKEDEV all", "MAKEDEV all")
         # 装 agent（母盘自带的二进制）+ rc.local。
         run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
-        run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && "
-            "chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
-        run("printf '#!/bin/sh\\n/usr/local/bin/easyvm-agent -connect 10.0.2.2:%d "
-            ">/var/log/easyvm-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; "
+        run("cp /usr/local/bin/easy-hypervisor-agent /mnt/nb/usr/local/bin/easy-hypervisor-agent && "
+            "chmod 755 /mnt/nb/usr/local/bin/easy-hypervisor-agent", "cp agent")
+        run("printf '#!/bin/sh\\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:%d "
+            ">/var/log/easy-hypervisor-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; "
             "chmod 755 /mnt/nb/etc/rc.local" % AGENT_PORT, "rc.local")
-        run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easyvm-agent",
+        run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easy-hypervisor-agent",
             "verify files")
         run("sync; umount /mnt/nb", "umount")
         # 写引导：-p 建 ESP 文件系统；installboot 写 BIOS + EFI loader 到 ESP（缺则 OVMF 落 Shell）。

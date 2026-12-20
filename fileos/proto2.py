@@ -1,4 +1,4 @@
-"""easyfsmod.proto2 — the easyvm-agent protocol v2 wire, hand-rolled (protobuf + varint framing).
+"""easyfsmod.proto2 — the easy-hypervisor-agent protocol v2 wire, hand-rolled (protobuf + varint framing).
 
 = WHY HAND-ROLLED, AND NOT THE `protobuf` PACKAGE =====================================
 

@@ -228,9 +228,9 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "ifconfig vioif0 inet 10.0.2.15 netmask 255.255.255.0 up 2>&1 || true\n"
                 "route add default 10.0.2.2 2>&1 || true\n"
                 "echo '[efs] starting agent'\n"
-                "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
-                ">/var/log/easyvm-agent.log 2>&1 &\n"
-                "sleep 2; echo '[efs] agent log:'; cat /var/log/easyvm-agent.log 2>/dev/null\n"
+                "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 "
+                ">/var/log/easy-hypervisor-agent.log 2>&1 &\n"
+                "sleep 2; echo '[efs] agent log:'; cat /var/log/easy-hypervisor-agent.log 2>/dev/null\n"
                 "echo '[efs] rc done'\n", mode=0o755)
     # NO root line: the kernel's own root mount is what `mount -u /` updates; a `/dev/ld0a` line
     # would make mount(8) stat a device node that cannot exist on the read-only /dev.
@@ -242,8 +242,8 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
 
     from .agent_inject import fetch_agent
     agent = fetch_agent(work, "netbsd")
-    (root / "usr/local/bin/easyvm-agent").write_bytes(agent.read_bytes())
-    (root / "usr/local/bin/easyvm-agent").chmod(0o755)
+    (root / "usr/local/bin/easy-hypervisor-agent").write_bytes(agent.read_bytes())
+    (root / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
 
     # init opens /dev/console (and friends) BEFORE /etc/rc runs, so these must exist as device nodes in
     # the tree (makefs preserves them). NetBSD majors: 0=console/null (cty), 1=mem (null 1,3 etc).

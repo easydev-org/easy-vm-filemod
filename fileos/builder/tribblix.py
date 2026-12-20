@@ -38,11 +38,8 @@ VERSION = os.environ.get("TRIBBLIX_VERSION", "0m41.2")
 ISO_URL = os.environ.get(
     "TRIBBLIX_ISO_URL",
     "https://iso.tribblix.org/iso/tribblix-%s-minimal.iso" % VERSION)
-AGENT_URL = os.environ.get(
-    "AGENT_URL",
-    "https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-solaris-amd64")
 AGENT_PORT = 47590
-AGENT_INSTALL = "/opt/easyfsmod/bin/easyvm-agent"
+AGENT_INSTALL = "/opt/easyfsmod/bin/easy-hypervisor-agent"
 
 # QEMU monitor sendkey has no direct mapping for every character; this covers what we type
 # (root login, the install command, and small shell one-liners). Unknown chars fall through.
@@ -304,14 +301,15 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                     expect_size=iso_meta[0], expect_sha1=iso_meta[1])
     else:
         iso = fetch(ISO_URL, work / ("tribblix-%s-minimal.iso" % VERSION))
-    agent = fetch(AGENT_URL, work / "easyvm-agent")
+    from .fileos_agent import fetch as fetch_agent
+    agent = fetch_agent(work, "illumos")
     target = work / "tribblix.raw"
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
 
     http_port = _free_port()
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, httpdir / "easyvm-agent")
+    shutil.copy2(agent, httpdir / "easy-hypervisor-agent")
     _serve_http(httpdir, http_port)
 
     _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
@@ -565,7 +563,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                     rc,out = _ex("df -h /", t=120)
                     say("phase3 final df: %s" % out)
                     # VERIFY the agent survived the trims (it must be on disk for autostart next boot)
-                    rc,out = _ex("ls -l /opt/easyfsmod/bin/easyvm-agent /opt/easyfsmod/bin/agent-up.sh 2>&1; ls -l /lib/svc/manifest/site/easyvm-agent.xml 2>&1", t=60)
+                    rc,out = _ex("ls -l /opt/easyfsmod/bin/easy-hypervisor-agent /opt/easyfsmod/bin/agent-up.sh 2>&1; ls -l /lib/svc/manifest/site/easyvm-agent.xml 2>&1", t=60)
                     say("phase3 agent-present check rc=%d: %s" % (rc, out))
                 try: reverse.agent().shutdown()
                 except Exception: pass
@@ -672,11 +670,11 @@ def _phase2_script(http_port: int, agent_port: int) -> str:
 set -x
 mkdir -p /opt/easyfsmod/bin /var/log
 cd /tmp
-rm -f easyvm-agent
-curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o easyvm-agent || wget http://10.0.2.2:%(hp)d/easyvm-agent
-mv -f easyvm-agent /opt/easyfsmod/bin/easyvm-agent
-chmod 755 /opt/easyfsmod/bin/easyvm-agent
-ls -l /opt/easyfsmod/bin/easyvm-agent
+rm -f easy-hypervisor-agent
+curl -fsSL http://10.0.2.2:%(hp)d/easy-hypervisor-agent -o easy-hypervisor-agent || wget http://10.0.2.2:%(hp)d/easy-hypervisor-agent
+mv -f easy-hypervisor-agent /opt/easyfsmod/bin/easy-hypervisor-agent
+chmod 755 /opt/easyfsmod/bin/easy-hypervisor-agent
+ls -l /opt/easyfsmod/bin/easy-hypervisor-agent
 cat > /opt/easyfsmod/bin/agent-up.sh <<'SH'
 #!/sbin/sh
 # Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
@@ -685,7 +683,7 @@ cat > /opt/easyfsmod/bin/agent-up.sh <<'SH'
 /sbin/ipadm create-if vioif0 2>/dev/null || true
 /sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
 /sbin/route add default 10.0.2.2 2>/dev/null || true
-exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+exec /opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:%(ap)d
 SH
 chmod 755 /opt/easyfsmod/bin/agent-up.sh
 
@@ -758,7 +756,7 @@ def _serve_http(root: pathlib.Path, port: int) -> None:
                     self.wfile.write(b"ok"); return
                 if "setup.sh" in self.path:
                     (root / ".setup_fetched").write_text("1")
-                if "easyvm-agent" in self.path:
+                if "easy-hypervisor-agent" in self.path:
                     (root / ".agent_fetched").write_text("1")
             except Exception:  # noqa: BLE001
                 pass
@@ -999,7 +997,7 @@ echo "===== install-pkg extras ====="
 /usr/lib/zap/install-pkg -R /a %(extras)s 2>&1
 echo "extras rc=$?"
 # ===== FileOS: remove general-distro baggage we do not need =====
-# FileOS is a tiny appliance: it boots, runs easyvm-agent, and edits filesystems (mkfs/mount/zpool/zfs).
+# FileOS is a tiny appliance: it boots, runs easy-hypervisor-agent, and edits filesystems (mkfs/mount/zpool/zfs).
 # It does NOT need a package manager, ssh, Kerberos/GSS/SASL, zones, resource pools, TPM/fcoe, or
 # localisation/console-fonts. Remove those packages AFTER core-tribblix pulled them in (so the
 # dependency graph is satisfied at install time, then pruned). Keep libc/net/zfs/boot/SMF kernel bits.
@@ -1064,8 +1062,8 @@ cp -p /lib/svc/seed/global.db /a/etc/svc/repository.db 2>/dev/null || true
 
 # agent binary + SMF manifest
 mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/lib/svc/manifest/site
-/usr/bin/curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent || /usr/bin/wget http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent
-chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+/usr/bin/curl -fsSL http://10.0.2.2:%(hp)d/easy-hypervisor-agent -o /a/opt/easyfsmod/bin/easy-hypervisor-agent || /usr/bin/wget http://10.0.2.2:%(hp)d/easy-hypervisor-agent -O /a/opt/easyfsmod/bin/easy-hypervisor-agent
+chmod 755 /a/opt/easyfsmod/bin/easy-hypervisor-agent
 cat > /a/opt/easyfsmod/bin/agent-up.sh <<'SH'
 #!/sbin/sh
 # MEASURED: the installed Tribblix runs NWAM which leaves vioif0 addressless. Disable NWAM, enable the
@@ -1076,7 +1074,7 @@ cat > /a/opt/easyfsmod/bin/agent-up.sh <<'SH'
 /sbin/ipadm create-if vioif0 2>/dev/null || true
 /sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
 /sbin/route add default 10.0.2.2 2>/dev/null || true
-exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+exec /opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:%(ap)d
 SH
 chmod 755 /a/opt/easyfsmod/bin/agent-up.sh
 cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
@@ -1260,10 +1258,11 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     worker = os.environ.get("EASYFSMOD_TRIBBLIX_WORKER")
     if not worker or not pathlib.Path(worker).exists():
         raise SystemExit("tribblix: set EASYFSMOD_TRIBBLIX_WORKER to a bootable Tribblix raw")
-    agent = fetch(AGENT_URL, work / "easyvm-agent")
+    from .fileos_agent import fetch as fetch_agent
+    agent = fetch_agent(work, "illumos")
     http_port = _free_port()
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, httpdir / "easyvm-agent")
+    shutil.copy2(agent, httpdir / "easy-hypervisor-agent")
     _serve_http(httpdir, http_port)
     (httpdir / "boot.sh").write_text(_minimal_bootstrap_script(AGENT_PORT, http_port, ""))
     (httpdir / "boot.sh").chmod(0o644)

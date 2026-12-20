@@ -1,5 +1,5 @@
 // Package vm boots one of the seven FileOS appliance disks under QEMU (q35 + OVMF firmware),
-// connects to its easyvm-agent over the reverse TCP channel, and hot-plugs target disks over QMP
+// connects to its easy-hypervisor-agent over the reverse TCP channel, and hot-plugs target disks over QMP
 // as USB mass storage.
 package vm
 
@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// GuestAgentPort is baked into the appliance images (`easyvm-agent -connect 10.0.2.2:47590`).
+	// GuestAgentPort is baked into the appliance images (`easy-hypervisor-agent -connect 10.0.2.2:47590`).
 	// QEMU user-net maps 10.0.2.2 to host loopback at the SAME port, so the reverse listener must
 	// bind 127.0.0.1:47590. Only one appliance per host at a time.
 	GuestAgentPort = 47590

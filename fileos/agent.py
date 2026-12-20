@@ -1,8 +1,8 @@
-"""easyfsmod.agent — drive easyvm-agent v2 over its REVERSE channel (protobuf), from the host.
+"""easyfsmod.agent — drive easy-hypervisor-agent v2 over its REVERSE channel (protobuf), from the host.
 
 = WHAT CHANGED, AND WHY ================================================================
 
-easyvm-agent v0.0.8+ removed the HTTP listening mode; there is now ONE transport: the agent DIALS OUT
+easy-hypervisor-agent has ONE transport: the agent DIALS OUT
 (`-connect host:port`) and speaks protocol v2 (length-prefixed protobuf Frames) over that connection.
 easyfsmod has no daemon, so it runs the accepting side itself: `ReverseAgentServer` binds a host-local
 port, the guest agent dials `10.0.2.2:<port>` (qemu user-net maps 10.0.2.2 to the host loopback), and
@@ -40,7 +40,7 @@ class AgentError(RuntimeError):
 class HttpAgent:
     """LEGACY HTTP client — kept ONLY for the macOS Recovery appliance.
 
-    macOS's darwin agent (easyvm-macos `macos-asset-easyvm-agent`, pinned to easyvm-agent v0.1.0)
+    macOS's darwin agent (easyvm-macos `macos-asset-easyvm-agent`, pinned to an earlier agent build)
     still ships the HTTP listening mode and is reached through qemu `hostfwd`; the Linux/BSD appliances
     moved to the v2 reverse channel below. macOS is a separate, paused path — do not extend this.
     """

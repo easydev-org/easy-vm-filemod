@@ -2,7 +2,7 @@
 
 = WHY ==================================================================================
 
-An appliance exists to do one thing: run `easyvm-agent` and edit a target disk's filesystem with its
+An appliance exists to do one thing: run `easy-hypervisor-agent` and edit a target disk's filesystem with its
 own native tools (mkfs/mount/umount/fsck, zpool/zfs, disklabel/newfs, diskutil). It is NOT a desktop
 and NOT a general-purpose OS. The stock LXC/BSD/sets trees carry a full userland — localisation,
 documentation, editors, udev, apt caches, headers, tests, games, debug symbols — which is most of the
@@ -16,7 +16,7 @@ remove only paths whose absence provably cannot affect fs work, and the e2e jobs
 
 Everything under /bin /sbin /lib* /usr/bin /usr/sbin /usr/lib* (minus debug), /etc, plus the parts of
 /usr/lib that a dynamic binary needs. `mount`, `mkfs.*`, `newfs`, `zpool`, `zfs`, `fsck_*`, `tar`,
-`cp`, `sh`, the C library and its loaders, and `easyvm-agent` all live there.
+`cp`, `sh`, the C library and its loaders, and `easy-hypervisor-agent` all live there.
 
 = WHAT IS REMOVED ======================================================================
 
@@ -199,7 +199,7 @@ def _run_in(root: pathlib.Path, cmd: str) -> None:
 # The appliance installs xfsprogs/btrfs-progs at first use (editor._ensure_mkfs_tool). Once they are
 # in, the package manager's DATABASE and CACHES are dead weight in the published/runtime disk: nothing
 # reads them again, and `apt`/`apk` can always re-fetch if a future fs needs another tool. So after a
-# successful install we empty them. systemd (which starts easyvm-agent) is NOT touched — that is the
+# successful install we empty them. systemd (which starts easy-hypervisor-agent) is NOT touched — that is the
 # one thing the appliance keeps beyond the fs tools.
 PKG_CLEAN = [
     "var/lib/apt/lists", "var/cache/apt", "var/cache/debconf",

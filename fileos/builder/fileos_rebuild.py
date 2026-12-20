@@ -407,7 +407,7 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
         "command=\"/usr/local/bin/easy-hypervisor-agent\"\n"
         "start_cmd=\"easyvm_agent_start\"\n"
         "easyvm_agent_start()\n{\n"
-        "    echo \"easyvm-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
+        "    echo \"easy-hypervisor-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
         "    /usr/local/bin/easy-hypervisor-agent -connect ${easyvm_agent_connect} "
         ">/var/log/easyvm-agent.log 2>&1 &\n}\n"
         "load_rc_config $name\nrun_rc_command \"$1\"\n")

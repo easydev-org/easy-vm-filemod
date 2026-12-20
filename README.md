@@ -5,7 +5,7 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 ## Layout
 
 - `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot).
-- `internal/agent` — easyvm-agent v2 client over the reverse TCP channel.
+- `internal/agent` — easy-hypervisor-agent v2 client over the reverse TCP channel.
 - `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage / blockdev-del).
 - `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`), per-OS profile, hot-plug/detach.
 - `internal/filemod` — `Editor` API: `Open`/`Mkfs`/`Mount`/`Ls`/`Read`/`Write`/`Chroot`/`Close`.

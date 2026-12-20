@@ -14,7 +14,7 @@
         ed.umount()
         ed.close("new.raw", format="raw", sparse=True, size_gib=128)
 
-EVERY METHOD IS ONE REQUEST to easyvm-agent in the appliance guest, over HTTP - the script stays on
+EVERY METHOD IS ONE REQUEST to easy-hypervisor-agent in the appliance guest, over the reverse channel - the script stays on
 the HOST. `ls` is `sh -c 'ls -la /mnt/etc'`; `write` is `guest-file-write` into `/mnt/etc/motd`; `chroot`
 is `sh -c 'chroot /mnt ...'`. The appliance's own kernel and its own tools do the filesystem work, so
 ext4/btrfs/xfs are edited by a Linux appliance and UFS2/ZFS by a FreeBSD one - never reimplemented on
@@ -425,7 +425,7 @@ class Editor:
         """Make the target filesystem on /dev/vdb, using the appliance's tools for `self.fs`.
 
         = 工具在 guest 里按需装（造镜像只写 agent，不预装 fs 工具） ========================
-        debian appliance 只保证 easyvm-agent 在跑；mkfs.btrfs/mkfs.xfs 需要 btrfs-progs/xfsprogs，
+        debian appliance 只保证 easy-hypervisor-agent 在跑；mkfs.btrfs/mkfs.xfs 需要 btrfs-progs/xfsprogs，
         ext4 的 mkfs.ext4 来自 base 的 e2fsprogs。第一次用某 fs 时在 guest 里 apt 装上（镜像有
         user-net 即可），幂等：已存在就跳过。
         """

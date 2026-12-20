@@ -42,11 +42,8 @@ ISO_NAME = os.environ.get("SOLARIS_ISO_NAME", "sol-11_4_90_212_0-text-x86.iso")
 ISO_URL = os.environ.get(
     "SOLARIS_ISO_URL",
     "https://github.com/anyvm-org/solaris-download/releases/download/v0.0.6/" + ISO_NAME)
-AGENT_URL = os.environ.get(
-    "AGENT_URL",
-    "https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-solaris-amd64")
 AGENT_PORT = 47590
-AGENT_INSTALL = "/opt/easyfsmod/bin/easyvm-agent"
+AGENT_INSTALL = "/opt/easyfsmod/bin/easy-hypervisor-agent"
 ROOT_PASSWORD = os.environ.get("EASYVM_PASSWORD", "vmpass1")
 HOSTNAME = "solaris"
 
@@ -108,20 +105,20 @@ def _setup_script(agent_http_url: str) -> str:
 set -x
 mkdir -p /opt/easyfsmod/bin
 /usr/bin/curl -s -o /tmp/agent.bin {agent_url}
-cp /tmp/agent.bin /opt/easyfsmod/bin/easyvm-agent
-chmod 755 /opt/easyfsmod/bin/easyvm-agent
+cp /tmp/agent.bin /opt/easyfsmod/bin/easy-hypervisor-agent
+chmod 755 /opt/easyfsmod/bin/easy-hypervisor-agent
 
 cat > /opt/easyfsmod/bin/start-agent.sh <<'EOS'
 #!/bin/sh
-/usr/bin/pkill -f 'easyvm-agent -connect' 2>/dev/null
-/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:{port} >/var/log/easyvm-agent.log 2>&1 &
+/usr/bin/pkill -f 'easy-hypervisor-agent -connect' 2>/dev/null
+/opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:{port} >/var/log/easy-hypervisor-agent.log 2>&1 &
 exit 0
 EOS
 chmod 755 /opt/easyfsmod/bin/start-agent.sh
 
 cat > /opt/easyfsmod/bin/stop-agent.sh <<'EOS'
 #!/bin/sh
-/usr/bin/pkill -f 'easyvm-agent -connect' 2>/dev/null
+/usr/bin/pkill -f 'easy-hypervisor-agent -connect' 2>/dev/null
 exit 0
 EOS
 chmod 755 /opt/easyfsmod/bin/stop-agent.sh
@@ -400,11 +397,13 @@ def _inject_agent(work: pathlib.Path, disk: pathlib.Path) -> None:
     dial. Powers the guest off via the agent's shutdown."""
     agent_dir = work / "http"
     agent_dir.mkdir(parents=True, exist_ok=True)
-    fetch(AGENT_URL, agent_dir / "easyvm-agent")
+    from .fileos_agent import fetch as fetch_agent
+    agent = fetch_agent(work, "solaris")
+    (agent_dir / "easy-hypervisor-agent").write_bytes(agent.read_bytes())
     # HTTP is on port 80 (the guest reaches 10.0.2.2:80 = host loopback). The reverse channel uses
     # AGENT_PORT (47590). They MUST be different ports; using 47590 for both collides.
     http_port = int(os.environ.get("SOLARIS_HTTP_PORT", "80"))
-    (agent_dir / "setup.sh").write_text(_setup_script("http://10.0.2.2:%d/easyvm-agent" % http_port))
+    (agent_dir / "setup.sh").write_text(_setup_script("http://10.0.2.2:%d/easy-hypervisor-agent" % http_port))
 
     import http.server
     import socketserver

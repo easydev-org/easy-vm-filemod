@@ -2,7 +2,7 @@
 
 = WHY ALPINE ==========================================================================
 
-An appliance exists to do one job: run easyvm-agent and edit a target disk's filesystem with the
+An appliance exists to do one job: run easy-hypervisor-agent and edit a target disk's filesystem with the
 distribution's own native tools. That is not a desktop, so the right base is the smallest userland that
 still has a real package manager, a real init, and a libc — and Alpine is exactly that:
 
@@ -17,7 +17,7 @@ So the published disk is a FRACTION of the Debian one, which is what makes a tin
     1  unpack the alpine minirootfs (a plain directory tree)
     2  chroot -> `apk add` the fs tools (e2fsprogs, xfsprogs, btrfs-progs, dosfstools) + util-linux
     3  configure the guest: /etc/resolv.conf, dhcp on eth0 (udhcpc), hostname, /etc/fstab(no-op)
-    4  inject easyvm-agent + an OpenRC service (v2 reverse channel: -connect 10.0.2.2:<port>)
+    4  inject easy-hypervisor-agent + an OpenRC service (v2 reverse channel: -connect 10.0.2.2:<port>)
     5  slim: drop docs/man/locale/apk caches — keep only what fs work touches (easyfsmod.slim)
     6  mke2fs -d the tree onto a small ext4 image, zstd it
 
@@ -136,7 +136,7 @@ def build_alpine_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     from ..slim import slim_and_report
     slim_and_report(tree, "alpine")
     # 5.5) PURGE THE PACKAGE MANAGER. The fs tools were installed AT BUILD TIME; at RUN time the
-    # appliance only runs easyvm-agent + mkfs/mount/fsck, none of which calls apk. Removing apk drops
+    # appliance only runs easy-hypervisor-agent + mkfs/mount/fsck, none of which calls apk. Removing apk drops
     # its HTTPS stack too (libapk -> libssl/libcrypto ~5.6 MiB unpacked, the single biggest weight in
     # this disk). kmod/ssl_client go because they are the only other users of libcrypto and nothing
     # here calls modprobe (the microvm kernel has virtio/ext4 built in).

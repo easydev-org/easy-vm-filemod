@@ -1,6 +1,6 @@
-// Package agent implements the easyvm-agent protocol v2 client over the reverse TCP channel.
+// Package agent implements the easy-hypervisor-agent protocol v2 client over the reverse TCP channel.
 //
-// The guest appliance runs `easyvm-agent -connect 10.0.2.2:47590`. QEMU user-mode networking maps
+// The guest appliance runs `easy-hypervisor-agent -connect 10.0.2.2:47590`. QEMU user-mode networking maps
 // 10.0.2.2 to the host loopback, so this package listens on 127.0.0.1:<port> and accepts the guest's
 // dial-out. Wire format: varint(length) + protobuf Frame; see easydev-org/easyvm agent.proto.
 //

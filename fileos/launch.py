@@ -2,7 +2,7 @@
 
 This is the HOST side. It runs qemu DIRECTLY (no daemon): the appliance kernel on `-kernel`, the
 appliance disk on /dev/vda, the TARGET disk on /dev/vdb, and a qemu USER-MODE network that forwards a
-host-local port to the easyvm-agent inside the guest. It starts qemu, waits for the agent to answer
+host-local port to the easy-hypervisor-agent inside the guest. It starts qemu, waits for the agent to answer
 `/healthz`, and hands back a handle whose `stop()` powers off and reaps qemu.
 
 WHY qemu USER-NET, NOT A TAP: user-net needs no root, no dnsmasq, no iptables and no guest DHCP setup -

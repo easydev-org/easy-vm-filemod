@@ -6,7 +6,7 @@ DragonFly/illumos/Solaris appliances:
 
     GPT: p1 ESP (160 MiB, FAT32, GRUB BOOTX64.EFI) + p2 ext4 root (complete Debian trixie)
     GRUB (standalone, memdisk grub.cfg) -> linux /boot/vmlinuz-* root=/dev/vda2 rw -> initramfs
-    systemd -> systemd-networkd (DHCP 10.0.2.15) -> easyvm-agent dials 10.0.2.2:47590 (proto v2)
+    systemd -> systemd-networkd (DHCP 10.0.2.15) -> easy-hypervisor-agent dials 10.0.2.2:47590 (proto v2)
 
 It is a COMPLETE Debian (debootstrap trixie: apt/dpkg/chroot/mount + full userland), so it works as
 a chrootos-style base too (mount any disk, chroot in, use the distro's own tools).
@@ -21,7 +21,7 @@ import os
 import pathlib
 import subprocess
 
-AGENT_INSTALL = "/usr/local/bin/easyvm-agent"
+AGENT_INSTALL = "/usr/local/bin/easy-hypervisor-agent"
 AGENT_CONNECT = "10.0.2.2:47590"
 ESP_MIB = 160
 ROOT_MIB = int(os.environ.get("EASYFSMOD_DEBIAN_ROOT_MB", "1600"))
@@ -106,8 +106,8 @@ def build_debian_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     install_dst.chmod(0o755)
     unitdir = tree / "usr/local/lib/systemd/system"
     unitdir.mkdir(parents=True, exist_ok=True)
-    (unitdir / "easyvm-agent.service").write_text(
-        "[Unit]\nDescription=easyvm-agent - reverse-channel agent for host-side disk editing\n"
+    (unitdir / "easy-hypervisor-agent.service").write_text(
+        "[Unit]\nDescription=easy-hypervisor-agent - reverse-channel agent for host-side disk editing\n"
         "After=network-online.target\nWants=network-online.target\n\n"
         "[Service]\nExecStart=%s -connect %s\nRestart=always\nRestartSec=1\n\n"
         "[Install]\nWantedBy=multi-user.target\n" % (AGENT_INSTALL, AGENT_CONNECT))
@@ -135,7 +135,7 @@ systemctl enable systemd-networkd >/dev/null 2>&1
 systemctl enable systemd-networkd-wait-online.service >/dev/null 2>&1 || true
 mkdir -p /etc/systemd/system/network-online.target.wants
 ln -sf /usr/lib/systemd/system/systemd-networkd-wait-online.service /etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service
-systemctl enable easyvm-agent.service >/dev/null 2>&1
+systemctl enable easy-hypervisor-agent.service >/dev/null 2>&1
 systemctl enable serial-getty@ttyS0.service >/dev/null 2>&1 || true
 update-initramfs -u -k all >/tmp/iu.log 2>&1 || { cat /tmp/iu.log; exit 1; }
 """)
@@ -198,18 +198,9 @@ update-initramfs -u -k all >/tmp/iu.log 2>&1 || { cat /tmp/iu.log; exit 1; }
 
 
 def _fetch_agent(work: pathlib.Path) -> pathlib.Path:
-    """Static linux easyvm-agent. Prefer a local copy, else download from the release."""
-    for cand in (work / "easyvm-agent-linux-amd64", work / "easyvm-agent"):
-        if cand.exists() and cand.stat().st_size > 0:
-            return cand
-    dest = work / "easyvm-agent-linux-amd64"
-    url = ("https://github.com/easydev-org/easyvm-agent/releases/latest/download/"
-           "easyvm-agent-linux-amd64")
-    say("fetch %s" % url)
-    import urllib.request
-    with urllib.request.urlopen(url, timeout=600) as r, open(dest, "wb") as f:
-        f.write(r.read())
-    return dest
+    """Rust easy-hypervisor-agent (agents-v1 release), cached in <work>."""
+    from .fileos_agent import fetch as fetch_agent
+    return fetch_agent(work, "linux")
 
 
 def main() -> int:

@@ -25,11 +25,8 @@ VERSION = os.environ.get("OMNIOS_VERSION", "r151060")
 CLOUD_URL = os.environ.get(
     "OMNIOS_CLOUD_URL",
     "https://downloads.omnios.org/media/stable/omnios-%s.cloud.vmdk" % VERSION)
-AGENT_URL = os.environ.get(
-    "AGENT_URL",
-    "https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-solaris-amd64")
 AGENT_PORT = 47590
-AGENT_INSTALL = "/opt/easyfsmod/bin/easyvm-agent"
+AGENT_INSTALL = "/opt/easyfsmod/bin/easy-hypervisor-agent"
 
 
 def say(msg: str) -> None:
@@ -202,8 +199,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     http_port = _free_port()
     httpdir = work / "http"
     httpdir.mkdir(parents=True, exist_ok=True)
-    fetch(AGENT_URL, httpdir / "easyvm-agent")
-    agent_url = "http://10.0.2.2:%d/easyvm-agent" % http_port
+    from .fileos_agent import fetch as fetch_agent
+    agent = fetch_agent(work, "illumos")
+    (httpdir / "easy-hypervisor-agent").write_bytes(agent.read_bytes())
+    agent_url = "http://10.0.2.2:%d/easy-hypervisor-agent" % http_port
 
     # 3. NoCloud seed (root password + agent install + SMF service + report-back URL)
     root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")

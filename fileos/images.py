@@ -1,7 +1,7 @@
 """easyfsmod.images — 按目标文件系统选 appliance，并用本地的 appliance 盘 + 内核启动它。
 
-    debian    ext4, xfs, btrfs     自带 e2fsprogs + easyvm-agent（xfsprogs/btrfs-progs 运行时装）
-    freebsd   ufs, ufs2, zfs       自带 newfs/zpool/zfs + easyvm-agent
+    debian    ext4, xfs, btrfs     自带 e2fsprogs + easy-hypervisor-agent（xfsprogs/btrfs-progs 运行时装）
+    freebsd   ufs, ufs2, zfs       自带 newfs/zpool/zfs + easy-hypervisor-agent
 
 = 只认本地文件，不去 ghcr 拉 =============================================================
 easyfsmod 是库/工具，启动 appliance 只需要“一个 appliance 盘 + 一个内核”的本地路径。盘从哪来是

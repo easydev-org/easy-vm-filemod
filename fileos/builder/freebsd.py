@@ -496,7 +496,7 @@ def main() -> int:
               user=os.environ.get("EASYVM_USER", "vmuser"),
               password=os.environ.get("EASYVM_PASSWORD", "vmpass"))
 
-    # = 装 easyvm-agent（freebsd appliance 的全部意义） ================================
+    # = 装 Rust easy-hypervisor-agent（freebsd appliance 的全部意义） =====================
     # 构建期直接把二进制写进 tree，rc.local 开机启动；newfs/zfs/makefs 是 FreeBSD base 自带，无需装包。
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
@@ -584,7 +584,7 @@ def main() -> int:
 
 def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
     """Build a TINY FreeBSD appliance: kernel + /rescue (the official multicall busybox) + a minimal
-    /etc + easyvm-agent. No full base userland.
+    /etc + easy-hypervisor-agent. No full base userland.
 
     = WHY THIS IS THE REAL "busybox" FOR FREEBSD ========================================
 
@@ -683,9 +683,9 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "route -n get default 2>&1 | tail -3 || true\n"
                 "# v2 reverse channel: the agent dials 10.0.2.2:47590 (host ReverseAgentServer).\n"
                 "echo '[efs] starting agent'\n"
-                "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
-                ">/var/log/easyvm-agent.log 2>&1 &\n"
-                "sleep 2; echo '[efs] agent log:'; cat /var/log/easyvm-agent.log 2>/dev/null\n"
+                "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 "
+                ">/var/log/easy-hypervisor-agent.log 2>&1 &\n"
+                "sleep 2; echo '[efs] agent log:'; cat /var/log/easy-hypervisor-agent.log 2>/dev/null\n"
                 "echo '[efs] rc done; agent launched'\n", mode=0o755)
     _write_text(root / "etc/ttys",
                 'ttyu0\t"/rescue/rescue std.115200" 3wire\tvt100\ton secure\n')
@@ -695,7 +695,7 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
     # ---- the agent (static linux? no - freebsd binary) + nothing else ----
     from .agent_inject import fetch_agent
     agent = fetch_agent(work, "freebsd")
-    bindst = root / "usr/local/bin/easyvm-agent"
+    bindst = root / "usr/local/bin/easy-hypervisor-agent"
     bindst.write_bytes(agent.read_bytes())
     bindst.chmod(0o755)
 

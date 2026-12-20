@@ -1,47 +1,29 @@
-"""把 easyvm-agent 装进 appliance 的 root tree（纯文件写入，不 chroot、不启动 guest）。
+"""把 Rust easy-hypervisor-agent 装进 appliance 的 root tree（纯文件写入，不 chroot、不启动 guest）。
 
 debian  fs 工具（e2fsprogs/xfsprogs/btrfs-progs 等）由 pkgdistro 的 debian 构建阶段（已有的装包步骤）
-        一并装进 tree；这里只拷 easyvm-agent(linux) + 写 systemd unit 并启用。
-freebsd 拷 easyvm-agent(freebsd)，写 /etc/rc.local 启动（base 自带 newfs/zfs/makefs，无需装包）。
+        一并装进 tree；这里只拷 easy-hypervisor-agent(linux) + 写 systemd unit 并启用。
+freebsd 拷 easy-hypervisor-agent(freebsd)，写 rc.d 服务启动（base 自带 newfs/zfs/makefs，无需装包）。
+netbsd / alpine 同理。
 
-agent 二进制从 easydev-org/easyvm-agent 的 release 拉（固定 URL），缓存在 <work>。
+agent 二进制统一由 fileos_agent.fetch 从 easy-vm-filemod 的 `agents-v1` release 拉取（Rust，
+protobuf v2 反向通道），缓存在 <work>。
 """
 from __future__ import annotations
 
 import os
 import pathlib
-import urllib.request
 
-AGENT_INSTALL = "/usr/local/bin/easyvm-agent"
+from .fileos_agent import fetch as fetch_agent
+
+AGENT_INSTALL = "/usr/local/bin/easy-hypervisor-agent"
 AGENT_PORT = 47590
 # = THE REVERSE CHANNEL: -connect 10.0.2.2:<port> =======================================
 #
-# easyvm-agent v0.0.8+ has ONE transport: it DIALS OUT (`-connect host:port`) and speaks protocol v2.
+# The Rust agent has ONE transport: it DIALS OUT (`-connect host:port`) and speaks protocol v2.
 # Under qemu user-net the guest reaches the host at 10.0.2.2 (slirp's host alias), so the unit bakes
-# `-connect 10.0.2.2:47590`; the host runs ReverseAgentServer on 127.0.0.1:47590 (see easyfsmod.agent).
-# `latest` is correct again — there is no HTTP-only build to avoid any more.
-AGENT_RELEASE = os.environ.get("EASYFSMOD_AGENT_RELEASE", "latest")
-RELEASE = ("https://github.com/easydev-org/easyvm-agent/releases/%s/download/" % AGENT_RELEASE)
+# `-connect 10.0.2.2:47590`; the host runs ReverseAgentServer on 127.0.0.1:47590 (see fileos.agent).
 # The address the guest dials: 10.0.2.2 is qemu user-net's host loopback alias.
 AGENT_CONNECT = os.environ.get("EASYFSMOD_AGENT_CONNECT", "10.0.2.2:%d" % AGENT_PORT)
-
-
-def fetch_agent(work: pathlib.Path, goos: str) -> pathlib.Path:
-    """拉对应平台的 easyvm-agent 静态二进制到 <work>，返回路径（有缓存）。"""
-    dest = work / ("easyvm-agent-%s-amd64" % goos)
-    if dest.exists() and dest.stat().st_size > 0:
-        return dest
-    url = RELEASE + ("easyvm-agent-%s-amd64" % goos) + (".exe" if goos == "windows" else "")
-    print("agent_inject: 拉 %s" % url, flush=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "easyfsmod"})
-    with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-    dest.chmod(0o755)
-    return dest
 
 
 def _write(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
@@ -53,7 +35,7 @@ def _write(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
 
 
 def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
-    """debian appliance 的 root tree：只写 easyvm-agent + systemd unit。
+    """debian appliance 的 root tree：只写 easy-hypervisor-agent + systemd unit。
 
     fs 工具（e2fsprogs/xfsprogs/btrfs-progs/dosfstools/mtools/util-linux）由 pkgdistro 的 debian
     构建阶段的 packages 列表一并装进 tree（不再在这里 chroot）。这里纯文件写入 agent + unit。
@@ -64,21 +46,21 @@ def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
     bindst.parent.mkdir(parents=True, exist_ok=True)
     bindst.write_bytes(binary.read_bytes())
     bindst.chmod(0o755)
-    # 3) systemd unit，放在 /usr/local/lib/systemd/system（systemd 搜索路径，debian/nixos 通用）。
-    #    v2 反向通道：agent 主动 dial 10.0.2.2:<port>（host 的 ReverseAgentServer 在此监听）。
+    # systemd unit，放在 /usr/local/lib/systemd/system（systemd 搜索路径，debian/nixos 通用）。
+    # v2 反向通道：agent 主动 dial 10.0.2.2:<port>（host 的 ReverseAgentServer 在此监听）。
     unit = (
-        "[Unit]\nDescription=easyvm-agent - reverse-channel agent for host-side disk editing\n"
+        "[Unit]\nDescription=easy-hypervisor-agent - reverse-channel agent for host-side disk editing\n"
         "After=network-online.target\nWants=network-online.target\n\n"
         "[Service]\nUser=root\n"
         "ExecStart=%s -connect %s\nRestart=always\nRestartSec=1\n\n"
         "[Install]\nWantedBy=multi-user.target\n" % (AGENT_INSTALL, AGENT_CONNECT))
-    _write(root / "usr/local/lib/systemd/system/easyvm-agent.service", unit)
+    _write(root / "usr/local/lib/systemd/system/easy-hypervisor-agent.service", unit)
     wants = root / "usr/local/lib/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
-    link = wants / "easyvm-agent.service"
+    link = wants / "easy-hypervisor-agent.service"
     if link.is_symlink() or link.exists():
         link.unlink()
-    link.symlink_to("/usr/local/lib/systemd/system/easyvm-agent.service")
+    link.symlink_to("/usr/local/lib/systemd/system/easy-hypervisor-agent.service")
     print("agent_inject: debian 已写入 agent", flush=True)
 
 
@@ -114,9 +96,9 @@ def inject_freebsd(root: pathlib.Path, work: pathlib.Path) -> None:
         "\n"
         "easyvm_agent_start()\n"
         "{\n"
-        "    echo \"easyvm-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
+        "    echo \"easy-hypervisor-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
         "    /usr/sbin/daemon -f -p /var/run/easyvm_agent.pid \\\n"
-        "        -o /var/log/easyvm-agent.log ${command} ${command_args}\n"
+        "        -o /var/log/easy-hypervisor-agent.log ${command} ${command_args}\n"
         "}\n"
         "\n"
         "load_rc_config $name\n"
@@ -163,8 +145,8 @@ def inject_netbsd(root: pathlib.Path, work: pathlib.Path) -> None:
         "\n"
         "easyvm_agent_start()\n"
         "{\n"
-        "    echo \"easyvm-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
-        "    ${command} ${command_args} > /var/log/easyvm-agent.log 2>&1 &\n"
+        "    echo \"easy-hypervisor-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
+        "    ${command} ${command_args} > /var/log/easy-hypervisor-agent.log 2>&1 &\n"
         "}\n"
         "\n"
         "load_rc_config $name\n"
@@ -182,12 +164,12 @@ def inject_netbsd(root: pathlib.Path, work: pathlib.Path) -> None:
 
 
 def inject_alpine(root: pathlib.Path, work: pathlib.Path) -> None:
-    """alpine appliance：拷 agent + 写 OpenRC 服务（/etc/init.d/easyvm-agent）+ 加入默认 runlevel。
+    """alpine appliance：拷 agent + 写 OpenRC 服务（/etc/init.d/easy-hypervisor-agent）+ 加入默认 runlevel。
 
     与 debian 的 systemd unit 同一个意思：开机由 init 拉起 agent 的 v2 反向通道（dial 10.0.2.2）。
     OpenRC 的 runlevel 是 /etc/runlevels/default/ 里的符号链接，指向 /etc/init.d/ 的服务脚本。
     """
-    binary = fetch_agent(work, "linux")   # linux/amd64 静态 Go 二进制，在 musl/alpine 上直接跑
+    binary = fetch_agent(work, "linux")   # linux/amd64 静态 Rust 二进制，在 musl/alpine 上直接跑
     bindst = root / AGENT_INSTALL.lstrip("/")
     bindst.parent.mkdir(parents=True, exist_ok=True)
     bindst.write_bytes(binary.read_bytes())
@@ -195,24 +177,24 @@ def inject_alpine(root: pathlib.Path, work: pathlib.Path) -> None:
 
     script = (
         "#!/sbin/openrc-run\n"
-        "# easyvm-agent: v2 reverse channel; the agent DIALS 10.0.2.2:%(port)d (host ReverseAgentServer).\n"
-        "name=\"easyvm-agent\"\n"
-        "description=\"easyvm-agent (reverse channel) for host-side disk editing\"\n"
+        "# easy-hypervisor-agent: v2 reverse channel; the agent DIALS 10.0.2.2:%(port)d (host ReverseAgentServer).\n"
+        "name=\"easy-hypervisor-agent\"\n"
+        "description=\"easy-hypervisor-agent (reverse channel) for host-side disk editing\"\n"
         "command=\"%(agent)s\"\n"
         "command_args=\"-connect %(connect)s\"\n"
         "command_background=true\n"
-        "pidfile=\"/run/easyvm-agent.pid\"\n"
-        "output_log=\"/var/log/easyvm-agent.log\"\n"
-        "error_log=\"/var/log/easyvm-agent.log\"\n"
+        "pidfile=\"/run/easy-hypervisor-agent.pid\"\n"
+        "output_log=\"/var/log/easy-hypervisor-agent.log\"\n"
+        "error_log=\"/var/log/easy-hypervisor-agent.log\"\n"
         "depend() { need net; after firewall; }\n"
     ) % {"port": AGENT_PORT, "agent": AGENT_INSTALL, "connect": AGENT_CONNECT}
-    initd = root / "etc/init.d/easyvm-agent"
+    initd = root / "etc/init.d/easy-hypervisor-agent"
     _write(initd, script, mode=0o755)
 
     default = root / "etc/runlevels/default"
     default.mkdir(parents=True, exist_ok=True)
-    link = default / "easyvm-agent"
+    link = default / "easy-hypervisor-agent"
     if link.is_symlink() or link.exists():
         link.unlink()
-    link.symlink_to("/etc/init.d/easyvm-agent")
-    print("agent_inject: alpine 已装 OpenRC 服务 easyvm-agent（default runlevel）", flush=True)
+    link.symlink_to("/etc/init.d/easy-hypervisor-agent")
+    print("agent_inject: alpine 已装 OpenRC 服务 easy-hypervisor-agent（default runlevel）", flush=True)

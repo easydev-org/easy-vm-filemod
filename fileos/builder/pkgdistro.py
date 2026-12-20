@@ -390,8 +390,8 @@ def build(work: pathlib.Path, distro: str) -> None:
     family = spec.get("family") or ("alpine" if distro == "alpine" else distro)
     configure_guest(root, family=family, distro=prefix, session="0")
 
-    # = 装 easyvm-agent + 文件系统工具（appliance 的全部意义） =========================
-    # 构建期 chroot/离线完成：把 debian 的 e2fsprogs/xfsprogs/btrfs-progs 和 easyvm-agent 写进 tree，
+    # = 装 easy-hypervisor-agent + 文件系统工具（appliance 的全部意义） =================
+    # 构建期 chroot/离线完成：把 debian 的 e2fsprogs/xfsprogs/btrfs-progs 和 easy-hypervisor-agent 写进 tree，
     # 再 mke2fs 成盘。这样发布的 debian appliance 一开机就有 agent、就能改 ext4/xfs/btrfs。
     from .agent_inject import inject_debian
     inject_debian(root, work)

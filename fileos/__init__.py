@@ -1,4 +1,4 @@
-"""easyfsmod — edit a disk image's filesystem from the host, by driving an appliance's easyvm-agent.
+"""easyfsmod — edit a disk image's filesystem from the host, by driving an appliance's easy-hypervisor-agent.
 
     from fileos import Editor
     with Editor(work="/tmp/e", fs="ext4",
@@ -13,8 +13,8 @@
         ed.open("blank.qcow2").mkfs().mount() ...
 
 THE SCRIPT RUNS ON THE HOST. There is no daemon and no QEMU Guest Agent: the library starts qemu
-directly, attaches the target disk as /dev/vdb, and talks to `easyvm-agent` (a static Go HTTP agent,
-easydev-org/easyvm-agent) that the APPLIANCE boots. The appliance's own kernel and mkfs/newfs/zpool do
+directly, attaches the target disk as /dev/vdb, and talks to `easy-hypervisor-agent` (the Rust
+reverse-channel agent from easy-vm-filemod's `agents-v1` release) that the APPLIANCE boots. The appliance's own kernel and mkfs/newfs/zpool do
 the filesystem work, so ext4/xfs/btrfs are edited by a Debian appliance and UFS2/ZFS by a FreeBSD one.
 
 WHAT NEEDS TO BE ON THE HOST: `qemu-system-x86_64`, `qemu-img`, and (for speed) `/dev/kvm`; TCG is a
