@@ -450,11 +450,17 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
 
 def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """OpenBSD: ESP (BOOTX64.EFI + /bsd + boot.conf) + read-only ISO9660 root.
+    """OpenBSD: ESP (BOOTX64.EFI) + 8 MiB FFS2 boot partition (p2, A600, /etc/boot.conf only) +
+    read-only ISO9660 root (p3).
 
-    OpenBSD's EFI loader reads /bsd from the root filesystem (FFS by default, ISO9660 with the
-    `cd` fs); we place both /bsd on the ESP and in the ISO root and let the loader find it.
+    OpenBSD's EFI loader cannot read /bsd from FAT or from an ISO9660 partition: it needs an
+    OpenBSD disklabel partition whose fstype is FS_ISO9660 (or FFS). So we keep a tiny FFS2
+    boot partition with just /etc/boot.conf (``boot sd0d:/bsd``), patch its disklabel so part
+    'd' covers the ISO9660 root (p3) with fstype FS_ISO9660, and let the kernel mount sd0d as
+    the root (cd9660). The kernel and all userland live on the ISO9660 root; the FFS partition
+    holds no kernel and no userland.
     """
+    import struct
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
     userland = _need(userland, "userland binary")
@@ -463,11 +469,16 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     if support is None:
         raise SystemExit("fileos_scratch: openbsd needs --support (libs/loader bundle)")
     support = pathlib.Path(support)
+    here = pathlib.Path(__file__).resolve().parent
+    bootfs_tpl = _need(here / "openbsd-bootfs.img.zst", "openbsd bootfs template")
+    mfs_chunks = _need(here / "openbsd-mfs.chunks", "openbsd mfs template")
+
     tree = work / "scratch-root"
     if tree.exists():
         shutil.rmtree(tree)
     tree.mkdir(parents=True)
     n = _fill_with_tree(tree, userland)
+    # /sbin/init must be a real file so argv[0] is /sbin/init (OpenBSD execs it as PID1)
     p = tree / "sbin/init"
     if p.exists() or p.is_symlink():
         p.unlink()
@@ -475,24 +486,73 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     p.chmod(0o755)
     shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
     (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n")
-    (tree / "etc/boot.conf").write_text("stty com0 115200\nset tty com0\n")
-    _copy_support(tree, support)
+    # empty newfs-formatted FFS2 template for mfs mounts (decoded by our init into mmap)
+    (tree / "usr/share/fileos").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(mfs_chunks, tree / "usr/share/fileos/mfs.chunks")
     shutil.copy2(kernel, tree / "bsd")
+    (tree / "bsd").chmod(0o755)
+    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n")
+    _copy_support(tree, support)
+    # static console/null placeholders; Rock Ridge PN records patched to OpenBSD 0,0 and 2,2
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     say("openbsd iso9660 tree: %d applets" % n)
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
                                   [("console", (0, 0)), ("null", (2, 2))])
-    disk, p1s, p2s, disk_mib = _new_gpt(work, "openbsd-scratch.raw", iso.stat().st_size,
-                                        "A600", "OpenBSD disklabel")
-    _put_iso(disk, p2s, iso)
+
+    ESP_MIB = 64
+    BOOT_MIB = 8
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + BOOT_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s = 2048
+    p1e = p1s + ESP_MIB * 2048 - 1
+    p2s = p1e + 1
+    p2e = p2s + BOOT_MIB * 2048 - 1
+    p3s = p2e + 1
+    p3e = total - 34
+    disk = work / "openbsd-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=1",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a600", "-c", "2:OpenBSD boot",
+                    "-n", "3:%d:%d" % (p3s, p3e), "-t", "3:bf01", "-c", "3:root",
+                    str(disk)], check=True, capture_output=True)
+    _put_iso(disk, p3s, iso)
+
+    # ESP: BOOTX64.EFI only
     esp = _new_esp(work, "openbsd-esp.img")
     mmd, mcopy = _mtools(esp)
     mmd("::/EFI", "::/EFI/BOOT")
     mcopy(support / "boot/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
     _put_esp(disk, p1s, esp)
-    return _zst(disk, "openbsd", disk_mib, "ISO9660")
+
+    # FFS2 boot partition from the template, disklabel patched for its position on the GPT disk:
+    #   part a = FFS2 boot (absolute sectors p2s..), part c = whole disk,
+    #   part d = ISO9660 root partition (p3, fstype FS_ISO9660=12).
+    bootfs = work / "openbsd-bootfs.img"
+    subprocess.run(["zstd", "-d", "-q", "-f", str(bootfs_tpl), "-o", str(bootfs)], check=True)
+    boot = bytearray(bootfs.read_bytes())
+    lab = boot[512:512 + 4096]
+    assert struct.unpack_from("<I", lab, 0)[0] == 0x82564557, "openbsd bootfs template has no disklabel"
+    ps, po, poh, psh, ft, pfb, cpg = struct.unpack_from("<IIHHBBH", lab, 148)
+    struct.pack_into("<IIHHBBH", lab, 148, ps, p2s, 0, psh, ft, pfb, cpg)
+    struct.pack_into("<IIHHBBH", lab, 148 + 2 * 16, total, 0, 0, 0, 0, 0, 0)
+    p3size = p3e - p3s + 1
+    struct.pack_into("<IIHHBBH", lab, 148 + 3 * 16, p3size, p3s, 0, 0, 12, 0, 0)
+    cks = 0
+    for i in range(0, 148 + 52 * 16, 2):
+        if i == 136:
+            continue
+        cks ^= struct.unpack_from("<H", lab, i)[0]
+    struct.pack_into("<H", lab, 136, cks)
+    boot[512:512 + 4096] = lab
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(bytes(boot))
+    return _zst(disk, "openbsd", disk_mib, "ISO9660 (8 MiB FFS2 boot conf partition)")
 
 
 BUILDERS = {
