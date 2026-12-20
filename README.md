@@ -43,12 +43,12 @@ Solaris `unix` kernel are kept intact because their loaders need section headers
 files are hardlinked so the ISO stores shared extents, illumos `boot_archive` hardlinks are
 deduplicated, the Solaris `boot_archive` ISO of per-file gzip members is rebuilt at gzip -9 without
 boot splash PNGs/KICONV/NFS, illumos/Solaris unused shared libraries are pruned to the closure of the
-native tools our init runs, and the final raw disk is compressed with `xz -9e` (5–10% smaller than
-`zstd --ultra -22 --long=27` on every image; the Linux kernel itself is built with `CONFIG_KERNEL_XZ=y`).
+native tools our init runs, and the final raw disk is compressed with `zstd --ultra -22 --long=27`
+(fast decompression; xz is not used).
 
-Measured `.raw.xz` sizes (CI, XZ-compressed Linux kernel): linux 9.00 MB, netbsd 2.52 MB,
-freebsd 6.76 MB, openbsd 6.17 MB, dragonfly 3.59 MB, illumos 24.41 MB, solaris 35.41 MB
-(7 OS total 87.86 MB, down from ~170 MB with the original zstd -19 builds). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
+Measured `.raw.zst` sizes: linux 11.76 MB, netbsd 2.69 MB, freebsd 7.18 MB, openbsd 6.48 MB,
+dragonfly 3.80 MB, illumos 25.02 MB, solaris 37.16 MB (7 OS total ~94.1 MB; this is the
+verified size before any further boot_archive/module pruning). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
 illumos unused kernel module trees (HBA firmware, crypto, NFS, UDF/autofs/namefs, storage
 multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: its route/
 dhcpagent path needs them).
@@ -83,4 +83,4 @@ vmfilemod script --fs ext4 --source disk.raw --script ops.json
 ```
 
 Requires `/dev/kvm`, `qemu-system-x86_64` (q35/OVMF), OVMF pflash (`OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`)
-and `zstd`/`xz`.
+and `zstd`.

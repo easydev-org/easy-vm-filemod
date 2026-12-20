@@ -450,9 +450,9 @@ def build_linux_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         d.seek(p1s * 512)
         d.write(e.read())
 
-    out = disk.with_suffix(".raw.xz")
-    with open(out, "wb") as f:
-        subprocess.run(["xz", "-q", "-f", "-9e", "-c", str(disk)], stdout=f, check=True)
+    out = disk.with_suffix(".raw.zst")
+    subprocess.run(["zstd", "-q", "-f", "--ultra", "-22", "--long=27", "--sparse",
+                    str(disk), "-o", str(out)], check=True)
     say("linux iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %d root)"
         % (out, out.stat().st_size, disk_mib, root_mib))
     return out
@@ -567,11 +567,11 @@ def _put_esp(disk: pathlib.Path, p1s: int, esp: pathlib.Path) -> None:
 
 
 def _zst(disk: pathlib.Path, osname: str, disk_mib: int, root_desc: str) -> pathlib.Path:
-    # xz -9e beats zstd --ultra -22 --long=27 on every image (5-10% smaller) and keeps the
-    # decompressor in coreutils/xz on every host.
-    out = disk.with_suffix(".raw.xz")
-    with open(out, "wb") as f:
-        subprocess.run(["xz", "-q", "-f", "-9e", "-c", str(disk)], stdout=f, check=True)
+    # zstd -22 --long=27: keep decompression fast on the host (xz decompression is slower and
+    # the sizes are close); do not use xz for the published images.
+    out = disk.with_suffix(".raw.zst")
+    subprocess.run(["zstd", "-q", "-f", "--ultra", "-22", "--long=27", "--sparse",
+                    str(disk), "-o", str(out)], check=True)
     say("%s iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %s)"
         % (osname, out, out.stat().st_size, disk_mib, root_desc))
     return out

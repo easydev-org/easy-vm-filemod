@@ -33,7 +33,7 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk genisoimage grub-efi-amd64-bin grub-common xz-utils
+            gdisk genisoimage grub-efi-amd64-bin grub-common
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
