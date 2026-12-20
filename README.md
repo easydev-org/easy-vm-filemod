@@ -45,10 +45,10 @@ deduplicated, the Solaris `boot_archive` ISO of per-file gzip members is rebuilt
 boot splash PNGs/KICONV/NFS, illumos/Solaris unused shared libraries are pruned to the closure of the
 native tools our init runs, and the final raw disk is compressed with `zstd --ultra -22 --long=27`.
 
-Measured `.raw.zst` sizes (before -> after): linux 11.76 MB (kernel-bound) -> 11.76 MB,
+Measured `.raw.zst` sizes (original -> minimum build): linux 11.76 MB (kernel-bound, unchanged),
 netbsd 3.13 -> 2.69 MB, freebsd 8.63 -> 7.18 MB, openbsd 7.42 -> 6.48 MB,
 dragonfly 4.02 -> 3.80 MB, illumos 55.85 -> 25.02 MB, solaris 79.11 -> 37.16 MB (7 OS total
-~94.9 MB). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
+170.0 -> 94.1 MB, -44.6%). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
 illumos unused kernel module trees (HBA firmware, crypto, NFS, UDF/autofs/namefs, storage
 multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: its route/
 dhcpagent path needs them).
