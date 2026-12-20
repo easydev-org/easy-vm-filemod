@@ -12,8 +12,36 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 - `internal/oci` — pull appliance disks (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
 - `fileos/` — FileOS disk/kernel builders: 7 OS rootfs import, closure trimming, ESP/root disks,
   kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
-- `.github/workflows/` — `e2e.yml`, `e2e-userland.yml`, `e2e-fileos.yml`, `fileos-rebuild.yml`,
-  `fileos-kernels.yml`, `publish-disks.yml`.
+- `.github/workflows/` — `e2e.yml`, `e2e-userland.yml`, `e2e-fileos.yml`, `e2e-scratch.yml`,
+  `fileos-rebuild.yml`, `fileos-kernels.yml`, `publish-disks.yml`.
+
+## From-scratch ISO9660 FileOS (7 OS)
+
+`fileos/builder/fileos_scratch.py <os>` builds a blank GPT disk for any of the 7 OSes: a 64 MiB
+FAT ESP with a standalone bootloader + the OS kernel, and a read-only ISO9660 root partition.
+The root contains only the self-written `fileos-userland` multicall binary (PID 1 + shell +
+coreutils), the Rust `easy-hypervisor-agent`, and the OS's own runtime libs + a few `/etc`
+device databases — no distro userland (no busybox/bash/dhclient). Writable paths are overlaid
+with tmpfs at boot; the network stack is brought up by the self-written DHCP client (Linux/BSDs)
+or the OS's own `ipadm`/`dhcpagent` driven by our init (illumos/Solaris).
+
+Per-OS boot layout:
+
+| OS | ESP | extra | ISO root |
+|---|---|---|---|
+| linux | GRUB2 standalone + bzImage | — | Rock Ridge (`-R -J`) |
+| freebsd | loader.efi + kernel | — | Rock Ridge |
+| netbsd | bootx64.efi + /netbsd | — | Rock Ridge |
+| openbsd | BOOTX64.EFI | 8 MiB FFS2 boot-conf partition (disklabel part d = ISO root); mfs template | Rock Ridge |
+| dragonfly | boot1.efi stub | 48 MiB UFS1 boot partition (`makefs -t ffs -o version=1`, GPT p2) with loader.efi/loader.conf/dloader.rc + kernel + ehci/xhci.ko | Rock Ridge |
+| illumos | GRUB2 standalone (multiboot2 unix + boot_archive) | — | **Joliet** (hsfs NORRIP ignores Rock Ridge), hardlinked multicall applets, static `illumos-launcher` as /sbin/init |
+| solaris | GRUB2 standalone (multiboot2 Solaris unix + boot_archive) | — | Joliet, e1000 NIC, `nss_files.so.1`, folded security `*.d` attrs, `svc.configd` from the SMF repo |
+
+CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
+illumos, solaris]`). illumos/Solaris runtime support bundles live in release
+`scratch-support-v1` (`illumos-support.tar.zst`, `solaris-support.tar.zst`); the userland comes
+from `easy-vm-userland`'s `build-userland` artifacts and the kernel/agent from `kernels-v1` /
+`agents-v1`.
 
 ## Appliance disks
 
