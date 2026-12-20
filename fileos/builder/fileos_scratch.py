@@ -607,7 +607,10 @@ def build_freebsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     b64 = work / "BOOTX64.EFI"
     shutil.copy2(support / "boot/loader.efi", b64)
     mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
-    mcopy(kernel, "::/boot/kernel/kernel")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/boot/kernel/kernel")
     for sub in ("boot/lua", "boot/defaults"):
         for f in sorted((support / sub).iterdir()):
             if f.is_file():
@@ -718,7 +721,10 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     mmd, mcopy = _mtools(esp)
     mmd("::/EFI", "::/EFI/boot", "::/EFI/NetBSD")
     mcopy(support / "boot/bootx64.efi", "::/EFI/boot/bootx64.efi")
-    mcopy(kernel, "::/netbsd")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/netbsd")
     bc = work / "boot.cfg"
     bc.write_text("timeout=0\ndefault=0\nconsdev=com0\nmenu=FileOS:boot hd0a:/netbsd\n")
     mcopy(bc, "::/boot.cfg")
@@ -792,7 +798,10 @@ def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: p
     mcopy(drc, "::/boot/dloader.rc")
     mcopy(defaults_conf, "::/boot/defaults/loader.conf")
     mcopy(dmenu, "::/boot/defaults/dloader.menu")
-    mcopy(kernel, "::/boot/kernel/kernel")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/boot/kernel/kernel")
     mcopy(ehci, "::/boot/kernel/ehci.ko")
     mcopy(xhci, "::/boot/kernel/xhci.ko")
     _put_esp(disk, p1s, esp)
@@ -1062,6 +1071,34 @@ def _optimize_solaris_boot_archive(path: pathlib.Path) -> None:
     say("solaris boot_archive: %d -> %d bytes (%d files kept)" % (len(d), path.stat().st_size, kept))
 
 
+# Kernel modules present in both illumos and Solaris support bundles that our init never loads:
+# firmware blobs for fibre-channel/PMCS HBAs, unused filesystems, storage-multipath targets, crypto
+# providers, audio/1394/PCMCIA/USB (QEMU uses virtio), e1000g on illumos (virtio-net).
+_IL_SOL_DROP_MODULES = (
+    "kernel/misc/qlc", "kernel/misc/pmcs", "kernel/misc/kgss", "kernel/ipp", "kernel/crypto",
+    "kernel/fs/amd64/nfs", "kernel/sys/amd64/nfs", "kernel/strmod/amd64/rpcmod", "kernel/sys/amd64/rpcmod",
+    "kernel/fs/amd64/udfs", "kernel/fs/amd64/autofs", "kernel/sys/amd64/autofs", "kernel/fs/amd64/namefs",
+    "kernel/drv/amd64/audio", "kernel/drv/amd64/hci1394", "kernel/drv/amd64/pcic", "kernel/drv/amd64/cardbus",
+    "kernel/drv/amd64/stmf", "kernel/drv/amd64/stmf_sbd", "kernel/drv/amd64/sad", "kernel/drv/amd64/fct",
+    "kernel/drv/amd64/fp", "kernel/misc/amd64/scsi_vhci", "kernel/misc/scsi_vhci",
+)
+
+
+def _prune_modules(tree: pathlib.Path, extra: tuple[str, ...] = (),
+                   keep: tuple[str, ...] = ()) -> None:
+    removed = 0
+    for rel in [m for m in _IL_SOL_DROP_MODULES + extra
+                if not any(m == k or m.startswith(k + "/") for k in keep)]:
+        p = tree / rel
+        if p.is_dir():
+            shutil.rmtree(p)
+            removed += 1
+        elif p.exists() or p.is_symlink():
+            p.unlink()
+            removed += 1
+    say("pruned %d unused kernel module trees" % removed)
+
+
 _IL_SOL_TOOLS = [
     "sbin/ipadm", "sbin/dladm", "sbin/dlmgmtd", "sbin/dhcpagent", "sbin/ifconfig",
     "sbin/route", "sbin/soconfig", "sbin/modload", "sbin/modinfo", "usr/sbin/devfsadm",
@@ -1165,6 +1202,7 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
     _prune_libraries(tree, _IL_SOL_TOOLS)
+    _prune_modules(tree, extra=("kernel/drv/amd64/e1000g",))
     _optimize_illumos_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     _optimize_tree(tree)
 
@@ -1347,6 +1385,7 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("solaris iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
     _prune_libraries(tree, _IL_SOL_TOOLS)
+    _prune_modules(tree, keep=("kernel/crypto",))
     _optimize_solaris_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     # Solaris's unix kernel faults in early boot when its section headers/symbols are removed
     # ("Unexpected trap ... unexpected trap in early boot"); keep the kernel intact.

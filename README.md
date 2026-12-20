@@ -46,8 +46,10 @@ boot splash PNGs/KICONV/NFS, illumos/Solaris unused shared libraries are pruned 
 native tools our init runs, and the final raw disk is compressed with `zstd --ultra -22 --long=27`.
 
 Measured `.raw.zst` sizes (before -> after): linux 11.76 MB (kernel-bound) -> 11.76 MB,
-netbsd 3.13 -> 2.91 MB, freebsd 8.63 -> 8.14 MB, openbsd 7.42 -> 6.48 MB,
-dragonfly 4.02 -> 3.98 MB, illumos 55.85 -> 26.75 MB, solaris 79.11 -> 37.16 MB.
+netbsd 3.13 -> 2.69 MB, freebsd 8.63 -> 7.18 MB, openbsd 7.42 -> 6.48 MB,
+dragonfly 4.02 -> 3.80 MB, illumos 55.85 -> 25.02 MB, solaris 79.11 -> 36.88 MB (7 OS total
+~94.7 MB). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
+illumos/Solaris unused kernel module trees (HBA firmware, unused FS, USB/audio) are dropped.
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
 illumos, solaris]`). illumos/Solaris runtime support bundles live in release
