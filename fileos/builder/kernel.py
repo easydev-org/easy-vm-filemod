@@ -93,6 +93,10 @@ SOURCE_URL = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-%s.tar.xz" % VE
 #
 # NO DRM/GPU/FB HERE ON PURPOSE: an easyfsmod appliance is HEADLESS (`-display none`, console=ttyS0).
 KERNEL_FRAGMENT = """\
+# = 更小的 bzImage：用 XZ 代替 gzip 压缩内核（约省 2 MB）================================
+CONFIG_KERNEL_XZ=y
+# CONFIG_KERNEL_GZIP is not set
+# CONFIG_KERNEL_ZSTD is not set
 # = 目标盘文件系统（appliance 要 mkfs/mount 这些盘）=====================================
 CONFIG_BTRFS_FS=y
 CONFIG_BTRFS_FS_POSIX_ACL=y
