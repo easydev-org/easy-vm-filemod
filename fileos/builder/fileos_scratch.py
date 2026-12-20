@@ -172,8 +172,13 @@ def build_linux_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         "console=ttyS0,115200 init=/bin/init\n}\n")
     bootx64 = work / "scratch-BOOTX64.EFI"
     mods = "part_gpt part_msdos fat iso9660 linux normal echo search search_label"
+    # grub-mkstandalone defaults to embedding every module, every locale/theme/font (~6.7 MB).
+    # Install only the modules we use and drop locales/themes/fonts; --compress=gz shrinks the
+    # embedded memdisk to ~0.94 MB (xz is rejected by grub-mkstandalone 2.14 for .mod files).
     subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(bootx64),
-                    "--modules=" + mods, "boot/grub/grub.cfg=%s" % cfg], check=True, capture_output=True)
+                    "--install-modules=" + mods, "--modules=" + mods,
+                    "--locales=", "--themes=", "--fonts=", "--compress=gz",
+                    "boot/grub/grub.cfg=%s" % cfg], check=True, capture_output=True)
     subprocess.run(["mcopy", "-o", "-i", str(esp), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"],
                    check=True, env=env)
     with open(disk, "r+b") as d, open(esp, "rb") as e:
@@ -799,7 +804,9 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     b64 = work / "illumos-BOOTX64.EFI"
     mods = "part_gpt part_msdos fat iso9660 multiboot2 normal echo search search_label gzio"
     subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(b64),
-                    "--modules=" + mods, "boot/grub/grub.cfg=%s" % cfg],
+                    "--install-modules=" + mods, "--modules=" + mods,
+                    "--locales=", "--themes=", "--fonts=", "--compress=gz",
+                    "boot/grub/grub.cfg=%s" % cfg],
                    check=True, capture_output=True)
     mmd, mcopy = _mtools(esp)
     mmd("::/EFI", "::/EFI/BOOT")
@@ -971,7 +978,9 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     b64 = work / "solaris-BOOTX64.EFI"
     mods = "part_gpt part_msdos fat iso9660 multiboot2 normal echo search search_label gzio"
     subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(b64),
-                    "--modules=" + mods, "boot/grub/grub.cfg=%s" % cfg],
+                    "--install-modules=" + mods, "--modules=" + mods,
+                    "--locales=", "--themes=", "--fonts=", "--compress=gz",
+                    "boot/grub/grub.cfg=%s" % cfg],
                    check=True, capture_output=True)
     mmd, mcopy = _mtools(esp)
     mmd("::/EFI", "::/EFI/BOOT")
