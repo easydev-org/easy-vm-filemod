@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -128,6 +128,13 @@ jobs:
               cp work/support/usr/mdec/BOOTX64.EFI work/support/boot/BOOTX64.EFI
               rm -rf work/support/usr/mdec
               ls -la work/support/usr/lib work/support/usr/libexec work/support/boot ;;
+            dragonfly)
+              cp work/kernels/dragonfly-kernel work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-dragonfly-amd64'
+              cp work/agents/easy-hypervisor-agent-dragonfly-amd64 work/agent
+              # DragonFly runtime libs (libc.so.8, ld-elf.so.2, libpthread, libexecinfo) bundled
+              tar -xzf fileos/builder/dragonfly-libs.tgz -C work/support --exclude='ref/*'
+              ls -la work/support/lib work/support/libexec work/support/usr/lib ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)

@@ -448,6 +448,111 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
 
 
 
+def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                            kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """DragonFly: ESP (boot1.efi stub) + 48 MiB UFS1 boot partition (p2, a503) + ISO9660 root (p3).
+
+    DragonFly's EFI loader is a two-stage design: the ESP holds only the small boot1.efi stub,
+    which finds /boot/loader.efi on a UFS partition. The loader reads /boot/loader.conf from that
+    UFS partition (vfs.root.mountfrom="cd9660:vbd0s2"), then the kernel mounts the ISO9660 root.
+    The boot partition is built on Linux with makefs -t ffs -o version=1 (UFS1; DragonFly's loader
+    searches SBLOCK_UFS1 at 0x2000, which makefs writes), and carries only /boot/loader.efi,
+    /boot/loader.conf, /boot/dloader.rc, /boot/defaults/*, /boot/kernel/kernel, ehci.ko, xhci.ko.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "dragonfly agent binary")
+    kernel = _need(kernel, "dragonfly kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: dragonfly needs --support (libs bundle)")
+    support = pathlib.Path(support)
+    here = pathlib.Path(__file__).resolve().parent
+    loader = _need(here / "dragonfly-loader.efi", "dragonfly EFI loader")
+    boot1 = _need(here / "dragonfly-boot1.efi", "dragonfly boot1 stub")
+    defaults_conf = _need(here / "dragonfly-loader.conf", "dragonfly defaults/loader.conf")
+    dmenu = _need(here / "dragonfly-dloader.menu", "dragonfly defaults/dloader.menu")
+    drc = _need(here / "dragonfly-dloader.rc", "dragonfly dloader.rc")
+    ehci = _need(here / "dragonfly-ehci.ko", "dragonfly ehci.ko")
+    xhci = _need(here / "dragonfly-xhci.ko", "dragonfly xhci.ko")
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    n = _fill_with_tree(tree, userland)
+    p = tree / "sbin/init"
+    if p.exists() or p.is_symlink():
+        p.unlink()
+    shutil.copy2(userland, p)
+    p.chmod(0o755)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    (tree / "etc/fstab").write_text("/dev/vbd0s2 / cd9660 ro 0 0\n"
+                                    "devfs /dev devfs rw 0 0\n"
+                                    "tmpfs /tmp tmpfs rw 0 0\n")
+    _copy_support(tree, support)
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("dragonfly iso9660 tree: %d applets" % n)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
+                                  [("console", (0, 0)), ("null", (2, 2))])
+
+    # UFS1 boot partition
+    boottree = work / "df-bootroot"
+    if boottree.exists():
+        shutil.rmtree(boottree)
+    for d in ("boot/defaults", "boot/kernel"):
+        (boottree / d).mkdir(parents=True)
+    shutil.copy2(loader, boottree / "boot/loader.efi")
+    (boottree / "boot/loader.conf").write_text(
+        'vfs.root.mountfrom="cd9660:vbd0s2"\nconsole="comconsole"\n'
+        'comconsole_speed="115200"\nautoboot_delay="0"\n')
+    shutil.copy2(drc, boottree / "boot/dloader.rc")
+    shutil.copy2(defaults_conf, boottree / "boot/defaults/loader.conf")
+    shutil.copy2(dmenu, boottree / "boot/defaults/dloader.menu")
+    shutil.copy2(kernel, boottree / "boot/kernel/kernel")
+    shutil.copy2(ehci, boottree / "boot/kernel/ehci.ko")
+    shutil.copy2(xhci, boottree / "boot/kernel/xhci.ko")
+    bootfs = work / "dragonfly-boot.raw"
+    bootfs.unlink(missing_ok=True)
+    r = subprocess.run(["makefs", "-t", "ffs", "-s", "48m",
+                        "-o", "version=1,bsize=16384,fsize=2048",
+                        str(bootfs), str(boottree)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("makefs dragonfly boot failed: %s" % (r.stderr or r.stdout)[-400:])
+
+    ESP_MIB = 64
+    BOOT_MIB = 48
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + BOOT_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s = 2048
+    p1e = p1s + ESP_MIB * 2048 - 1
+    p2s = p1e + 1
+    p2e = p2s + BOOT_MIB * 2048 - 1
+    p3s = p2e + 1
+    p3e = total - 34
+    disk = work / "dragonfly-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=1",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a503", "-c", "2:boot",
+                    "-n", "3:%d:%d" % (p3s, p3e), "-t", "3:bf01", "-c", "3:root",
+                    str(disk)], check=True, capture_output=True)
+    with open(disk, "r+b") as f:
+        f.seek(p3s * 512); f.write(iso.read_bytes())
+        f.seek(p2s * 512); f.write(bootfs.read_bytes())
+    esp = _new_esp(work, "dragonfly-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(boot1, "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "dragonfly", disk_mib, "ISO9660 (48 MiB UFS1 boot partition)")
+
+
 def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
     """OpenBSD: ESP (BOOTX64.EFI) + 8 MiB FFS2 boot partition (p2, A600, /etc/boot.conf only) +
@@ -560,6 +665,7 @@ BUILDERS = {
     "freebsd": build_freebsd_scratch,
     "netbsd": build_netbsd_scratch,
     "openbsd": build_openbsd_scratch,
+    "dragonfly": build_dragonfly_scratch,
 }
 
 
