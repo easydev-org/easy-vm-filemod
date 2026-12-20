@@ -756,6 +756,16 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
                    2400, "copy")
         if "COPY_OK" not in o:
             raise SystemExit("dragonfly rebuild: copy failed: %s" % o[-300:])
+        # Guard against chained-trim regression: an old disk that already lost the private libs
+        # (dangling /usr/lib/priv/libprivate_*.so symlinks) would silently produce a broken
+        # appliance whose `ls`/`hammer2` fail with "Shared object ... not found".
+        rc, o = sh("for f in /new/lib/libprivate_crypto.so.50 /new/lib/libprivate_ssl.so.53 "
+                   "/new/lib/priv/libprivate_ncurses.so.60 /new/lib/priv/libprivate_panel.so.60 "
+                   "/new/lib/priv/libprivate_zstd.so.3 /new/usr/lib/libprivate_ldns.so.3 "
+                   "/new/usr/lib/libprivate_ssh.so.5; do "
+                   "test -e \"$f\" || echo MISSING $f; done; echo LIBS_CHECKED", 60, "libs")
+        if "MISSING" in o:
+            raise SystemExit("dragonfly rebuild: old disk is missing private libs: %s" % o[-400:])
         sh("mkdir -p /new/dev /new/proc /new/tmp /new/var/run; chmod 1777 /new/tmp; "
            "printf 'FileOS\\n' > /new/etc/hostname; "
            "printf '\\nFileOS 1.0 (DragonFly VM Appliance)\\n\\n' > /new/etc/motd; "
@@ -899,6 +909,21 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
                 say("%s boot_archive: %d bytes sha1=%s" % (osname, len(raw), h))
             except Exception as e:
                 say("%s boot_archive rebuild skipped: %s" % (osname, e))
+        # Verify the ZFS toolchain is still fully usable: zpool/zfs/fstyp load libzfs -> libcrypto
+        # -> libcryptoutil/libucrypto, and libzstd; a trim that removes any of them leaves dangling
+        # /usr/lib symlinks and the appliance can no longer import/mount ZFS pools.
+        _need = ["/lib/amd64/libcryptoutil.so.1", "/usr/lib/64/libzstd.so.1"]
+        if osname == "solaris":
+            _need += ["/lib/amd64/libucrypto.so.1", "/usr/lib/64/libucrypto.so.1"]
+        rc, o = ag.exec(
+            "miss=0; for f in " + " ".join(_need) + "; do "
+            "[ -e \"$f\" ] || { echo MISSING $f; miss=1; }; done; "
+            "/sbin/zpool list >/dev/null 2>&1 || { echo ZPOOL_BROKEN; miss=1; }; "
+            "/sbin/zfs list >/dev/null 2>&1 || { echo ZFS_BROKEN; miss=1; }; "
+            "echo ZFS_LIBS_CHECKED miss=$miss", timeout=120)
+        if "MISSING" in (o or "") or "BROKEN" in (o or ""):
+            raise SystemExit("%s trim: ZFS toolchain broken after trim: %s" % (osname, (o or "")[-400:]))
+        say("%s trim: %s" % (osname, (o or "").strip().splitlines()[-1][:160]))
         # zero-fill free space (sparse raw compresses much better)
         ag.exec("dd if=/dev/zero of=/zerofill bs=1048576 2>/dev/null; rm -f /zerofill; sync; sync", timeout=1800)
         try:

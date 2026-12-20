@@ -198,3 +198,4 @@ platform/i86pc/amd64/updates
 var/sadm
 var/pkg
 etc/svc/volatile
+etc/zfs/zpool.cache

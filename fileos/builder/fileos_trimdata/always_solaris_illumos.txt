@@ -22,6 +22,7 @@ libcontract*.so*
 libcrypt*.so*
 libcrypto*.so*
 libcryptoutil*.so*
+libucrypto*.so*
 libctf*.so*
 libcurl*.so*
 libcurses*.so*
