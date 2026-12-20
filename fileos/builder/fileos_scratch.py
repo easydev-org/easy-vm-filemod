@@ -1076,7 +1076,7 @@ def _optimize_solaris_boot_archive(path: pathlib.Path) -> None:
 # providers, audio/1394/PCMCIA/USB (QEMU uses virtio), e1000g on illumos (virtio-net).
 _IL_SOL_DROP_MODULES = (
     "kernel/misc/qlc", "kernel/misc/pmcs", "kernel/misc/kgss", "kernel/ipp", "kernel/crypto",
-    "kernel/fs/amd64/nfs", "kernel/sys/amd64/nfs", "kernel/strmod/amd64/rpcmod", "kernel/sys/amd64/rpcmod",
+    "kernel/strmod/amd64/rpcmod", "kernel/sys/amd64/rpcmod",
     "kernel/fs/amd64/udfs", "kernel/fs/amd64/autofs", "kernel/sys/amd64/autofs", "kernel/fs/amd64/namefs",
     "kernel/drv/amd64/audio", "kernel/drv/amd64/hci1394", "kernel/drv/amd64/pcic", "kernel/drv/amd64/cardbus",
     "kernel/drv/amd64/stmf", "kernel/drv/amd64/stmf_sbd", "kernel/drv/amd64/sad", "kernel/drv/amd64/fct",
@@ -1202,7 +1202,8 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
     _prune_libraries(tree, _IL_SOL_TOOLS)
-    _prune_modules(tree, extra=("kernel/drv/amd64/e1000g",))
+    _prune_modules(tree, extra=("kernel/drv/amd64/e1000g", "kernel/fs/amd64/nfs",
+                                "kernel/sys/amd64/nfs"))
     _optimize_illumos_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     _optimize_tree(tree)
 
