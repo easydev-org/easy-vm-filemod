@@ -110,6 +110,21 @@ chmod 755 /opt/easyfsmod/bin/easy-hypervisor-agent
 
 cat > /opt/easyfsmod/bin/start-agent.sh <<'EOS'
 #!/bin/sh
+# Fast boots (e.g. easy-hypervisor) can run nwamd before the NIC driver attaches, leaving
+# net0 disabled; wait for net0 and restart network/physical once to recover.
+i=0
+while [ $i -lt 20 ]; do
+  /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok' && break
+  /usr/bin/sleep 1; i=$((i+1))
+done
+if ! /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok'; then
+  /usr/sbin/svcadm restart svc:/network/physical:default >/dev/null 2>&1
+  i=0
+  while [ $i -lt 30 ]; do
+    /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok' && break
+    /usr/bin/sleep 1; i=$((i+1))
+  done
+fi
 /usr/bin/pkill -f 'easy-hypervisor-agent -connect' 2>/dev/null
 /opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:{port} >/var/log/easy-hypervisor-agent.log 2>&1 &
 exit 0

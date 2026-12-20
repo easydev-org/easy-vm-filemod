@@ -928,6 +928,40 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         if "MISSING" in (o or "") or "BROKEN" in (o or ""):
             raise SystemExit("%s trim: ZFS toolchain broken after trim: %s" % (osname, (o or "")[-400:]))
         say("%s trim: %s" % (osname, (o or "").strip().splitlines()[-1][:160]))
+        # Make the agent startup resilient to fast-boot NWAM races (easy-hypervisor boots
+        # noticeably faster than qemu, so nwamd can enumerate datalinks before the NIC driver
+        # attaches and leave net0 disabled).  Wait for net0, then restart network/physical once
+        # if needed.  This file is only rewritten when the image uses the /opt/easyfsmod layout.
+        if osname in ("solaris", "illumos"):
+            try:
+                chk = ag.exec("test -f /opt/easyfsmod/bin/start-agent.sh && echo yes || echo no", timeout=30)
+                if "yes" in (chk[1] or ""):
+                    ag.exec(
+                        "cat > /opt/easyfsmod/bin/start-agent.sh <<'EOS'\n"
+                        "#!/bin/sh\n"
+                        "i=0\n"
+                        "while [ $i -lt 20 ]; do\n"
+                        "  /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok' && break\n"
+                        "  /usr/bin/sleep 1; i=$((i+1))\n"
+                        "done\n"
+                        "if ! /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok'; then\n"
+                        "  /usr/sbin/svcadm restart svc:/network/physical:default >/dev/null 2>&1\n"
+                        "  i=0\n"
+                        "  while [ $i -lt 30 ]; do\n"
+                        "    /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok' && break\n"
+                        "    /usr/bin/sleep 1; i=$((i+1))\n"
+                        "  done\n"
+                        "fi\n"
+                        "A=/opt/easyfsmod/bin/easyvm-agent; [ -x /opt/easyfsmod/bin/easy-hypervisor-agent ] && A=/opt/easyfsmod/bin/easy-hypervisor-agent\n"
+                        "/usr/bin/pkill -f 'agent -connect' 2>/dev/null\n"
+                        "\"$A\" -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
+                        "exit 0\n"
+                        "EOS\n"
+                        "chmod 755 /opt/easyfsmod/bin/start-agent.sh; sync; sync",
+                        timeout=60)
+                    say("%s: patched start-agent.sh with net0 wait" % osname)
+            except Exception as e:
+                say("%s: start-agent patch skipped: %s" % (osname, e))
         # zero-fill free space (sparse raw compresses much better)
         ag.exec("dd if=/dev/zero of=/zerofill bs=1048576 2>/dev/null; rm -f /zerofill; sync; sync", timeout=1800)
         try:
