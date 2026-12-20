@@ -912,9 +912,10 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         # Verify the ZFS toolchain is still fully usable: zpool/zfs/fstyp load libzfs -> libcrypto
         # -> libcryptoutil/libucrypto, and libzstd; a trim that removes any of them leaves dangling
         # /usr/lib symlinks and the appliance can no longer import/mount ZFS pools.
-        _need = ["/lib/amd64/libcryptoutil.so.1", "/usr/lib/64/libzstd.so.1"]
+        _need = ["/lib/amd64/libcryptoutil.so.1"]
         if osname == "solaris":
             _need += ["/lib/amd64/libucrypto.so.1", "/usr/lib/64/libucrypto.so.1",
+                      "/usr/lib/64/libzstd.so.1",
                       "/usr/lib/64/libpython3.11.so.1.0", "/usr/lib/fm/amd64/libtopo.so.1",
                       "/usr/lib/straddr.so.2", "/usr/lib/rad/rad",
                       "/usr/sbin/bootadm", "/usr/sbin/sysobjadm"]
