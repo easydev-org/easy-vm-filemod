@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -135,6 +135,16 @@ jobs:
               # DragonFly runtime libs (libc.so.8, ld-elf.so.2, libpthread, libexecinfo) bundled
               tar -xzf fileos/builder/dragonfly-libs.tgz -C work/support --exclude='ref/*'
               ls -la work/support/lib work/support/libexec work/support/usr/lib ;;
+            illumos)
+              cp work/kernels/illumos-unix work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-illumos-amd64'
+              cp work/agents/easy-hypervisor-agent-illumos-amd64 work/agent
+              # illumos runtime support bundle: 64/32-bit libs, kernel modules, devfsadm/dlmgmtd/
+              # ipmgmtd/dhcpagent/ipadm/dladm/ifconfig, /etc device tables, boot_archive
+              gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'illumos-support.tar.zst'
+              zstd -dc work/support/illumos-support.tar.zst | tar xf - -C work/support
+              rm -f work/support/illumos-support.tar.zst
+              ls -la work/support work/support/sbin work/support/lib | head -40 ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
@@ -155,8 +165,11 @@ jobs:
           sudo chmod -R a+rX work/scratch
           python3 - <<'PY2'
           import pathlib, subprocess
+          import os
+          joliet = os.environ.get("OS") in ("illumos", "solaris")
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
-              out = subprocess.run(["isoinfo", "-l", "-R", "-i", str(iso)], capture_output=True, text=True).stdout
+              out = subprocess.run(["isoinfo", "-l", "-J" if joliet else "-R", "-i", str(iso)],
+                                   capture_output=True, text=True).stdout
               for banned in ("busybox", "bash", "dash", "dhclient", "udhcpc", "dhcpcd"):
                   assert banned not in out, "distro binary %r present in ISO9660 root" % banned
               assert "fileos-userland" in out

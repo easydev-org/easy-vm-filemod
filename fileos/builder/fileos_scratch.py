@@ -660,12 +660,155 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     return _zst(disk, "openbsd", disk_mib, "ISO9660 (8 MiB FFS2 boot conf partition)")
 
 
+def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
+
+    The illumos kernel (unix) is a multiboot2 ELF loaded by GRUB from the ESP together with the
+    gzip'd boot_archive module; rootconf mounts the ISO as hsfs. hsfs_mountroot() passes
+    NORRIP, so the ISO MUST be built with Joliet (-J), not Rock Ridge; genisoimage -J does not
+    store symlinks, so every tree entry is a real file or a hardlink to the multicall binary.
+    The static illumos-launcher is /sbin/init: it opens the devfs console, sets fds 0..2 and
+    execve()s /bin/fileos-userland initd (the dynamic Rust userland would abort before /dev/null
+    exists). Network storage/io kernel modules, 64/32-bit runtime libs, devfsadm, dlmgmtd,
+    ipmgmtd, dhcpagent, ipadm/dladm/ifconfig/route/soconfig and /etc tables come from the
+    illumos support bundle (release scratch-support-v1); only the kernel and the self-written
+    userland/agent are supplied separately.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "illumos agent binary")
+    kernel = _need(kernel, "illumos unix kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: illumos needs --support (illumos support bundle)")
+    support = pathlib.Path(support)
+    here = pathlib.Path(__file__).resolve().parent
+    launcher = _need(here / "illumos-launcher", "illumos static launcher")
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _fill_with_tree(tree, userland)
+    # Junctions on Joliet: replace symlinks with hardlinks to the multicall binary.
+    for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    binp = tree / "bin/fileos-userland"
+    for a in list((tree / "bin").iterdir()) + list((tree / "usr/bin").iterdir()):
+        if a.is_symlink():
+            a.unlink()
+            os.link(binp, a)
+    for link in ("bin/init", "bin/sh", "bin/userland"):
+        p = tree / link
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        os.link(binp, p)
+    p = tree / "sbin/init"
+    if p.exists() or p.is_symlink():
+        p.unlink()
+    shutil.copy2(launcher, p)
+    p.chmod(0o755)
+
+    _copy_support(tree, support)
+    # replace symlinks copied from support with their real files (ISO/Joliet has no symlinks)
+    for src in sorted(support.rglob("*")):
+        if src.is_symlink():
+            real = src.resolve()
+            dst = tree / src.relative_to(support)
+            if real.is_file():
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                shutil.copy2(real, dst)
+            elif dst.is_symlink():
+                dst.unlink()
+
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "etc/ipadm", "etc/dladm", "etc/dhcp",
+              "etc/dev", "etc/devices", "dev", "devices", "proc", "tmp", "var/run", "var/log",
+              "root", "mnt", "system/contract", "system/object", "system/boot", "etc/mnttab",
+              "etc/dfs/sharetab", "usr/kernel", "etc/sock2path.d"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    rel = tree / "platform/i86pc/kernel/amd64/unix"
+    rel.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kernel, rel)
+    (tree / "etc/hostname").write_text("FileOS\n")
+    (tree / "etc/hosts").write_text("127.0.0.1 localhost\n")
+    (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
+    (tree / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n"
+                                     "nobody:*:65534:65534:nobody:/:/nonexistent\n")
+    (tree / "etc/group").write_text("root:*:0:\nsys:*:3:\nbin:*:2:\nnobody:*:65534:\n")
+    (tree / "etc/netconfig").write_text(
+        "udp tpi_cots_ord v inet udp /dev/udp - -\n"
+        "tcp tpi_cots_ord v inet tcp /dev/tcp - -\n"
+        "ticlts tpi_cots v loopback - /dev/ticlts udp -\n"
+        "ticots tpi_cots v loopback - /dev/ticots udp -\n"
+        "ticotsord tpi_cots_ord v loopback - /dev/ticotsord udp -\n")
+    (tree / "etc/system").write_text(
+        "forceload: drv/vioif\nforceload: drv/dld\nforceload: misc/mac\nforceload: misc/dls\n"
+        "forceload: misc/mac_ether\nforceload: misc/virtio\nforceload: misc/neti\n"
+        "set zfs:zpool_cachefile = \"none\"\nset zfs:zfs_arc_max = 0x4000000\n")
+    (tree / "etc/os-release").write_text(
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
+    say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+
+    # hsfs_mountroot() ignores Rock Ridge (NORRIP): the ISO must be Joliet, without -R.
+    iso = work / "scratch-root.iso"
+    iso.unlink(missing_ok=True)
+    subprocess.run(["genisoimage", "-quiet", "-J", "-V", "FILEOS_ROOT", "-o", str(iso), str(tree)],
+                   check=True)
+    say("iso9660 root: %d bytes" % iso.stat().st_size)
+
+    ESP_MIB = 64
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s, p1e = 256, 256 + ESP_MIB * 2048 - 1
+    p2s = p1e + 1
+    p2e = total - 34
+    disk = work / "illumos-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=1",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:bf01", "-c", "2:root",
+                    str(disk)], check=True, capture_output=True)
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(iso.read_bytes())
+
+    esp = _new_esp(work, "illumos-esp.img")
+    cfg = work / "illumos-grub.cfg"
+    cfg.write_text(
+        "set timeout=0\nset default=0\n"
+        'menuentry "FileOS 1.0 (scratch ISO9660 root)" {\n'
+        "  search --no-floppy --file --set=root /platform/i86pc/kernel/amd64/unix\n"
+        "  set kern=/platform/i86pc/kernel/amd64/unix\n"
+        "  multiboot2 $kern $kern -B console=ttya -B os_console=ttya -B fstype=hsfs\n"
+        "  insmod gzio\n"
+        "  module2 /platform/i86pc/amd64/boot_archive\n"
+        "  boot\n}\n")
+    b64 = work / "illumos-BOOTX64.EFI"
+    mods = "part_gpt part_msdos fat iso9660 multiboot2 normal echo search search_label gzio"
+    subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(b64),
+                    "--modules=" + mods, "boot/grub/grub.cfg=%s" % cfg],
+                   check=True, capture_output=True)
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "illumos", disk_mib, "ISO9660 (Joliet, hsfs)")
+
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
     "netbsd": build_netbsd_scratch,
     "openbsd": build_openbsd_scratch,
     "dragonfly": build_dragonfly_scratch,
+    "illumos": build_illumos_scratch,
 }
 
 
