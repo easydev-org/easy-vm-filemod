@@ -64,7 +64,10 @@ jobs:
               ("freebsd", "disk-freebsd", "qemu-xhci"),
               ("dragonfly", "disk-dragonfly", "usb-ehci"),
               ("illumos", "disk-illumos", "qemu-xhci"),
-              ("solaris", "disk-solaris", "qemu-xhci"),
+              # Solaris 11.4's xhci driver does not enumerate QEMU's emulated USB3 disk and the
+              # agent wedges after a usb-storage hotplug on qemu-xhci; EHCI (USB2) works for both
+              # boot and runtime hotplug (same choice as fileos/editor.py and e2e-scratch.yml).
+              ("solaris", "disk-solaris", "usb-ehci"),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
