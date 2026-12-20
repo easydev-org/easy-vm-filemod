@@ -119,8 +119,8 @@ jobs:
               ls -la work/support/lib work/support/boot work/support/usr/lib work/support/libexec ;;
             openbsd)
               cp work/kernels/openbsd-bsd work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-openbsd-amd64'
-              cp work/agents/easy-hypervisor-agent-openbsd-amd64 work/agent
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-openbsd8-amd64'
+              cp work/agents/easy-hypervisor-agent-openbsd8-amd64 work/agent
               # OpenBSD runtime libs + ld.so + UEFI BOOTX64.EFI from the official 8.0 base set
               curl -fsSL -o work/base80.tgz https://cdn.openbsd.org/pub/OpenBSD/8.0/amd64/base80.tgz
               mkdir -p work/support/usr/lib work/support/usr/libexec work/support/boot
