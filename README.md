@@ -47,8 +47,14 @@ native tools our init runs, and the final raw disk is compressed with `zstd --ul
 (fast decompression; xz is not used).
 
 Measured `.raw.zst` sizes: linux 11.76 MB, netbsd 2.69 MB, freebsd 7.18 MB, openbsd 6.48 MB,
-dragonfly 3.80 MB, illumos 25.02 MB, solaris 37.16 MB (7 OS total ~94.1 MB; this is the
-verified size before any further boot_archive/module pruning). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
+dragonfly 3.80 MB, illumos 21.90 MB, solaris 36.10 MB (7 OS total ~90.0 MB).
+
+Extra mo dule pruning (kept: virtio/e1000 networking, USB hotplug, console, ZFS/ISO/HFS/tmpfs/procfs,
+crypto, namefs, rpc/NFS on Solaris): QEMU-unused physical hardware drivers are dropped from the
+ISO root AND from both `boot_archive`s (HBA firmware qlc/pmcs/kgss, IPP traffic management,
+audio/1394/PCMCIA/CardBus, storage multipath stmf/sad/fct/fp, physical NICs, ipsec/rds, unused USB
+serial/audio minor drivers, udfs/autofs/nfs on illumos). illumos 25.02 -> 21.90 MB zst,
+solaris 37.16 -> 36.10 MB zst. Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
 illumos unused kernel module trees (HBA firmware, crypto, NFS, UDF/autofs/namefs, storage
 multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: its route/
 dhcpagent path needs them).

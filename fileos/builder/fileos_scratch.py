@@ -945,6 +945,30 @@ def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
     out = bytearray()
     o = 0
     first: set[tuple[bytes, bytes]] = set()
+    drop = ("kernel/misc/qlc/", "kernel/misc/pmcs/", "kernel/misc/kgss/", "kernel/ipp/",
+            "kernel/drv/amd64/audio", "kernel/drv/amd64/hci1394", "kernel/drv/amd64/pcic",
+            "kernel/drv/amd64/cardbus", "kernel/drv/amd64/stmf", "kernel/drv/amd64/stmf_sbd",
+            "kernel/drv/amd64/sad", "kernel/drv/amd64/fct", "kernel/drv/amd64/fp",
+            "kernel/misc/amd64/scsi_vhci", "kernel/misc/scsi_vhci", "kernel/drv/amd64/scsi_vhci",
+            "kernel/misc/amd64/klmmod", "kernel/misc/amd64/klmops", "kernel/misc/amd64/net80211",
+            "kernel/drv/amd64/net80211", "kernel/misc/amd64/sol_ofs", "kernel/misc/amd64/fctl",
+            "kernel/misc/amd64/softmac", "kernel/drv/amd64/softmac", "kernel/misc/amd64/dca",
+            "kernel/drv/amd64/dca", "kernel/drv/amd64/ixgbe", "kernel/drv/amd64/igb",
+            "kernel/drv/amd64/igbvf", "kernel/drv/amd64/bge", "kernel/drv/amd64/iprb",
+            "kernel/misc/amd64/ibdma", "kernel/misc/amd64/rpcsec", "kernel/misc/amd64/rpcsec_gss",
+            "kernel/misc/amd64/rpcsec_gss_mech", "kernel/drv/amd64/rds",
+            "kernel/socketmod/amd64/sockrds", "kernel/drv/amd64/ipsecah",
+            "kernel/drv/amd64/ipsecesp", "kernel/strmod/amd64/ipsecah",
+            "kernel/strmod/amd64/ipsecesp", "kernel/drv/amd64/keysock",
+            "kernel/drv/amd64/spdsock", "kernel/drv/amd64/usbvc",
+            "kernel/drv/amd64/usbsksp", "kernel/drv/amd64/usbsacm",
+            "kernel/drv/amd64/usbftdi", "kernel/drv/amd64/usbsprl",
+            "kernel/drv/amd64/usbser_edge", "kernel/strmod/amd64/usbkbm",
+            "kernel/strmod/amd64/usbms", "kernel/strmod/amd64/usbwcm",
+            "kernel/strmod/amd64/usb_ah", "kernel/misc/amd64/usbgem",
+            "kernel/misc/amd64/usba10", "kernel/misc/amd64/usbs49_fw",
+            "kernel/fs/amd64/udfs", "kernel/fs/amd64/autofs", "kernel/sys/amd64/autofs",
+            "kernel/fs/amd64/nfs", "kernel/sys/amd64/nfs", "kernel/misc/amd64/nfs_dlboot")
     while o + 76 <= len(raw):
         h = raw[o:o + 76]
         if h[:6] != b"070707":
@@ -959,6 +983,9 @@ def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
         if name == "TRAILER!!!":
             out += raw[o:end] + data
             break
+        if any(name.lower().startswith(x) for x in drop):
+            o = end + fs
+            continue
         key = (dev, ino)
         if fs > 0 and nlink > 1:
             if key in first:
@@ -1041,7 +1068,27 @@ def _optimize_solaris_boot_archive(path: pathlib.Path) -> None:
 
     walk(struct.unpack_from("<I", rr, 2)[0], struct.unpack_from("<I", rr, 10)[0])
     drop_prefix = ("boot/solaris/boot-images/", "kernel/kiconv/", "kernel/fs/amd64/nfs",
-                   "kernel/sys/amd64/nfs")
+                   "kernel/sys/amd64/nfs",
+                   "kernel/misc/qlc/", "kernel/misc/pmcs/", "kernel/misc/kgss/", "kernel/ipp/",
+                   "kernel/drv/amd64/audio", "kernel/drv/amd64/hci1394", "kernel/drv/amd64/pcic",
+                   "kernel/drv/amd64/cardbus", "kernel/drv/amd64/stmf", "kernel/drv/amd64/stmf_sbd",
+                   "kernel/drv/amd64/sad", "kernel/drv/amd64/fct", "kernel/drv/amd64/fp",
+                   "kernel/misc/amd64/scsi_vhci", "kernel/misc/scsi_vhci", "kernel/drv/amd64/scsi_vhci",
+                   "kernel/misc/amd64/ibdma", "kernel/misc/amd64/rpcsec", "kernel/misc/amd64/rpcsec_gss",
+                   "kernel/misc/amd64/rpcsec_gss_mech", "kernel/drv/amd64/rds",
+                   "kernel/socketmod/amd64/sockrds", "kernel/drv/amd64/ipsecah",
+                   "kernel/drv/amd64/ipsecesp", "kernel/strmod/amd64/ipsecah",
+                   "kernel/strmod/amd64/ipsecesp", "kernel/drv/amd64/keysock",
+                   "kernel/drv/amd64/spdsock", "kernel/drv/amd64/usbvc",
+                   "kernel/drv/amd64/usbsksp", "kernel/drv/amd64/usbsacm",
+                   "kernel/drv/amd64/usbftdi", "kernel/drv/amd64/usbsprl",
+                   "kernel/drv/amd64/usbser_edge", "kernel/strmod/amd64/usbkbm",
+                   "kernel/strmod/amd64/usbms", "kernel/strmod/amd64/usbwcm",
+                   "kernel/strmod/amd64/usb_ah", "kernel/misc/amd64/usbgem",
+                   "kernel/misc/amd64/usba10", "kernel/misc/amd64/usbs49_fw",
+                   "kernel/fs/amd64/udfs", "kernel/fs/amd64/autofs", "kernel/sys/amd64/autofs",
+                   "kernel/drv/amd64/ixgbe", "kernel/drv/amd64/igb", "kernel/drv/amd64/igbvf",
+                   "kernel/drv/amd64/bge", "kernel/drv/amd64/iprb")
     tree = path.parent / "boot_archive.tree"
     if tree.exists():
         shutil.rmtree(tree)
@@ -1390,6 +1437,9 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     _prune_libraries(tree, _IL_SOL_TOOLS)
     # Solaris's route/dhcpagent path failed with any kernel-module tree removed
     # (route: could not open route database; ipadm: Object not found) -> keep all modules.
+    _prune_modules(tree, keep=("kernel/crypto", "kernel/fs/amd64/namefs",
+                               "kernel/strmod/amd64/rpcmod", "kernel/sys/amd64/rpcmod",
+                               "kernel/fs/amd64/nfs", "kernel/sys/amd64/nfs"))
     _optimize_solaris_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     # Solaris's unix kernel faults in early boot when its section headers/symbols are removed
     # ("Unexpected trap ... unexpected trap in early boot"); keep the kernel intact.
