@@ -233,11 +233,17 @@ def _mknod(path: pathlib.Path, mode: int, major: int, minor: int) -> None:
         pass
 
 
-def _make_iso(work: pathlib.Path, tree: pathlib.Path, name: str = "scratch-root.iso") -> pathlib.Path:
+def _make_iso(work: pathlib.Path, tree: pathlib.Path, name: str = "scratch-root.iso",
+              long_names: bool = False) -> pathlib.Path:
     iso = work / name
     iso.unlink(missing_ok=True)
-    subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-r", "-V", "FILEOS_ROOT",
-                    "-o", str(iso), str(tree)], check=True)
+    cmd = ["genisoimage", "-quiet", "-R", "-J", "-r"]
+    if long_names:
+        # OpenBSD's boot loader reads only the base ISO9660 names (no Rock Ridge), so files
+        # like /etc/boot.conf need ISO level 2 / long names instead of 8.3 truncation.
+        cmd.append("-l")
+    cmd += ["-V", "FILEOS_ROOT", "-o", str(iso), str(tree)]
+    subprocess.run(cmd, check=True)
     say("iso9660 root: %d bytes" % iso.stat().st_size)
     return iso
 
@@ -380,13 +386,14 @@ def _patch_rr_dev(iso: bytes, names_devs: dict[tuple[str, tuple[int, int]], tupl
 
 
 def _make_iso_with_devpatch(work: pathlib.Path, tree: pathlib.Path, name: str,
-                            devspec: list[tuple[str, tuple[int, int]]]) -> pathlib.Path:
+                            devspec: list[tuple[str, tuple[int, int]]],
+                            long_names: bool = False) -> pathlib.Path:
     """Build the ISO; each (name, (major, minor)) in devspec gets its device node hard-patched.
 
     The tree is expected to contain placeholder char devices (created via mknod with any
     numbers the host allows, e.g. 5,1); the patch rewrites them to the target OS numbers.
     """
-    iso = _make_iso(work, tree, name)
+    iso = _make_iso(work, tree, name, long_names=long_names)
     if devspec:
         mapping = {}
         for name, dst in devspec:
@@ -455,14 +462,12 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
 
 def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                             kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """DragonFly: ESP (boot1.efi stub) + 48 MiB UFS1 boot partition (p2, a503) + ISO9660 root (p3).
+    """DragonFly: standard UEFI ESP (loader.efi as BOOTX64.EFI + /boot files) + ISO9660 root (p2).
 
-    DragonFly's EFI loader is a two-stage design: the ESP holds only the small boot1.efi stub,
-    which finds /boot/loader.efi on a UFS partition. The loader reads /boot/loader.conf from that
-    UFS partition (vfs.root.mountfrom="cd9660:vbd0s2"), then the kernel mounts the ISO9660 root.
-    The boot partition is built on Linux with makefs -t ffs -o version=1 (UFS1; DragonFly's loader
-    searches SBLOCK_UFS1 at 0x2000, which makefs writes), and carries only /boot/loader.efi,
-    /boot/loader.conf, /boot/dloader.rc, /boot/defaults/*, /boot/kernel/kernel, ehci.ko, xhci.ko.
+    DragonFly's EFI loader (loader.efi) runs directly from the FAT ESP; the loader, its
+    defaults/dloader.rc, the kernel and ehci/xhci modules all live on the ESP under /boot,
+    and loader.conf points the kernel at the read-only ISO9660 root partition. No UFS1 boot
+    partition is needed (GPT p2 is the ISO root, mounted as cd9660:vbd0s1).
     """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -474,7 +479,6 @@ def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: p
     support = pathlib.Path(support)
     here = pathlib.Path(__file__).resolve().parent
     loader = _need(here / "dragonfly-loader.efi", "dragonfly EFI loader")
-    boot1 = _need(here / "dragonfly-boot1.efi", "dragonfly boot1 stub")
     defaults_conf = _need(here / "dragonfly-loader.conf", "dragonfly defaults/loader.conf")
     dmenu = _need(here / "dragonfly-dloader.menu", "dragonfly defaults/dloader.menu")
     drc = _need(here / "dragonfly-dloader.rc", "dragonfly dloader.rc")
@@ -493,7 +497,7 @@ def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: p
     p.chmod(0o755)
     shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
     (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/vbd0s2 / cd9660 ro 0 0\n"
+    (tree / "etc/fstab").write_text("/dev/vbd0s1 / cd9660 ro 0 0\n"
                                     "devfs /dev devfs rw 0 0\n"
                                     "tmpfs /tmp tmpfs rw 0 0\n")
     _copy_support(tree, support)
@@ -503,72 +507,37 @@ def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: p
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
                                   [("console", (0, 0)), ("null", (2, 2))])
 
-    # UFS1 boot partition
-    boottree = work / "df-bootroot"
-    if boottree.exists():
-        shutil.rmtree(boottree)
-    for d in ("boot/defaults", "boot/kernel"):
-        (boottree / d).mkdir(parents=True)
-    shutil.copy2(loader, boottree / "boot/loader.efi")
-    (boottree / "boot/loader.conf").write_text(
-        'vfs.root.mountfrom="cd9660:vbd0s2"\nconsole="comconsole"\n'
-        'comconsole_speed="115200"\nautoboot_delay="0"\n')
-    shutil.copy2(drc, boottree / "boot/dloader.rc")
-    shutil.copy2(defaults_conf, boottree / "boot/defaults/loader.conf")
-    shutil.copy2(dmenu, boottree / "boot/defaults/dloader.menu")
-    shutil.copy2(kernel, boottree / "boot/kernel/kernel")
-    shutil.copy2(ehci, boottree / "boot/kernel/ehci.ko")
-    shutil.copy2(xhci, boottree / "boot/kernel/xhci.ko")
-    bootfs = work / "dragonfly-boot.raw"
-    bootfs.unlink(missing_ok=True)
-    r = subprocess.run(["makefs", "-t", "ffs", "-s", "48m",
-                        "-o", "version=1,bsize=16384,fsize=2048",
-                        str(bootfs), str(boottree)], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit("makefs dragonfly boot failed: %s" % (r.stderr or r.stdout)[-400:])
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "dragonfly-scratch.raw", iso.stat().st_size,
+                                        "bf01", "root")
+    _put_iso(disk, p2s, iso)
 
-    ESP_MIB = 64
-    BOOT_MIB = 48
-    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
-    disk_mib = ESP_MIB + BOOT_MIB + root_mib + 4
-    total = disk_mib * 1024 * 1024 // 512
-    p1s = 2048
-    p1e = p1s + ESP_MIB * 2048 - 1
-    p2s = p1e + 1
-    p2e = p2s + BOOT_MIB * 2048 - 1
-    p3s = p2e + 1
-    p3e = total - 34
-    disk = work / "dragonfly-scratch.raw"
-    disk.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
-    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
-    subprocess.run(["sgdisk", "--set-alignment=1",
-                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
-                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a503", "-c", "2:boot",
-                    "-n", "3:%d:%d" % (p3s, p3e), "-t", "3:bf01", "-c", "3:root",
-                    str(disk)], check=True, capture_output=True)
-    with open(disk, "r+b") as f:
-        f.seek(p3s * 512); f.write(iso.read_bytes())
-        f.seek(p2s * 512); f.write(bootfs.read_bytes())
     esp = _new_esp(work, "dragonfly-esp.img")
     mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT")
-    mcopy(boot1, "::/EFI/BOOT/BOOTX64.EFI")
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/defaults")
+    mcopy(loader, "::/EFI/BOOT/BOOTX64.EFI")
+    lc = work / "dragonfly-loader.conf"
+    lc.write_text('vfs.root.mountfrom="cd9660:vbd0s1"\nconsole="comconsole"\n'
+                  'comconsole_speed="115200"\nautoboot_delay="0"\n')
+    mcopy(lc, "::/boot/loader.conf")
+    mcopy(drc, "::/boot/dloader.rc")
+    mcopy(defaults_conf, "::/boot/defaults/loader.conf")
+    mcopy(dmenu, "::/boot/defaults/dloader.menu")
+    mcopy(kernel, "::/boot/kernel/kernel")
+    mcopy(ehci, "::/boot/kernel/ehci.ko")
+    mcopy(xhci, "::/boot/kernel/xhci.ko")
     _put_esp(disk, p1s, esp)
-    return _zst(disk, "dragonfly", disk_mib, "ISO9660 (48 MiB UFS1 boot partition)")
+    return _zst(disk, "dragonfly", disk_mib, "ISO9660 (ESP-only boot)")
 
 
 def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """OpenBSD: ESP (BOOTX64.EFI) + 8 MiB FFS2 boot partition (p2, A600, /etc/boot.conf only) +
-    read-only ISO9660 root (p3).
+    """OpenBSD: standard UEFI ESP (BOOTX64.EFI) + ISO9660 root partition (p2, A600).
 
-    OpenBSD's EFI loader cannot read /bsd from FAT or from an ISO9660 partition: it needs an
-    OpenBSD disklabel partition whose fstype is FS_ISO9660 (or FFS). So we keep a tiny FFS2
-    boot partition with just /etc/boot.conf (``boot sd0d:/bsd``), patch its disklabel so part
-    'd' covers the ISO9660 root (p3) with fstype FS_ISO9660, and let the kernel mount sd0d as
-    the root (cd9660). The kernel and all userland live on the ISO9660 root; the FFS partition
-    holds no kernel and no userland.
+    OpenBSD 8.0's EFI loader reads /etc/boot.conf and /bsd from the ISO9660 partition (the
+    GPT A600 partition with fstype FS_ISO9660=12 in its disklabel). The disklabel is embedded
+    in the ISO9660 system area (sector 1), so the ISO root partition itself carries the
+    OpenBSD partition layout: part a/d = ISO root (FS_ISO9660), part c = whole disk. No FFS2
+    boot partition is needed; the kernel and all userland live on the ISO9660 root.
     """
     import struct
     work = pathlib.Path(work)
@@ -580,7 +549,6 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         raise SystemExit("fileos_scratch: openbsd needs --support (libs/loader bundle)")
     support = pathlib.Path(support)
     here = pathlib.Path(__file__).resolve().parent
-    bootfs_tpl = _need(here / "openbsd-bootfs.img.zst", "openbsd bootfs template")
     mfs_chunks = _need(here / "openbsd-mfs.chunks", "openbsd mfs template")
 
     tree = work / "scratch-root"
@@ -601,36 +569,73 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     shutil.copy2(mfs_chunks, tree / "usr/share/fileos/mfs.chunks")
     shutil.copy2(kernel, tree / "bsd")
     (tree / "bsd").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n")
+    (tree / "etc/fstab").write_text("/dev/sd0d / cd9660 ro 0 0\n")
+    (tree / "etc/boot.conf").write_text("set tty com0\nboot sd0d:/bsd\n")
     _copy_support(tree, support)
     # static console/null placeholders; Rock Ridge PN records patched to OpenBSD 0,0 and 2,2
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     say("openbsd iso9660 tree: %d applets" % n)
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
-                                  [("console", (0, 0)), ("null", (2, 2))])
+                                  [("console", (0, 0)), ("null", (2, 2))],
+                                  long_names=True)
 
-    ESP_MIB = 64
-    BOOT_MIB = 8
+    # GPT: p1 = 64 MiB ESP, p2 = ISO9660 root (OpenBSD disklabel partition type A600).
     root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
-    disk_mib = ESP_MIB + BOOT_MIB + root_mib + 4
+    disk_mib = ESP_MIB + root_mib + 4
     total = disk_mib * 1024 * 1024 // 512
     p1s = 2048
     p1e = p1s + ESP_MIB * 2048 - 1
     p2s = p1e + 1
-    p2e = p2s + BOOT_MIB * 2048 - 1
-    p3s = p2e + 1
-    p3e = total - 34
+    p2e = total - 34
     disk = work / "openbsd-scratch.raw"
     disk.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
     subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
     subprocess.run(["sgdisk", "--set-alignment=1",
                     "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
-                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a600", "-c", "2:OpenBSD boot",
-                    "-n", "3:%d:%d" % (p3s, p3e), "-t", "3:bf01", "-c", "3:root",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a600", "-c", "2:root",
                     str(disk)], check=True, capture_output=True)
-    _put_iso(disk, p3s, iso)
+
+    # Embed an OpenBSD disklabel in the ISO9660 system area (sector 1 of the ISO, which is
+    # otherwise unused): part a/d = ISO root (FS_ISO9660=12), part c = whole disk.
+    iso_bytes = bytearray(iso.read_bytes())
+    if len(iso_bytes) < 1024:
+        raise SystemExit("fileos_scratch: openbsd ISO too small for disklabel")
+    lab = bytearray(4096)
+    struct.pack_into("<I", lab, 0, 0x82564557)            # d_magic
+    struct.pack_into("<H", lab, 4, 4)                      # d_type = DTYPE_SCSI
+    lab[8:8 + 16] = b"SCSI disk       "[:16]
+    lab[24:24 + 16] = b"FileOS          "[:16]
+    struct.pack_into("<I", lab, 40, 512)                   # d_secsize
+    struct.pack_into("<I", lab, 44, 63)                    # d_nsectors
+    struct.pack_into("<I", lab, 48, 16)                    # d_ntracks
+    struct.pack_into("<I", lab, 52, 1)                     # d_ncylinders
+    struct.pack_into("<I", lab, 56, 63 * 16)               # d_secpercyl
+    struct.pack_into("<I", lab, 60, total & 0xffffffff)    # d_secperunit
+    struct.pack_into("<H", lab, 112, (total >> 32) & 0xffff)  # d_secperunith
+    struct.pack_into("<H", lab, 114, 1)                    # d_version
+    struct.pack_into("<I", lab, 132, 0x82564557)           # d_magic2
+    struct.pack_into("<H", lab, 138, 16)                   # d_npartitions
+    def _part(i, psize, poff, fstype):
+        struct.pack_into("<IIHHBBH", lab, 148 + i * 16,
+                         psize & 0xffffffff, poff & 0xffffffff,
+                         (poff >> 32) & 0xffff, (psize >> 32) & 0xffff,
+                         fstype, 0, 0)
+    iso_size = p2e - p2s + 1
+    _part(0, iso_size, p2s, 12)                            # part a: ISO root
+    _part(2, total, 0, 0)                                  # part c: whole disk
+    _part(3, iso_size, p2s, 12)                            # part d: ISO root (root on sd0d)
+    cks = 0
+    for i in range(0, 148 + 52 * 16, 2):
+        if i == 136:
+            continue
+        cks ^= struct.unpack_from("<H", lab, i)[0]
+    struct.pack_into("<H", lab, 136, cks)
+    iso_bytes[512:512 + 512] = lab[:512]
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(bytes(iso_bytes))
 
     # ESP: BOOTX64.EFI only
     esp = _new_esp(work, "openbsd-esp.img")
@@ -638,31 +643,7 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     mmd("::/EFI", "::/EFI/BOOT")
     mcopy(support / "boot/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
     _put_esp(disk, p1s, esp)
-
-    # FFS2 boot partition from the template, disklabel patched for its position on the GPT disk:
-    #   part a = FFS2 boot (absolute sectors p2s..), part c = whole disk,
-    #   part d = ISO9660 root partition (p3, fstype FS_ISO9660=12).
-    bootfs = work / "openbsd-bootfs.img"
-    subprocess.run(["zstd", "-d", "-q", "-f", str(bootfs_tpl), "-o", str(bootfs)], check=True)
-    boot = bytearray(bootfs.read_bytes())
-    lab = boot[512:512 + 4096]
-    assert struct.unpack_from("<I", lab, 0)[0] == 0x82564557, "openbsd bootfs template has no disklabel"
-    ps, po, poh, psh, ft, pfb, cpg = struct.unpack_from("<IIHHBBH", lab, 148)
-    struct.pack_into("<IIHHBBH", lab, 148, ps, p2s, 0, psh, ft, pfb, cpg)
-    struct.pack_into("<IIHHBBH", lab, 148 + 2 * 16, total, 0, 0, 0, 0, 0, 0)
-    p3size = p3e - p3s + 1
-    struct.pack_into("<IIHHBBH", lab, 148 + 3 * 16, p3size, p3s, 0, 0, 12, 0, 0)
-    cks = 0
-    for i in range(0, 148 + 52 * 16, 2):
-        if i == 136:
-            continue
-        cks ^= struct.unpack_from("<H", lab, i)[0]
-    struct.pack_into("<H", lab, 136, cks)
-    boot[512:512 + 4096] = lab
-    with open(disk, "r+b") as d:
-        d.seek(p2s * 512)
-        d.write(bytes(boot))
-    return _zst(disk, "openbsd", disk_mib, "ISO9660 (8 MiB FFS2 boot conf partition)")
+    return _zst(disk, "openbsd", disk_mib, "ISO9660 (ESP-only boot, disklabel in ISO system area)")
 
 
 def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,

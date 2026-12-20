@@ -32,8 +32,8 @@ Per-OS boot layout:
 | linux | GRUB2 standalone + bzImage | — | Rock Ridge (`-R -J`) |
 | freebsd | loader.efi + kernel | — | Rock Ridge |
 | netbsd | bootx64.efi + /netbsd | — | Rock Ridge |
-| openbsd | BOOTX64.EFI | 8 MiB FFS2 boot-conf partition (disklabel part d = ISO root); mfs template | Rock Ridge |
-| dragonfly | boot1.efi stub | 48 MiB UFS1 boot partition (`makefs -t ffs -o version=1`, GPT p2) with loader.efi/loader.conf/dloader.rc + kernel + ehci/xhci.ko | Rock Ridge |
+| openbsd | BOOTX64.EFI | — (OpenBSD disklabel embedded in the ISO9660 system area; GPT p2 is type A600, part `a`/`d` = ISO root, part `c` = whole disk); mfs template | Rock Ridge + long names (`-l`, `etc/boot.conf`) |
+| dragonfly | loader.efi (as BOOTX64.EFI) + `/boot/{loader.conf,dloader.rc,defaults/*,kernel/{kernel,ehci.ko,xhci.ko}}` | — (loader runs directly from the FAT ESP; no UFS boot partition) | Rock Ridge |
 | illumos | GRUB2 standalone (multiboot2 unix + boot_archive) | — | **Joliet** (hsfs NORRIP ignores Rock Ridge), hardlinked multicall applets, static `illumos-launcher` as /sbin/init |
 | solaris | GRUB2 standalone (multiboot2 Solaris unix + boot_archive) | — | Joliet, e1000 NIC, `nss_files.so.1`, folded security `*.d` attrs, `svc.configd` from the SMF repo |
 
