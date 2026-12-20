@@ -1386,7 +1386,8 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("solaris iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
     _prune_libraries(tree, _IL_SOL_TOOLS)
-    _prune_modules(tree, keep=("kernel/crypto",))
+    # Solaris's route/dhcpagent path failed with any kernel-module tree removed
+    # (route: could not open route database; ipadm: Object not found) -> keep all modules.
     _optimize_solaris_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     # Solaris's unix kernel faults in early boot when its section headers/symbols are removed
     # ("Unexpected trap ... unexpected trap in early boot"); keep the kernel intact.
