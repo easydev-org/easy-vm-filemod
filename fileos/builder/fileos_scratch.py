@@ -27,9 +27,11 @@ builds an overlayfs root with pivot_root, so the read-only ISO stays the lower l
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 
 ESP_MIB = 64
@@ -39,6 +41,105 @@ ESP_SECTORS = ESP_MIB * 2048
 
 def say(msg: str) -> None:
     print("fileos_scratch: %s" % msg, flush=True)
+
+
+def _trim_elf(path: pathlib.Path) -> bool:
+    """Strip an ELF executable/shared object down to its loadable segments.
+
+    Runtime loaders use program headers only; symbol/debug/section-header tables are dead
+    weight. ET_REL objects (kernel modules) are left alone: their loader needs section headers.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return False
+    cls = data[4]
+    try:
+        if cls == 1:
+            et = struct.unpack_from("<H", data, 16)[0]
+            phoff = struct.unpack_from("<I", data, 28)[0]
+            phentsize = struct.unpack_from("<H", data, 42)[0]
+            phnum = struct.unpack_from("<H", data, 44)[0]
+            shoff_off, shnum_off, shstr_off = 32, 48, 50
+            fmt = "<IIIIIIII"
+        elif cls == 2:
+            et = struct.unpack_from("<H", data, 16)[0]
+            phoff = struct.unpack_from("<Q", data, 32)[0]
+            phentsize = struct.unpack_from("<H", data, 54)[0]
+            phnum = struct.unpack_from("<H", data, 56)[0]
+            shoff_off, shnum_off, shstr_off = 40, 60, 62
+            fmt = "<IIQQQQQQ"
+        else:
+            return False
+        if et not in (2, 3):  # ET_EXEC / ET_DYN only
+            return False
+        end = 0
+        for i in range(phnum):
+            o = phoff + i * phentsize
+            if o + phentsize > len(data):
+                return False
+            if cls == 1:
+                typ, off, _vaddr, _paddr, filesz, _memsz, _flags, _align = struct.unpack_from(fmt, data, o)
+            else:
+                typ, _flags, off, _vaddr, _paddr, filesz, _memsz, _align = struct.unpack_from(fmt, data, o)
+            if typ == 1:  # PT_LOAD
+                end = max(end, off + filesz)
+        if end == 0 or end >= len(data):
+            return False
+        out = bytearray(data[:end])
+        if cls == 1:
+            struct.pack_into("<I", out, shoff_off, 0)
+            struct.pack_into("<H", out, shnum_off, 0)
+            struct.pack_into("<H", out, shstr_off, 0)
+        else:
+            struct.pack_into("<Q", out, shoff_off, 0)
+            struct.pack_into("<H", out, shnum_off, 0)
+            struct.pack_into("<H", out, shstr_off, 0)
+        mode = path.stat().st_mode
+        path.write_bytes(bytes(out))
+        os.chmod(path, mode)
+        return True
+    except (OSError, struct.error):
+        return False
+
+
+def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = ()) -> None:
+    """Shrink the ISO tree before building it: strip ELF symbols and hardlink duplicate files.
+
+    The multipliers (illumos/Solaris bundles) ship the same library under /lib, /usr/lib and
+    the 64-bit/32-bit directories, and every applet is a full copy of the multicall binary.
+    genisoimage emits duplicate extents for hardlinked files, and stripping symbol strings
+    makes the whole image compress much better.
+    """
+    stripped = 0
+    for p in sorted(tree.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = str(p.relative_to(tree))
+        if any(rel == pre or rel.startswith(pre + "/") for pre in skip_strip):
+            continue
+        if _trim_elf(p):
+            stripped += 1
+    seen: dict[tuple[str, int], pathlib.Path] = {}
+    deduped = 0
+    for p in sorted(tree.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            st = p.lstat()
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        key = (digest, st.st_mode & 0o7777)
+        if key in seen:
+            os.unlink(p)
+            os.link(seen[key], p)
+            deduped += 1
+        else:
+            seen[key] = p
+    say("optimized iso tree: %d ELF stripped, %d duplicate files hardlinked" % (stripped, deduped))
 
 
 def _need(path: pathlib.Path, what: str) -> pathlib.Path:
@@ -186,7 +287,8 @@ def build_linux_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         d.write(e.read())
 
     out = disk.with_suffix(".raw.zst")
-    subprocess.run(["zstd", "-q", "-f", "-19", "--sparse", str(disk), "-o", str(out)], check=True)
+    subprocess.run(["zstd", "-q", "-f", "--ultra", "-22", "--long=27", "--sparse",
+                    str(disk), "-o", str(out)], check=True)
     say("linux iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %d root)"
         % (out, out.stat().st_size, disk_mib, root_mib))
     return out
@@ -302,7 +404,8 @@ def _put_esp(disk: pathlib.Path, p1s: int, esp: pathlib.Path) -> None:
 
 def _zst(disk: pathlib.Path, osname: str, disk_mib: int, root_desc: str) -> pathlib.Path:
     out = disk.with_suffix(".raw.zst")
-    subprocess.run(["zstd", "-q", "-f", "-19", "--sparse", str(disk), "-o", str(out)], check=True)
+    subprocess.run(["zstd", "-q", "-f", "--ultra", "-22", "--long=27", "--sparse",
+                    str(disk), "-o", str(out)], check=True)
     say("%s iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %s)"
         % (osname, out, out.stat().st_size, disk_mib, root_desc))
     return out
@@ -330,6 +433,7 @@ def build_freebsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     _copy_support(tree, support)
     say("freebsd iso9660 tree: %d applets" % n)
+    _optimize_tree(tree)
     iso = _make_iso(work, tree)
     disk, p1s, p2s, disk_mib = _new_gpt(work, "freebsd-scratch.raw", iso.stat().st_size, "a503", "root")
     _put_iso(disk, p2s, iso)
@@ -440,6 +544,7 @@ def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)  # placeholder, patched to 0,0
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)    # placeholder, patched to 2,2
     say("netbsd iso9660 tree: %d applets" % n)
+    _optimize_tree(tree)
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
                                   [("console", (0, 0)), ("null", (2, 2))])
     disk, p1s, p2s, disk_mib = _new_gpt(work, "netbsd-scratch.raw", iso.stat().st_size,
@@ -504,6 +609,7 @@ def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: p
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     say("dragonfly iso9660 tree: %d applets" % n)
+    _optimize_tree(tree)
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
                                   [("console", (0, 0)), ("null", (2, 2))])
 
@@ -576,6 +682,9 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     say("openbsd iso9660 tree: %d applets" % n)
+    # OpenBSD's ld.so/rtld does not tolerate section-header-less shared objects; the kernel
+    # (/bsd) and the self-written userland strip fine, keep the system libs untouched.
+    _optimize_tree(tree, skip_strip=("usr/lib", "usr/libexec"))
     iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
                                   [("console", (0, 0)), ("null", (2, 2))],
                                   long_names=True)
@@ -740,6 +849,7 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     (tree / "etc/os-release").write_text(
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+    _optimize_tree(tree)
 
     # hsfs_mountroot() ignores Rock Ridge (NORRIP): the ISO must be Joliet, without -R.
     # genisoimage's Joliet mangles ':' in names to '_' (e.g. user_attr.d/system:core-os ->
@@ -919,6 +1029,9 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     (tree / "etc/os-release").write_text(
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("solaris iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+    # Solaris's unix kernel faults in early boot when its section headers/symbols are removed
+    # ("Unexpected trap ... unexpected trap in early boot"); keep the kernel intact.
+    _optimize_tree(tree, skip_strip=("platform/i86pc/kernel/amd64/unix",))
 
     iso = work / "scratch-root.iso"
     iso.unlink(missing_ok=True)
