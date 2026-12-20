@@ -37,6 +37,18 @@ Per-OS boot layout:
 | illumos | GRUB2 standalone (multiboot2 unix + boot_archive) | — | **Joliet** (hsfs NORRIP ignores Rock Ridge), hardlinked multicall applets, static `illumos-launcher` as /sbin/init |
 | solaris | GRUB2 standalone (multiboot2 Solaris unix + boot_archive) | — | Joliet, e1000 NIC, `nss_files.so.1`, folded security `*.d` attrs, `svc.configd` from the SMF repo |
 
+Size optimization (all applied at build time in `fileos_scratch.py`): ELF executables/shared objects
+are trimmed to their `PT_LOAD` segments (symbol/section tables removed; OpenBSD system libs and the
+Solaris `unix` kernel are kept intact because their loaders need section headers), content-duplicate
+files are hardlinked so the ISO stores shared extents, illumos `boot_archive` hardlinks are
+deduplicated, the Solaris `boot_archive` ISO of per-file gzip members is rebuilt at gzip -9 without
+boot splash PNGs/KICONV/NFS, illumos/Solaris unused shared libraries are pruned to the closure of the
+native tools our init runs, and the final raw disk is compressed with `zstd --ultra -22 --long=27`.
+
+Measured `.raw.zst` sizes (before -> after): linux 11.76 MB (kernel-bound) -> 11.76 MB,
+netbsd 3.13 -> 2.91 MB, freebsd 8.63 -> 8.14 MB, openbsd 7.42 -> 6.48 MB,
+dragonfly 4.02 -> 3.98 MB, illumos 55.85 -> 26.75 MB, solaris 79.11 -> 37.16 MB.
+
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
 illumos, solaris]`). illumos/Solaris runtime support bundles live in release
 `scratch-support-v1` (`illumos-support.tar.zst`, `solaris-support.tar.zst`); the userland comes

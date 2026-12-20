@@ -105,6 +105,170 @@ def _trim_elf(path: pathlib.Path) -> bool:
         return False
 
 
+def _elf_needed(path: pathlib.Path) -> tuple[int | None, list[str]]:
+    """Return (ELF class, DT_NEEDED sonames) for a 32/64-bit little-endian ELF, else (None, [])."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None, []
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return None, []
+    cls = data[4]
+    try:
+        if cls == 1:
+            phoff = struct.unpack_from("<I", data, 28)[0]
+            phentsize = struct.unpack_from("<H", data, 42)[0]
+            phnum = struct.unpack_from("<H", data, 44)[0]
+            entsz = 8
+        elif cls == 2:
+            phoff = struct.unpack_from("<Q", data, 32)[0]
+            phentsize = struct.unpack_from("<H", data, 54)[0]
+            phnum = struct.unpack_from("<H", data, 56)[0]
+            entsz = 16
+        else:
+            return None, []
+        loads = []
+        dynamic = None
+        for i in range(phnum):
+            o = phoff + i * phentsize
+            if o + phentsize > len(data):
+                return cls, []
+            typ = struct.unpack_from("<I", data, o)[0]
+            if cls == 1:
+                if typ == 1:  # PT_LOAD
+                    off = struct.unpack_from("<I", data, o + 4)[0]
+                    va = struct.unpack_from("<I", data, o + 8)[0]
+                    filesz = struct.unpack_from("<I", data, o + 16)[0]
+                    loads.append((va, off, filesz))
+                elif typ == 2:  # PT_DYNAMIC
+                    dynamic = (struct.unpack_from("<I", data, o + 4)[0],
+                               struct.unpack_from("<I", data, o + 16)[0])
+            else:
+                if typ == 1:
+                    off = struct.unpack_from("<Q", data, o + 8)[0]
+                    va = struct.unpack_from("<Q", data, o + 16)[0]
+                    filesz = struct.unpack_from("<Q", data, o + 32)[0]
+                    loads.append((va, off, filesz))
+                elif typ == 2:
+                    dynamic = (struct.unpack_from("<Q", data, o + 8)[0],
+                               struct.unpack_from("<Q", data, o + 32)[0])
+        if dynamic is None:
+            return cls, []
+        def v2o(addr: int) -> int | None:
+            for va, off, filesz in loads:
+                if va <= addr < va + filesz:
+                    return off + (addr - va)
+            return None
+        strtab = None
+        needed = []
+        o = dynamic[0]
+        end = dynamic[0] + dynamic[1]
+        while o + entsz <= end and o + entsz <= len(data):
+            if cls == 2:
+                tag, val = struct.unpack_from("<qQ", data, o)
+            else:
+                tag, val = struct.unpack_from("<iI", data, o)
+            o += entsz
+            if tag == 0:
+                break
+            if tag == 5:
+                strtab = val
+            elif tag == 1:
+                needed.append(val)
+        if strtab is None:
+            return cls, []
+        so = v2o(strtab)
+        if so is None:
+            return cls, []
+        names = []
+        for off in needed:
+            stop = data.find(b"\0", so + off)
+            if stop > 0:
+                names.append(data[so + off:stop].decode("latin1"))
+        return cls, names
+    except struct.error:
+        return cls, []
+
+
+def _prune_libraries(tree: pathlib.Path, tools: list[str], keep_extra: tuple[str, ...] = ()) -> None:
+    """Remove libraries no boot-time tool (and its transitive DT_NEEDED closure) can load.
+
+    illumos/Solaris support bundles carry the full toolchain library set; only the native
+    tools our init drives (ipadm/dladm/dlmgmtd/dhcpagent/ifconfig/route/devfsadm/svc.configd)
+    plus their shared-object closures are needed at boot.
+    """
+    def find_lib(name: str, cls: int) -> pathlib.Path | None:
+        dirs = (["lib/64", "lib/amd64", "usr/lib/64", "usr/lib/amd64", "lib", "usr/lib"]
+                if cls == 2 else
+                ["lib", "usr/lib", "lib/64", "lib/amd64", "usr/lib/64", "usr/lib/amd64"])
+        for d in dirs:
+            p = tree / d / name
+            if p.is_file():
+                try:
+                    if p.read_bytes()[:5][4:5] == bytes([cls]):
+                        return p
+                except OSError:
+                    pass
+        return None
+    keep: set[str] = set()
+    queue: list[pathlib.Path] = []
+    def add(p: pathlib.Path) -> None:
+        rp = os.path.realpath(p)
+        if rp not in keep:
+            keep.add(rp)
+            queue.append(p)
+    for rel in list(tools) + list(keep_extra):
+        p = tree / rel
+        if p.is_file():
+            add(p)
+    visited: set[str] = set()
+    while queue:
+        p = queue.pop()
+        rp = os.path.realpath(p)
+        if rp in visited:
+            continue
+        visited.add(rp)
+        cls, needed = _elf_needed(p)
+        if cls is None:
+            continue
+        for name in needed:
+            lp = find_lib(name, cls)
+            if lp is not None:
+                add(lp)
+    # nss modules are dlopen()ed by name, not listed in DT_NEEDED
+    for base in ("lib", "usr/lib"):
+        d = tree / base
+        if d.is_dir():
+            for p in d.rglob("nss_*.so*"):
+                if p.is_file() and not p.is_symlink():
+                    add(p)
+    # dynamic loaders and libc for both classes
+    for rel in ("lib/ld.so.1", "lib/64/ld.so.1", "lib/amd64/ld.so.1",
+                "lib/ld.so.4", "lib/64/ld.so.4", "lib/amd64/ld.so.4",
+                "lib/libc.so.1", "lib/64/libc.so.1", "lib/amd64/libc.so.1"):
+        p = tree / rel
+        if p.is_file():
+            add(p)
+    removed = 0
+    for base in ("lib", "usr/lib"):
+        d = tree / base
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                if p.read_bytes()[:4] != b"\x7fELF":
+                    continue
+            except OSError:
+                continue
+            if os.path.realpath(p) in keep:
+                continue
+            p.unlink()
+            removed += 1
+    say("pruned %d unused shared libraries" % removed)
+
+
 def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = ()) -> None:
     """Shrink the ISO tree before building it: strip ELF symbols and hardlink duplicate files.
 
@@ -755,6 +919,157 @@ def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     return _zst(disk, "openbsd", disk_mib, "ISO9660 (ESP-only boot, disklabel in ISO system area)")
 
 
+def _gzip_member_ok(data: bytes) -> bool:
+    return len(data) >= 18 and data[:2] == b"\x1f\x8b" and data[3] & 0x08 == 0
+
+
+def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
+    """Shrink the illumos boot_archive (gzip of an odc cpio): later hardlinks carry size 0 and
+    the archive is recompressed at gzip -9."""
+    import gzip
+    try:
+        raw = gzip.decompress(path.read_bytes())
+    except OSError:
+        return
+    out = bytearray()
+    o = 0
+    first: set[tuple[bytes, bytes]] = set()
+    while o + 76 <= len(raw):
+        h = raw[o:o + 76]
+        if h[:6] != b"070707":
+            break
+        dev = h[6:12]; ino = h[12:18]
+        nlink = int(h[36:42], 8)
+        ns = int(h[59:65], 8)
+        fs = int(h[65:76], 8)
+        name = raw[o + 76:o + 76 + ns - 1].decode("latin1")
+        end = o + 76 + ns
+        data = raw[end:end + fs]
+        if name == "TRAILER!!!":
+            out += raw[o:end] + data
+            break
+        key = (dev, ino)
+        if fs > 0 and nlink > 1:
+            if key in first:
+                nh = bytearray(h)
+                nh[65:76] = b"%011o" % 0
+                out += bytes(nh) + raw[o + 76:end]
+                o = end + fs
+                continue
+            first.add(key)
+        out += raw[o:end] + data
+        o = end + fs
+    while len(out) % 512:
+        out.append(0)
+    path.write_bytes(gzip.compress(bytes(out), compresslevel=9, mtime=0))
+    say("illumos boot_archive: %d -> %d bytes (hardlinks deduped)" % (len(raw), len(out)))
+
+
+def _optimize_solaris_boot_archive(path: pathlib.Path) -> None:
+    """Rebuild the Solaris boot_archive: an ISO9660 volume where each file is an individual gzip
+    member. Recompress members at gzip -9, hardlink identical members and drop the boot splash
+    images, KICONV tables and NFS modules our init never uses."""
+    import gzip
+    import hashlib
+    try:
+        d = path.read_bytes()
+    except OSError:
+        return
+    B = 2048
+    if len(d) < 17 * B or d[16 * B + 1:16 * B + 6] != b"CD001":
+        return
+
+    def rr_name(rec: bytes, iso: bytes) -> str:
+        i = 33 + len(iso)
+        if len(iso) % 2 == 0:
+            i += 1
+        out = []
+        while i + 4 <= len(rec):
+            sig = rec[i:i + 2]
+            ln = rec[i + 2]
+            if ln < 4 or i + ln > len(rec):
+                break
+            body = rec[i + 4:i + ln]
+            if sig == b"NM" and body:
+                out.append(body[1:].decode("latin1"))
+            i += ln
+        return "".join(out) if out else iso.decode("latin1").split(";")[0]
+
+    def dirents(lba: int, size: int):
+        o = lba * B
+        end = o + size
+        while o + 33 <= end:
+            l = d[o]
+            if l == 0:
+                o = (o // B + 1) * B
+                continue
+            if l < 33 or o + l > end:
+                break
+            ext = struct.unpack_from("<I", d, o + 2)[0]
+            sz = struct.unpack_from("<I", d, o + 10)[0]
+            fl = d[o + 25]
+            nl = d[o + 32]
+            iso = d[o + 33:o + 33 + nl]
+            yield rr_name(d[o:o + l], iso), ext, sz, fl
+            o += l
+
+    pvd = d[16 * B:17 * B]
+    rr = pvd[156:190]
+    files: dict[str, bytes] = {}
+    dirs: set[str] = set()
+
+    def walk(lba: int, size: int, pre: str = "") -> None:
+        for nm, ext, sz, fl in dirents(lba, size):
+            if nm in (".", "..", "\x00", "\x01"):
+                continue
+            if fl & 2:
+                dirs.add(pre + nm)
+                walk(ext, sz, pre + nm + "/")
+            else:
+                files[pre + nm] = d[ext * B:ext * B + sz]
+
+    walk(struct.unpack_from("<I", rr, 2)[0], struct.unpack_from("<I", rr, 10)[0])
+    drop_prefix = ("boot/solaris/boot-images/", "kernel/kiconv/", "kernel/fs/amd64/nfs",
+                   "kernel/sys/amd64/nfs")
+    tree = path.parent / "boot_archive.tree"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    for p in dirs:
+        (tree / p).mkdir(parents=True, exist_ok=True)
+    seen: dict[str, pathlib.Path] = {}
+    kept = 0
+    for k, raw in files.items():
+        if any(k.lower().startswith(x) for x in drop_prefix):
+            continue
+        try:
+            data = gzip.decompress(raw)
+        except OSError:
+            data = raw
+        out = gzip.compress(data, compresslevel=9, mtime=0)
+        dest = tree / k
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(out).hexdigest()
+        if h in seen:
+            os.link(seen[h], dest)
+        else:
+            dest.write_bytes(out)
+            seen[h] = dest
+        kept += 1
+    subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-l", "-D", "-N", "-d", "-relaxed-filenames",
+                    "-V", "CDROM", "-o", str(path), str(tree)], check=True)
+    shutil.rmtree(tree)
+    say("solaris boot_archive: %d -> %d bytes (%d files kept)" % (len(d), path.stat().st_size, kept))
+
+
+_IL_SOL_TOOLS = [
+    "sbin/ipadm", "sbin/dladm", "sbin/dlmgmtd", "sbin/dhcpagent", "sbin/ifconfig",
+    "sbin/route", "sbin/soconfig", "sbin/modload", "sbin/modinfo", "usr/sbin/devfsadm",
+    "lib/inet/ipmgmtd", "lib/svc/bin/svc.configd", "usr/lib/devfsadm/devfsadmd",
+    "bin/fileos-userland", "usr/local/bin/easy-hypervisor-agent",
+]
+
+
 def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
     """illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
@@ -849,6 +1164,8 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     (tree / "etc/os-release").write_text(
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+    _prune_libraries(tree, _IL_SOL_TOOLS)
+    _optimize_illumos_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     _optimize_tree(tree)
 
     # hsfs_mountroot() ignores Rock Ridge (NORRIP): the ISO must be Joliet, without -R.
@@ -1029,6 +1346,8 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     (tree / "etc/os-release").write_text(
         'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
     say("solaris iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+    _prune_libraries(tree, _IL_SOL_TOOLS)
+    _optimize_solaris_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     # Solaris's unix kernel faults in early boot when its section headers/symbols are removed
     # ("Unexpected trap ... unexpected trap in early boot"); keep the kernel intact.
     _optimize_tree(tree, skip_strip=("platform/i86pc/kernel/amd64/unix",))
