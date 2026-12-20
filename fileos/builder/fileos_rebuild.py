@@ -868,7 +868,7 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         _SAFE_MODS = ("scsa2usb usbms usbkb usbvc hubd ugen usbsacm usbser usbser_edge "
                       "usbsksp usbsprl usbftdi audio usba10 usba usb_ah usbkbm usbwcm xhci ehci "
                       "ohci uhci ahci sd e1000g vioblk vioif virtio vioscsi vmxnet3s vnic hidparser "
-                      "ramdisk lofi kaio aio")
+                      "ramdisk lofi kaio aio tl")
         mods_cmd = (
             "modinfo 2>/dev/null | /usr/bin/awk '{print $6}' | sort -u > /tmp/loaded.txt; "
             "cp /tmp/loaded.txt /tmp/kept.txt; for x in " + _SAFE_MODS + "; do echo $x >> /tmp/kept.txt; done; "
@@ -914,7 +914,10 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         # /usr/lib symlinks and the appliance can no longer import/mount ZFS pools.
         _need = ["/lib/amd64/libcryptoutil.so.1", "/usr/lib/64/libzstd.so.1"]
         if osname == "solaris":
-            _need += ["/lib/amd64/libucrypto.so.1", "/usr/lib/64/libucrypto.so.1"]
+            _need += ["/lib/amd64/libucrypto.so.1", "/usr/lib/64/libucrypto.so.1",
+                      "/usr/lib/64/libpython3.11.so.1.0", "/usr/lib/fm/amd64/libtopo.so.1",
+                      "/usr/lib/straddr.so.2", "/usr/lib/rad/rad",
+                      "/usr/sbin/bootadm", "/usr/sbin/sysobjadm"]
         rc, o = ag.exec(
             "miss=0; for f in " + " ".join(_need) + "; do "
             "[ -e \"$f\" ] || { echo MISSING $f; miss=1; }; done; "
