@@ -148,12 +148,12 @@ jobs:
             solaris)
               # Solaris 11.4 has no public kernel rebuild; the support bundle carries the
               # platform unix + boot_archive + kernel modules + libs + tools + /etc databases.
-              cp work/support/platform/i86pc/kernel/amd64/unix work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-solaris-amd64'
-              cp work/agents/easy-hypervisor-agent-solaris-amd64 work/agent
               gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'solaris-support.tar.zst'
               zstd -dc work/support/solaris-support.tar.zst | tar xf - -C work/support
               rm -f work/support/solaris-support.tar.zst
+              cp work/support/platform/i86pc/kernel/amd64/unix work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-solaris-amd64'
+              cp work/agents/easy-hypervisor-agent-solaris-amd64 work/agent
               ls -la work/support work/support/sbin work/support/lib | head -40 ;;
           esac
           chmod +x work/agent
