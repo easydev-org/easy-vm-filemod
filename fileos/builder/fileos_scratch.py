@@ -696,6 +696,8 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
         (tree / d).mkdir(parents=True, exist_ok=True)
     binp = tree / "bin/fileos-userland"
     for a in list((tree / "bin").iterdir()) + list((tree / "usr/bin").iterdir()):
+        if a == binp:
+            continue
         if a.is_symlink():
             a.unlink()
             os.link(binp, a)
@@ -754,10 +756,14 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
 
     # hsfs_mountroot() ignores Rock Ridge (NORRIP): the ISO must be Joliet, without -R.
+    # genisoimage's Joliet mangles ':' in names to '_' (e.g. user_attr.d/system:core-os ->
+    # system_core-os), which breaks Solaris/illumos security attribute lookups (chkauthattr()
+    # then reports "Insufficient user authorizations"). -relaxed-filenames keeps the ':' so the
+    # Joliet names match what libsecdb expects.
     iso = work / "scratch-root.iso"
     iso.unlink(missing_ok=True)
-    subprocess.run(["genisoimage", "-quiet", "-J", "-V", "FILEOS_ROOT", "-o", str(iso), str(tree)],
-                   check=True)
+    subprocess.run(["genisoimage", "-quiet", "-J", "-relaxed-filenames", "-V", "FILEOS_ROOT",
+                    "-o", str(iso), str(tree)], check=True)
     say("iso9660 root: %d bytes" % iso.stat().st_size)
 
     ESP_MIB = 64
@@ -802,6 +808,178 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     return _zst(disk, "illumos", disk_mib, "ISO9660 (Joliet, hsfs)")
 
 
+def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """Oracle Solaris 11.4: GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
+
+    Same multiboot2 design as illumos: GRUB loads the Solaris unix kernel + boot_archive from
+    the ESP, rootconf mounts the ISO as hsfs (Joliet, NORRIP). Solaris 11.4 has no virtio-net
+    driver, so the appliance uses an e1000 NIC (e1000g). The support bundle (release
+    scratch-support-v1/solaris-support.tar.zst) carries the unix kernel, boot_archive, kernel
+    modules, 64/32-bit libs, devfsadm/dlmgmtd/ipmgmtd/dhcpagent/ipadm/dladm/ifconfig/route,
+    nss_files.so.1 and the /etc device/security databases. libsecdb only reads the base
+    /etc/user_attr, /etc/security/{auth_attr,prof_attr,exec_attr}; the *.d fragments are
+    folded into those base files at build time (the ISO root is read-only at boot).
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "solaris agent binary")
+    if support is None:
+        raise SystemExit("fileos_scratch: solaris needs --support (solaris support bundle)")
+    support = pathlib.Path(support)
+    kern = pathlib.Path(kernel) if kernel else None
+    if kern is None or not kern.exists():
+        kern = support / "platform/i86pc/kernel/amd64/unix"
+    kern = _need(kern, "solaris unix kernel")
+    here = pathlib.Path(__file__).resolve().parent
+    launcher = _need(here / "illumos-launcher", "illumos static launcher")
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _copy_support(tree, support)
+    # Joliet cannot store symlinks: replace any symlink copied from support with its target.
+    for src in sorted(support.rglob("*")):
+        if src.is_symlink():
+            real = src.resolve()
+            dst = tree / src.relative_to(support)
+            if real.is_file():
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                shutil.copy2(real, dst)
+            elif dst.is_symlink():
+                dst.unlink()
+
+    _fill_with_tree(tree, userland)
+    binp = tree / "bin/fileos-userland"
+    for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    for a in list((tree / "bin").iterdir()) + list((tree / "usr/bin").iterdir()):
+        if a == binp:
+            continue
+        if a.is_symlink():
+            a.unlink()
+        if not a.exists():
+            os.link(binp, a)
+    for link in ("bin/init", "bin/sh", "bin/userland"):
+        p = tree / link
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        os.link(binp, p)
+    for link in ("sbin/init", "usr/sbin/init"):
+        p = tree / link
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(launcher, p)
+        p.chmod(0o755)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "system/volatile/dladm",
+              "system/volatile/ipadm", "etc/ipadm", "etc/dladm", "etc/dhcp", "etc/dev",
+              "etc/devices", "dev", "devices", "proc", "tmp", "var/run", "var/log", "root",
+              "mnt", "system/contract", "system/object", "system/boot", "etc/mnttab",
+              "etc/dfs/sharetab", "usr/kernel", "etc/sock2path.d", "platform/i86pc/kernel/amd64",
+              "platform/i86pc/amd64"):
+        if (tree / d).is_file() or (tree / d).is_symlink():
+            (tree / d).unlink()
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    rel = tree / "platform/i86pc/kernel/amd64/unix"
+    rel.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(kern, rel)
+
+    # Fold the *.d attribute fragments into the base files (libsecdb reads only the base file).
+    def _merge_attr(base: str, frag_dir: str) -> None:
+        b = tree / base
+        d = tree / frag_dir
+        if not d.is_dir():
+            return
+        extra = [f.read_text(errors="replace") for f in sorted(d.iterdir()) if f.is_file()]
+        if not extra and not b.exists():
+            return
+        txt = b.read_text(errors="replace") if b.exists() else ""
+        b.write_text(txt.rstrip("\n") + "\n" + "\n".join(extra) + "\n")
+    _merge_attr("etc/user_attr", "etc/user_attr.d")
+    _merge_attr("etc/security/auth_attr", "etc/security/auth_attr.d")
+    _merge_attr("etc/security/prof_attr", "etc/security/prof_attr.d")
+    _merge_attr("etc/security/exec_attr", "etc/security/exec_attr.d")
+    (tree / "etc/passwd").write_text(
+        "root:x:0:0:Super-User:/root:/bin/sh\n"
+        "daemon:x:1:1::/:/usr/bin/false\nbin:x:2:2::/usr/bin:/usr/bin/false\n"
+        "sys:x:3:3::/:\nadm:x:4:4:Admin:/var/adm:/usr/bin/false\n"
+        "dladm:x:15:65:Datalink Admin:/var/adm:/usr/bin/false\n"
+        "netadm:x:16:65:Network Admin:/var/adm:/usr/bin/false\n"
+        "nobody:x:60001:60001:Nobody:/:/usr/bin/false\n")
+    (tree / "etc/group").write_text(
+        "root::0:\ndaemon::1:\nbin::2:\nsys::3:\nadm::4:\ndladm::65:\nnetadm::65:\nnobody::60001:\n")
+    (tree / "etc/hostname").write_text("FileOS\n")
+    (tree / "etc/hosts").write_text("127.0.0.1 localhost\n")
+    (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
+    (tree / "etc/netconfig").write_text(
+        "udp tpi_cots_ord v inet udp /dev/udp - -\n"
+        "tcp tpi_cots_ord v inet tcp /dev/tcp - -\n"
+        "ticlts tpi_cots v loopback - /dev/ticlts udp -\n"
+        "ticots tpi_cots v loopback - /dev/ticots udp -\n"
+        "ticotsord tpi_cots_ord v loopback - /dev/ticotsord udp -\n")
+    (tree / "etc/system").write_text(
+        "forceload: drv/e1000g\nforceload: drv/dld\nforceload: misc/mac\n"
+        "forceload: misc/dls\nforceload: misc/mac_ether\nset zfs:zfs_arc_max = 0x4000000\n")
+    (tree / "etc/dladm/datalink.conf").write_text(
+        "e1000g0\tclass=int,1;media=int,4;phyinst=int,1;phymaj=int,40;devname=string,e1000g0;\n")
+    (tree / "etc/os-release").write_text(
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
+    say("solaris iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
+
+    iso = work / "scratch-root.iso"
+    iso.unlink(missing_ok=True)
+    subprocess.run(["genisoimage", "-quiet", "-J", "-relaxed-filenames", "-V", "FILEOS_ROOT",
+                    "-o", str(iso), str(tree)], check=True)
+    say("iso9660 root: %d bytes" % iso.stat().st_size)
+
+    ESP_MIB = 64
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s, p1e = 256, 256 + ESP_MIB * 2048 - 1
+    p2s = p1e + 1
+    p2e = total - 34
+    disk = work / "solaris-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=1",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:bf01", "-c", "2:root",
+                    str(disk)], check=True, capture_output=True)
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(iso.read_bytes())
+
+    esp = _new_esp(work, "solaris-esp.img")
+    cfg = work / "solaris-grub.cfg"
+    cfg.write_text(
+        "set timeout=0\nset default=0\n"
+        'menuentry "FileOS 1.0 (scratch ISO9660 root)" {\n'
+        "  search --no-floppy --file --set=root /platform/i86pc/kernel/amd64/unix\n"
+        "  set kern=/platform/i86pc/kernel/amd64/unix\n"
+        "  multiboot2 $kern $kern -B console=ttya -B os_console=ttya -B fstype=hsfs\n"
+        "  insmod gzio\n"
+        "  module2 /platform/i86pc/amd64/boot_archive\n"
+        "  boot\n}\n")
+    b64 = work / "solaris-BOOTX64.EFI"
+    mods = "part_gpt part_msdos fat iso9660 multiboot2 normal echo search search_label gzio"
+    subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(b64),
+                    "--modules=" + mods, "boot/grub/grub.cfg=%s" % cfg],
+                   check=True, capture_output=True)
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "solaris", disk_mib, "ISO9660 (Joliet, hsfs)")
+
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
@@ -809,6 +987,7 @@ BUILDERS = {
     "openbsd": build_openbsd_scratch,
     "dragonfly": build_dragonfly_scratch,
     "illumos": build_illumos_scratch,
+    "solaris": build_solaris_scratch,
 }
 
 
