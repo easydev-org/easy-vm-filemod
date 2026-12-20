@@ -46,9 +46,9 @@ boot splash PNGs/KICONV/NFS, illumos/Solaris unused shared libraries are pruned 
 native tools our init runs, and the final raw disk is compressed with `xz -9e` (5–10% smaller than
 `zstd --ultra -22 --long=27` on every image; the Linux kernel itself is built with `CONFIG_KERNEL_XZ=y`).
 
-Measured `.raw.xz` sizes: linux 11.70 MB (with XZ kernel ≈ 9.6 MB), netbsd 2.52 MB, freebsd 6.76 MB,
-openbsd 6.17 MB, dragonfly 3.59 MB, illumos 24.36 MB, solaris 35.71 MB (7 OS total ≈ 88.7 MB,
-down from ~170 MB with zstd -19). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
+Measured `.raw.xz` sizes (CI, XZ-compressed Linux kernel): linux 9.00 MB, netbsd 2.52 MB,
+freebsd 6.76 MB, openbsd 6.17 MB, dragonfly 3.59 MB, illumos 24.41 MB, solaris 35.41 MB
+(7 OS total 87.85 MB, down from ~170 MB with the original zstd -19 builds). Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
 illumos unused kernel module trees (HBA firmware, crypto, NFS, UDF/autofs/namefs, storage
 multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: its route/
 dhcpagent path needs them).
