@@ -60,10 +60,36 @@ multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: it
 dhcpagent path needs them).
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
-illumos, solaris]`). illumos/Solaris runtime support bundles live in release
-`scratch-support-v1` (`illumos-support.tar.zst`, `solaris-support.tar.zst`); the userland comes
-from `easy-vm-userland`'s `build-userland` artifacts and the kernel/agent from `kernels-v1` /
-`agents-v1`.
+illumos, solaris, redox, hurd]`). illumos/Solaris/Redox/Hurd runtime support bundles live in
+release `scratch-support-v1` (`illumos-support.tar.zst`, `solaris-support.tar.zst`,
+`redox-support.tar.zst` + `redoxlibs` inside it, `hurd-support.tar.zst`, `hurd-sysroot.tar.zst`);
+the userland comes from `easy-vm-userland`'s `build-userland` artifacts and the kernel/agent
+from `kernels-v1` / `agents-v1`.
+
+### Redox OS 0.9 (UEFI, RedoxFS v6)
+
+`fileos_scratch.py redox` builds a GPT disk: 1 MiB FAT12 ESP (`EFI/BOOT/BOOTX64.EFI`, the Redox
+bootloader) + a RedoxFS v6 root partition at LBA 4096 (no ISO9660 root — the Redox bootloader
+only reads RedoxFS). The support bundle carries the kernel, bootstrap, bootloader, the runtime
+daemons our init.d starts (`redoxfs`, `pcid`, `smolnetd`, `dnsd`, `dhcpd`, `e1000d`), the minimal
+initfs image (Redox's own `/bin/init` + AHCI/virtio-blk drivers), host `redoxfs-ar` /
+`redox-initfs-ar` tools and the relibc static sysroot. The builder adds
+`/usr/lib/init.d/{05_netdev,10_net,90_fileos}`: `pcid` spawns `e1000d`, `smolnetd/dnsd/dhcpd`
+bring up the netstack and get a lease, then `90_fileos` runs `/usr/bin/fileos-userland init
+--starter` (waits for the `/scheme/netcfg` lease, starts the agent). Measured `.raw.zst`: ~2.7 MB.
+`easy-hypervisor-agent` needs a synchronous reverse-channel loop on Redox because relibc cannot
+`dup()` a socket (`TcpStream::try_clone()` returns EINVAL).
+
+### GNU/Hurd (BIOS GRUB + gnumach + ext2 translator root)
+
+`fileos_scratch.py hurd` starts from the Debian GNU/Hurd disk's 1 MiB BIOS/GRUB boot area and
+its ext2 root partition (both in `hurd-support.tar.zst`), and patches the root with `debugfs`:
+`/usr/sbin/init` and `/bin/sh` become the self-written userland, the agent is installed at
+`/usr/local/bin/easy-hypervisor-agent`, and `/etc/hurd/runsystem.hurd` +
+`/usr/libexec/runsystem.hurd` start `pfinet` on `/dev/eth0` with the slirp static address
+(10.0.2.15/24, gateway 10.0.2.2) and `exec /sbin/init -a`. The root is writable (ext2fs
+translator switched writable), so the Hurd userland is PID 1 and the agent connects over
+10.0.2.2:47590. Measured `.raw.zst`: ~364 MB (the Debian root is kept whole for now).
 
 ## Appliance disks
 
