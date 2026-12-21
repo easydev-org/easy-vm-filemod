@@ -192,12 +192,15 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, src_tgz: pat
         rc, o = sh("cd /usr/obj/usr/src/sys/X86_64_GENERIC && (make -j1 WERROR= KERNEL=kernel NO_MODULES=yes depend; "
                    "make -j1 WERROR= genassym.o assym.s; make -j%d WERROR= KERNEL=kernel NO_MODULES=yes) 2>&1 | tail -30"
                    % jobs, timeout_s, "make-generic")
-        rc2, o2 = vm.run("test -s /usr/obj/usr/src/sys/X86_64_GENERIC/kernel && echo KERN_YES || echo KERN_NO",
+        rc2, o2 = vm.run("test -s /usr/obj/usr/src/sys/X86_64_GENERIC/kernel.stripped && echo KERN_YES || "
+                         "(test -s /usr/obj/usr/src/sys/X86_64_GENERIC/kernel && echo KERN_YES || echo KERN_NO)",
                          timeout=60)
         if "KERN_YES" not in (o2 or ""):
             raise SystemExit("X86_64_GENERIC kernel build failed:\n%s" % (o or "")[-2000:])
         gout = work / "kernel-generic"
-        vm.read("/usr/obj/usr/src/sys/X86_64_GENERIC/kernel", gout)
+        rk = vm.run("test -s /usr/obj/usr/src/sys/X86_64_GENERIC/kernel.stripped && "
+                    "echo kernel.stripped || echo kernel", timeout=60)
+        vm.read("/usr/obj/usr/src/sys/X86_64_GENERIC/" + (rk[1].strip() or "kernel"), gout)
         say("built %s (%d bytes)" % (gout, gout.stat().st_size))
         return out
     finally:
