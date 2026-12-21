@@ -72,7 +72,7 @@ source and reuses the official image's kernel. The scratch disks boot the full d
 kernels.
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
-illumos, solaris, redox, hurd, haiku]`). illumos/Solaris/Redox/Hurd/Haiku runtime support
+illumos, solaris, redox, hurd, haiku, darwin, winpe, macosrecovery]`). illumos/Solaris/Redox/Hurd/Haiku runtime support
 bundles live in release `scratch-support-v1` (`illumos-support.tar.zst`,
 `solaris-support.tar.zst`, `redox-support.tar.zst` + `redoxlibs` inside it,
 `hurd-support.tar.zst`, `hurd-sysroot.tar.zst`, `haiku-support.tar.zst`,
