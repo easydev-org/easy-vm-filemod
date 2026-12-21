@@ -1376,13 +1376,13 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     applet symlinks, the agent as system/bin/easy-hypervisor-agent, then packs the tree into a
     fresh BFS image with bfs_shell.
     """
-    work = pathlib.Path(work)
+    work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "haiku userland binary")
-    agent = _need(agent, "haiku agent binary")
+    userland = _need(pathlib.Path(userland).resolve(), "haiku userland binary")
+    agent = _need(pathlib.Path(agent).resolve(), "haiku agent binary")
     if support is None:
         raise SystemExit("fileos_scratch: haiku needs --support (haiku support bundle)")
-    support = pathlib.Path(support)
+    support = pathlib.Path(support).resolve()
     bfs = _need(support / "tools/bfs_shell", "Haiku host bfs_shell tool")
     stage1 = _need(support / "boot/stage1.bin", "Haiku BIOS stage1")
     mbr = _need(support / "boot/mbr.bin", "Haiku MBR boot code")
