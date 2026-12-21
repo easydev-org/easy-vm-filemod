@@ -129,6 +129,63 @@ its ext2 root partition (both in `hurd-support.tar.zst`), and patches the root w
 translator switched writable), so the Hurd userland is PID 1 and the agent connects over
 10.0.2.2:47590. Measured `.raw.zst`: ~364 MB (the Debian root is kept whole for now).
 
+### Darwin (PureDarwin x86_64 minimal, MPL-2.0 OR BSD-2-Clause)
+
+`fileos_scratch.py darwin` builds a FileOS Darwin disk from the open-source PureDarwin
+(`PureDarwin/PureDarwin` v2026.12.1) x86_64 minimal image (`puredarwin-minimal-*.img.zst`,
+passed as `--kernel`). PureDarwin is a full Darwin userland with XNU, `launchd`, `libSystem`
+and its own kernel-extension/userland packages; its own code is dual-licensed
+MPL-2.0 OR BSD-2-Clause and its NOTICE explicitly allows forks/modifications with attribution,
+so the resulting disk is freely redistributable (unlike Apple's macOS Recovery image).
+
+The image is a GPT disk: a FAT ESP with `EFI/BOOT/BOOTX64.EFI` (`xnu-loader`) + `EFI/BOOT/kernel`
+(XNU kernel collection) + `boot-args.txt`, and an ext4 root (`darwin-ext4`) with
+`/sbin/launchd` as PID 1. The builder keeps the kernel, bootloader and PureDarwin userland
+unchanged, and injects into the ext4 root with `debugfs` (no mount, no Nix):
+
+- `/usr/local/bin/fileos-userland` — our multicall userland built for `x86_64-apple-darwin`
+  (zig cc as linker + a libiconv stub), compiled with `OS_NAME="darwin"`;
+- `/usr/local/bin/easy-hypervisor-agent` — the Darwin x86_64 agent;
+- `/System/Library/LaunchDaemons/org.fileos.starter.plist` — a `RunAtLoad`+`KeepAlive`
+  LaunchDaemon running `fileos-userland init --starter`. PureDarwin's `configd` brings up
+  `en0` with DHCP (10.0.2.15) on its own; the starter waits for `ipconfig getifaddr en0` and
+  the slirp gateway on `10.0.2.2:47590`, then starts the agent and stays alive (no `ipconfig
+  set` call, which would fight configd). Our `detect_iface()` skips Darwin pseudo-interfaces
+  (`gif`, `stf`, `utun`, `awdl`, `llw`, `bridge`, `anpi`, `p2p`) and picks `en0`.
+
+`easy-vm-userland` builds both the Windows and Darwin userland in its `build-userland`
+workflow (new `windows` and `darwin` cross jobs); `easy-hypervisor-agent` builds the x86_64
+Darwin agent cross with zig (`agent-darwin-amd64`).
+
+### Windows PE (remastered boot.wim; self-use only)
+
+`fileos_scratch.py winpe` remasters a Windows PE image from a caller-supplied Windows
+installation ISO (`--kernel`): it extracts `sources/boot.wim` + the El Torito/UEFI boot files
+from the UDF ISO layer with `7z`, applies image index 1 (`Microsoft Windows PE (amd64)`) with
+`wimlib-imagex`, adds `\FileOS\fileos-userland.exe` (built for `x86_64-pc-windows-gnu`) and
+`\FileOS\easy-hypervisor-agent.exe`, replaces
+`Windows\System32\startnet.cmd` with
+
+    @echo off
+    wpeinit
+    X:\FileOS\fileos-userland.exe init --starter
+
+recaptures `boot.wim` (LZX, boot image), and rebuilds the ISO with `genisoimage -udf`
+(`-iso-level 3`, BIOS `etfsboot.com` + UEFI `efisys_noprompt.bin` with `-boot-load-size 1` so
+there is no "press any key" prompt and the whole EFI image is loaded).
+
+The WinPE starter (`init --starter` on Windows) runs `wpeutil InitializeNetwork`, waits for
+the slirp gateway, finds the interface name via `netsh interface ipv4 show interfaces`, sets
+the static 10.0.2.15/24 + gateway 10.0.2.2 fallback if needed, then starts the agent and stays
+alive. On Windows the multicall binary's `argv[0]` strips `\` and `.exe`; mini-sh runs our
+applets as children of the same executable so pipes/redirections work with `cmd`-style paths;
+`OS_NAME="windows"`.
+
+**Licensing:** Windows PE is proprietary; Microsoft's licence forbids redistributing modified
+WinPE media. The builder takes the ISO from the caller and produces a local image for
+self-use / CI verification only — no Windows binaries are stored in this repository or its
+releases.
+
 ## Appliance disks
 
 Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`:

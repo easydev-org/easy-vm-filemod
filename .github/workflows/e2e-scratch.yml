@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku, darwin, winpe]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -36,7 +36,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk genisoimage grub-efi-amd64-bin grub-common
+            gdisk genisoimage grub-efi-amd64-bin grub-common wimtools p7zip-full gcc-mingw-w64-x86-64
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
@@ -98,6 +98,33 @@ jobs:
                 -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \
               cargo +nightly build --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort)
             cp work/ul-src/target/x86_64-unknown-haiku/release/fileos-userland work/userland
+          elif [ "$OS" = darwin ]; then
+            # Darwin/PureDarwin userland: x86_64-apple-darwin cross-built with zig cc as the linker
+            # and a hand-written libiconv stub (rustc links -liconv even when unused).
+            curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+            tar -xf /tmp/zig.tar.xz -C /tmp
+            ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
+            mkdir -p /tmp/macos-sdk
+            printf '%s\n' '--- !tapi-tbd' 'tbd-version:     4' \
+              'targets:         [ x86_64-macos, arm64-macos ]' \
+              "install-name:    '/usr/lib/libiconv.2.dylib'" 'current-version: 7.0.0' \
+              'compatibility-version: 7.0.0' 'exports:' \
+              '  - targets:         [ x86_64-macos, arm64-macos ]' \
+              '    symbols:         [ _iconv, _iconv_open, _iconv_close, _iconvctl, _libiconv, _libiconv_open, _libiconv_close ]' \
+              '...' > /tmp/macos-sdk/libiconv.tbd
+            printf '#!/bin/sh\nexec %s cc -target x86_64-macos -L/tmp/macos-sdk "$@"\n' "$ZIG" > /tmp/zigcc-macos
+            chmod +x /tmp/zigcc-macos
+            rustup target add x86_64-apple-darwin
+            (cd work/ul-src && RUSTFLAGS="-C linker=/tmp/zigcc-macos" \
+              cargo build --release --target x86_64-apple-darwin)
+            cp work/ul-src/target/x86_64-apple-darwin/release/fileos-userland work/userland
+            cp /tmp/zigcc-macos work/zigcc-macos
+          elif [ "$OS" = winpe ]; then
+            # WinPE userland: x86_64-pc-windows-gnu (mingw linker from the deps step)
+            rustup target add x86_64-pc-windows-gnu
+            (cd work/ul-src && cargo build --release --target x86_64-pc-windows-gnu)
+            cp work/ul-src/target/x86_64-pc-windows-gnu/release/fileos-userland.exe work/userland.exe
+            cp work/userland.exe work/userland
           else
             # non-linux binaries are built in their own OS VM by easy-vm-userland's build-userland
             # workflow and published as release artifacts/artifacts; download the newest one.
@@ -259,6 +286,30 @@ jobs:
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-haiku-amd64'
               cp work/agents/easy-hypervisor-agent-haiku-amd64 work/agent
               ls -la work/support work/support/tools | head ;;
+            darwin)
+              # PureDarwin v2026.12.1 x86_64 minimal image: GPT + FAT ESP (xnu-loader + XNU kernel)
+              # + ext4 root (launchd). Open-source (MPL-2.0 OR BSD-2-Clause), freely redistributable.
+              curl -fsSL -o work/kernel \
+                "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst"
+              mkdir -p work/agent-src
+              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
+              (cd work/agent-src && rustup target add x86_64-apple-darwin && \
+                RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
+                cargo build --release --target x86_64-apple-darwin)
+              cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent ;;
+            winpe)
+              # Windows PE: the ISO is pulled from the public ghcr windows image at build time;
+              # it is NOT stored in this repo or its releases (Microsoft licence forbids
+              # redistributing modified WinPE). The resulting ISO is only used for this CI run.
+              curl -fsSL -o work/pull_oci.py \
+                "https://raw.githubusercontent.com/easydev-org/easy-vm-filemod/main/fileos/builder/pull_oci.py"
+              python3 work/pull_oci.py easydev-org/easyvm-windows iso-win11iot-ltsc work/kernel
+              mkdir -p work/agent-src
+              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
+              (cd work/agent-src && rustup target add x86_64-pc-windows-gnu && \
+                cargo build --release --target x86_64-pc-windows-gnu)
+              cp work/agent-src/target/x86_64-pc-windows-gnu/release/easy-hypervisor-agent.exe work/agent.exe
+              cp work/agent.exe work/agent ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
@@ -281,10 +332,15 @@ jobs:
           import pathlib, subprocess
           import os
           joliet = os.environ.get("OS") in ("illumos", "solaris")
-          if os.environ.get("OS") in ("redox", "hurd", "haiku"):
+          if os.environ.get("OS") in ("redox", "hurd", "haiku", "darwin"):
               raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % os.environ["OS"]))
               assert raws, "no %s-scratch.raw built" % os.environ["OS"]
               print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
+              raise SystemExit(0)
+          if os.environ.get("OS") == "winpe":
+              isos = list(pathlib.Path("work/scratch").glob("winpe-scratch.iso"))
+              assert isos, "no winpe-scratch.iso built"
+              print("SCRATCH WINPE ISO OK:", isos[0])
               raise SystemExit(0)
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
               out = subprocess.run(["isoinfo", "-l", "-J" if joliet else "-R", "-i", str(iso)],
@@ -306,10 +362,12 @@ jobs:
           from fileos.launch import Appliance
           osname = os.environ["OS"]
           raws = sorted(pathlib.Path("work/scratch").glob(f"{osname}-scratch.raw"))
-          assert raws, "no built disk for %s" % osname
+          if osname != "winpe":
+              assert raws, "no built disk for %s" % osname
           work = pathlib.Path("/tmp/scratch-boot"); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
           disk = work / "disk.raw"
-          subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
+          if raws:
+              subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
           usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
           kw = {"nic": "e1000"} if osname == "solaris" else {}
           if osname == "redox":
@@ -481,6 +539,118 @@ jobs:
                   rc, o = a.exec("echo abcdef > /root/f && cat /root/f", timeout=60)
                   assert "abcdef" in o, "root write failed: %s" % o
                   print("ALL PASSED: scratch FileOS hurd runs the self-written userland as PID1")
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: srv.close()
+                  except Exception: pass
+              raise SystemExit(0)
+          if osname == "darwin":
+              # PureDarwin UEFI: OVMF + GPT disk (FAT ESP with xnu-loader + XNU kernel, ext4 root
+              # with launchd). Our userland is a LaunchDaemon starter; configd DHCPs en0.
+              from fileos.agent import ReverseAgentServer
+              import time
+              srv = ReverseAgentServer(47590).start()
+              qmp = work / "darwin.qmp"
+              varsfd = work / "ovmf_vars.fd"
+              shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                     "-cpu", "Skylake-Client-v4", "-smp", "4", "-m", "4096",
+                     "-display", "none", "-serial", "file:%s" % (work / "console.log"),
+                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                     "-drive", "if=pflash,format=raw,file=%s" % varsfd,
+                     "-drive", "file=%s,if=none,format=raw,id=d" % disk,
+                     "-device", "virtio-blk-pci,drive=d,bootindex=0",
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  deadline = time.time() + 300
+                  while time.time() < deadline:
+                      if srv.conn is not None and srv.healthz():
+                          break
+                      time.sleep(2)
+                  else:
+                      print(open(work / "console.log", errors="replace").read()[-3000:], flush=True)
+                      raise SystemExit("darwin agent never answered on :47590")
+                  a = srv.agent()
+                  info = a.info()
+                  print("DARWIN INFO:", info, flush=True)
+                  assert info.get("os") in ("macos", "darwin"), info
+                  def sh(c, t=60):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  o = sh("/usr/local/bin/fileos-userland os; uname -a")
+                  assert "darwin" in o and "Darwin" in o, "wrong OS: %s" % o
+                  o = sh("/usr/local/bin/fileos-userland sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
+                  assert "loop3" in o and "var=5" in o, "shell failed: %s" % o
+                  o = sh("echo abcdef > /tmp/f && /usr/local/bin/fileos-userland cp /tmp/f /tmp/g && /usr/local/bin/fileos-userland cat /tmp/g && /usr/local/bin/fileos-userland md5sum /tmp/g")
+                  assert "abcdef" in o, "applets failed: %s" % o
+                  o = sh("echo persist > /var/root/marker && sync && cat /var/root/marker")
+                  assert "persist" in o, "writable root failed: %s" % o
+                  print("ALL PASSED: scratch FileOS darwin (PureDarwin) runs the self-written userland via launchd")
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: srv.close()
+                  except Exception: pass
+              raise SystemExit(0)
+          if osname == "winpe":
+              # Windows PE remastered ISO: OVMF UEFI boot from the DVD (no-prompt efisys), our
+              # startnet.cmd runs wpeinit then fileos-userland init --starter.
+              from fileos.agent import ReverseAgentServer
+              import time
+              srv = ReverseAgentServer(47590).start()
+              iso = work / "winpe.iso"
+              # the builder wrote winpe-scratch.iso; the e2e harness copied *-scratch.raw, so
+              # fetch the ISO from the build work dir instead when present.
+              cand = list(pathlib.Path("work/scratch").glob("winpe-scratch.iso"))
+              assert cand, "no winpe-scratch.iso built"
+              iso = cand[0]
+              qmp = work / "winpe.qmp"
+              varsfd = work / "ovmf_vars.fd"
+              shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                     "-cpu", "Skylake-Client-v4", "-smp", "4", "-m", "4096",
+                     "-display", "none", "-vga", "std",
+                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                     "-drive", "if=pflash,format=raw,file=%s" % varsfd,
+                     "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd" % iso,
+                     "-device", "ide-cd,drive=cd,bootindex=0",
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  deadline = time.time() + 360
+                  while time.time() < deadline:
+                      if srv.conn is not None and srv.healthz():
+                          break
+                      time.sleep(2)
+                  else:
+                      raise SystemExit("winpe agent never answered on :47590")
+                  a = srv.agent()
+                  info = a.info()
+                  print("WINPE INFO:", info, flush=True)
+                  assert info.get("os") == "windows", info
+                  def sh(c, t=60):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-500:]), flush=True)
+                      return rc, o or ""
+                  rc, o = sh("X:\\FileOS\\fileos-userland.exe os")
+                  assert "windows" in o, "wrong OS: %s" % o
+                  rc, o = sh("X:\\FileOS\\fileos-userland.exe mkdir X:\\FileOS\\t && echo abcdef > X:\\FileOS\\t\\f && X:\\FileOS\\fileos-userland.exe cat X:\\FileOS\\t\\f")
+                  assert "abcdef" in o, "applet failed: %s" % o
+                  rc, o = sh("X:\\FileOS\\fileos-userland.exe md5sum X:\\FileOS\\fileos-userland.exe")
+                  assert len(o.split()) >= 2, "md5sum failed: %s" % o
+                  rc, o = sh("ver")
+                  assert "Windows" in o, "cmd failed: %s" % o
+                  print("ALL PASSED: scratch FileOS WinPE runs the self-written userland + agent")
               finally:
                   try: p.terminate(); p.wait(5)
                   except Exception:

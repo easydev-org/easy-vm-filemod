@@ -1772,6 +1772,193 @@ def build_solaris_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     return _zst(disk, "solaris", disk_mib, "ISO9660 (Joliet, hsfs)")
 
 
+
+_DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>Label</key>
+\t<string>org.fileos.starter</string>
+\t<key>ProgramArguments</key>
+\t<array>
+\t\t<string>/usr/local/bin/fileos-userland</string>
+\t\t<string>init</string>
+\t\t<string>--starter</string>
+\t</array>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>KeepAlive</key>
+\t<true/>
+\t<key>StandardOutPath</key>
+\t<string>/dev/console</string>
+\t<key>StandardErrorPath</key>
+\t<string>/dev/console</string>
+\t<key>EnvironmentVariables</key>
+\t<dict>
+\t\t<key>PATH</key>
+\t\t<string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+\t</dict>
+</dict>
+</plist>
+"""
+
+
+def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                         kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """FileOS Darwin: based on the PureDarwin x86_64 minimal image.
+
+    PureDarwin (PureDarwin/PureDarwin, MPL-2.0 OR BSD-2-Clause) is an open-source Darwin
+    distribution with XNU, launchd, libSystem and a small userland. Its minimal x86_64 image is a
+    GPT disk: a FAT ESP carrying xnu-loader + the XNU kernel, and an ext4 root with launchd.
+    We keep the kernel and bootloader unchanged and inject our self-written multicall userland
+    (compiled for x86_64-apple-darwin), the Rust easy-hypervisor-agent, and a launchd
+    LaunchDaemon (org.fileos.starter.plist) that runs `fileos-userland init --starter`
+    (waits for configd's DHCP address on en0, starts the agent, stays alive).
+
+    ``kernel`` is the PureDarwin minimal image (raw .img or .img.zst). Root is injected with
+    debugfs; no PureDarwin build toolchain (Nix) is needed.
+    """
+    work = pathlib.Path(work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(pathlib.Path(userland).resolve(), "darwin userland binary")
+    agent = _need(pathlib.Path(agent).resolve(), "darwin agent binary")
+    src = pathlib.Path(kernel).resolve() if kernel else None
+    if src is None or not src.exists():
+        raise SystemExit("fileos_scratch: darwin needs --kernel <puredarwin minimal .img[.zst]>")
+    disk = work / "darwin-scratch.raw"
+    disk.unlink(missing_ok=True)
+    if src.suffix == ".zst":
+        subprocess.run(["zstd", "-q", "-d", "-f", str(src), "-o", str(disk)], check=True)
+    else:
+        shutil.copy2(src, disk)
+    # locate the ext4 root partition (GPT partition 2)
+    info = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True,
+                          check=True).stdout
+    first = last = None
+    for line in info.splitlines():
+        if line.startswith("First sector:"):
+            first = int(line.split(":")[1].strip().split()[0])
+        elif line.startswith("Last sector:"):
+            last = int(line.split(":")[1].strip().split()[0])
+    if first is None or last is None:
+        raise SystemExit("fileos_scratch: could not parse darwin root partition")
+    root = work / "darwin-root.img"
+    with open(disk, "rb") as f:
+        f.seek(first * 512)
+        root.write_bytes(f.read((last - first + 1) * 512))
+    # our binaries + dirs (debugfs writes into the ext4 image without mounting it)
+    def dbg(*cmd: str) -> None:
+        subprocess.run(["debugfs", "-w", "-R", " ".join(cmd), str(root)],
+                       check=False, capture_output=True)
+    for d in ("/usr/local", "/usr/local/bin", "/var/run", "/var/log", "/etc/fileos"):
+        dbg("mkdir", d)
+    for p in ("/usr/local/bin/fileos-userland", "/usr/local/bin/easy-hypervisor-agent",
+              "/System/Library/LaunchDaemons/org.fileos.starter.plist", "/etc/hostname"):
+        dbg("rm", p)
+    subprocess.run(["debugfs", "-w", "-R",
+                    "write %s /usr/local/bin/fileos-userland" % userland, str(root)],
+                   check=True, capture_output=True)
+    subprocess.run(["debugfs", "-w", "-R",
+                    "write %s /usr/local/bin/easy-hypervisor-agent" % agent, str(root)],
+                   check=True, capture_output=True)
+    plist = work / "org.fileos.starter.plist"
+    plist.write_text(_DARWIN_STARTER_PLIST)
+    subprocess.run(["debugfs", "-w", "-R",
+                    "write %s /System/Library/LaunchDaemons/org.fileos.starter.plist" % plist,
+                    str(root)], check=True, capture_output=True)
+    hostname = work / "darwin-hostname"
+    hostname.write_text("darwin\n")
+    subprocess.run(["debugfs", "-w", "-R", "write %s /etc/hostname" % hostname, str(root)],
+                   check=True, capture_output=True)
+    for p, mode in (("/usr/local/bin/fileos-userland", "0100755"),
+                    ("/usr/local/bin/easy-hypervisor-agent", "0100755"),
+                    ("/System/Library/LaunchDaemons/org.fileos.starter.plist", "0100644"),
+                    ("/etc/hostname", "0100644")):
+        subprocess.run(["debugfs", "-w", "-R", "set_inode_field %s mode %s" % (p, mode), str(root)],
+                       check=False, capture_output=True)
+    # write the root partition back
+    with open(disk, "r+b") as f:
+        f.seek(first * 512)
+        f.write(root.read_bytes())
+    total_sectors = disk.stat().st_size // 512
+    return _zst(disk, "darwin", total_sectors // 2048,
+                "PureDarwin ext4 root + FAT ESP (Darwin %s)" % src.name)
+
+
+def build_winpe_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                        kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """FileOS WinPE: remaster a Windows PE (boot.wim) with our userland and agent.
+
+    NOTE ON LICENSING: Windows PE is proprietary (Microsoft licence restricts redistribution of
+    modified media). This builder does not publish or bundle any Microsoft files: it takes a
+    Windows installation ISO supplied by the caller (``--kernel``) and produces a local,
+    modified WinPE ISO intended for self-use / CI verification only.
+
+    Steps: extract sources/boot.wim + the El Torito/UEFI boot files from the ISO (UDF layer, via
+    7z); apply the WinPE image (index 1, EditionID WindowsPE); install ``\\FileOS\\
+    fileos-userland.exe`` and ``\\FileOS\\easy-hypervisor-agent.exe``; replace
+    ``\\Windows\\System32\\startnet.cmd`` so ``wpeinit`` runs and then our userland starter
+    (``init --starter``) configures the network and dials out to the agent; recapture boot.wim
+    (LZX, boot image); rebuild the ISO with genisoimage -udf using the no-prompt UEFI image
+    (efisys_noprompt.bin) so no "press any key" race exists.
+    """
+    work = pathlib.Path(work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(pathlib.Path(userland).resolve(), "windows userland binary")
+    agent = _need(pathlib.Path(agent).resolve(), "windows agent binary")
+    src = pathlib.Path(kernel).resolve() if kernel else None
+    if src is None or not src.exists():
+        raise SystemExit("fileos_scratch: winpe needs --kernel <windows installation .iso>")
+    for tool in ("7z", "wimlib-imagex", "genisoimage"):
+        if not shutil.which(tool):
+            raise SystemExit("fileos_scratch: winpe needs host tool %s" % tool)
+    iso_tree = work / "winpe-iso"
+    if iso_tree.exists():
+        shutil.rmtree(iso_tree)
+    iso_tree.mkdir(parents=True)
+    subprocess.run(["7z", "x", "-y", "-o%s" % iso_tree, str(src),
+                    "sources/boot.wim", "efi/microsoft/boot/bcd",
+                    "efi/microsoft/boot/efisys_noprompt.bin", "efi/boot/bootx64.efi",
+                    "boot/boot.sdi", "boot/etfsboot.com", "boot/bootfix.bin", "bootmgr.efi"],
+                   check=True, capture_output=True)
+    pe = work / "winpe-root"
+    if pe.exists():
+        shutil.rmtree(pe)
+    subprocess.run(["wimlib-imagex", "apply", str(iso_tree / "sources/boot.wim"), "1", str(pe)],
+                   check=True, capture_output=True)
+    # drop our binaries and the starter script
+    fileos = pe / "FileOS"
+    fileos.mkdir(exist_ok=True)
+    shutil.copy2(userland, fileos / "fileos-userland.exe")
+    shutil.copy2(agent, fileos / "easy-hypervisor-agent.exe")
+    startnet = pe / "Windows/System32/startnet.cmd"
+    startnet.write_bytes(b"@echo off\r\nwpeinit\r\nX:\\FileOS\\fileos-userland.exe init --starter\r\n")
+    boot_wim = work / "winpe-boot.wim"
+    boot_wim.unlink(missing_ok=True)
+    subprocess.run(["wimlib-imagex", "capture", str(pe), str(boot_wim),
+                    "Microsoft Windows PE (amd64, FileOS)", "FileOS WinPE",
+                    "--compress=LZX", "--boot", "--threads=4"],
+                   check=True, capture_output=True)
+    shutil.copy2(boot_wim, iso_tree / "sources/boot.wim")
+    iso = work / "winpe-scratch.iso"
+    iso.unlink(missing_ok=True)
+    r = subprocess.run([
+        "genisoimage", "-quiet", "-udf", "-iso-level", "3", "-allow-limited-size",
+        "-J", "-joliet-long", "-r", "-V", "WINPE_FILEOS",
+        "-b", "boot/etfsboot.com", "-no-emul-boot", "-boot-load-size", "8", "-boot-info-table",
+        "-c", "boot.catalog",
+        "-eltorito-alt-boot", "-e", "efi/microsoft/boot/efisys_noprompt.bin",
+        "-boot-load-size", "1", "-no-emul-boot",
+        "-o", str(iso), str(iso_tree)],
+        capture_output=True, text=True)
+    err = (r.stderr or "").strip()
+    ok_warn = "Warning: creating filesystem that does not conform to ISO-9660."
+    if r.returncode != 0 or (err and ok_warn not in err):
+        raise SystemExit("fileos_scratch: winpe genisoimage failed: %s" % err[-2000:])
+    total_sectors = iso.stat().st_size // 512
+    return _zst(iso, "winpe", total_sectors // 2048,
+                "WinPE boot.wim with FileOS userland + agent (remastered ISO)")
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
@@ -1783,6 +1970,8 @@ BUILDERS = {
     "redox": build_redox_scratch,
     "hurd": build_hurd_scratch,
     "haiku": build_haiku_scratch,
+    "darwin": build_darwin_scratch,
+    "winpe": build_winpe_scratch,
 }
 
 
