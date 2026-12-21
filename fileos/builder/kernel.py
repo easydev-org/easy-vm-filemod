@@ -276,6 +276,50 @@ def main() -> int:
     # way to tell a rebuilt artifact from a cached one.
     say("kernel release: %s" % (tree / "include/config/kernel.release").read_text().strip()
         if (tree / "include/config/kernel.release").exists() else "?")
+
+    # --- 4. ALSO the FULL kernel: upstream x86_64_defconfig (the default compile config) + its
+    # modules. This is a separate artifact from the PVH microvm kernel above, which is unchanged.
+    # `make defconfig` is the plain default config - not allmodconfig/all-yes - and the modules
+    # are the default module set. `O=build-full` keeps it in its own object dir.
+    full = tree / "build-full"
+    full.mkdir(exist_ok=True)
+    full_config = full / ".config"
+    if not full_config.exists():
+        say("full kernel: make defconfig (default x86_64_defconfig)")
+        run(["make", "O=%s" % full, "defconfig"], cwd=tree, step="make defconfig (full kernel)")
+    say("full kernel: building bzImage + modules with %d job(s)" % jobs)
+    run(["make", "-j%d" % jobs, "O=%s" % full, "bzImage"], cwd=tree, step="make bzImage (full kernel)")
+    run(["make", "-j%d" % jobs, "O=%s" % full, "modules"], cwd=tree, step="make modules (full kernel)")
+    fbz = full / "arch/x86/boot/bzImage"
+    if not fbz.exists() or fbz.stat().st_size == 0:
+        raise SystemExit("full kernel bzImage was not produced")
+    full_out = work / "full-bzImage"
+    shutil.copy2(fbz, full_out)
+    say("full-bzImage: %d MiB" % (full_out.stat().st_size >> 20))
+    moddir = work / "linux-full-modules"
+    if moddir.exists():
+        shutil.rmtree(moddir)
+    moddir.mkdir(parents=True)
+    env = dict(os.environ, DEPMOD="true")
+    r = subprocess.run(["make", "O=%s" % full, "INSTALL_MOD_PATH=%s" % moddir, "modules_install"],
+                       cwd=str(tree), env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-10:]
+        raise SystemExit("modules_install failed (exit %d):\n%s" % (r.returncode, "\n".join(tail)))
+    # drop build/source symlinks (host paths) from the module tree
+    for link in moddir.rglob("build"):
+        if link.is_symlink():
+            link.unlink()
+    for link in moddir.rglob("source"):
+        if link.is_symlink():
+            link.unlink()
+    mods = work / "full-modules.tar.zst"
+    mods.unlink(missing_ok=True)
+    r = subprocess.run(["tar", "--zstd", "-cf", str(mods), "-C", str(moddir), "."],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("packing full modules failed: %s" % (r.stderr or "")[-300:])
+    say("full-modules.tar.zst: %d MiB" % (mods.stat().st_size >> 20))
     return 0
 
 

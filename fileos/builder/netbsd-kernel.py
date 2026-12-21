@@ -109,7 +109,7 @@ def main() -> int:
     if not (tooldirs[0] / "bin" / "nbmake-amd64").exists():
         raise SystemExit("no nbmake-amd64 in %s" % (tooldirs[0] / "bin"))
 
-    # --- 3. the MICROVM kernel -----------------------------------------------------------
+    # --- 3. the MICROVM kernel (PVH microvm appliance; unchanged) -------------------------
     say("building the %s kernel" % KERNEL_CONF)
     run(["./build.sh", "-m", "amd64", "-U", "-u", "-j%d" % jobs, "-O", str(obj),
          "kernel=" + KERNEL_CONF], cwd=srcdir, step="build.sh kernel=" + KERNEL_CONF)
@@ -123,6 +123,17 @@ def main() -> int:
     out = work / "netbsd-MICROVM"
     shutil.copy2(built, out)
     say("netbsd-MICROVM: %d MiB from %s" % (out.stat().st_size >> 20, built.relative_to(obj)))
+
+    # --- 4. the FULL kernel: upstream GENERIC (the default compile config) ----------------
+    say("building the GENERIC (full, default config) kernel")
+    run(["./build.sh", "-m", "amd64", "-U", "-u", "-j%d" % jobs, "-O", str(obj),
+         "kernel=GENERIC"], cwd=srcdir, step="build.sh kernel=GENERIC")
+    gfound = sorted(obj.glob("sys/arch/amd64/compile/GENERIC/netbsd"))
+    if not gfound:
+        raise SystemExit("the GENERIC kernel was not produced under %s" % obj)
+    gout = work / "netbsd-GENERIC"
+    shutil.copy2(gfound[0], gout)
+    say("netbsd-GENERIC: %d MiB" % (gout.stat().st_size >> 20))
     return 0
 
 

@@ -26,7 +26,7 @@ class SshVM:
                  disk_if: str = "virtio", nic: str = "virtio-net-pci",
                  snapshot: bool = True,
                  extra_drives: list[tuple[pathlib.Path | str, str]] | None = None,
-                 boot_timeout: float = 600):
+                 boot_timeout: float = 600, user: str = "root"):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.qcow2 = pathlib.Path(qcow2)
@@ -48,13 +48,15 @@ class SshVM:
         self.snapshot = snapshot
         self.extra_drives = list(extra_drives or [])
         self.boot_timeout = boot_timeout
+        # anyvm's haiku-builder logs in as `user` (uid 0) instead of root.
+        self.user = user
         self.console = self.work / "console.log"
         self.proc: subprocess.Popen | None = None
 
     def _ssh_base(self) -> list[str]:
         return ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR",
-                "-p", str(self.ssh_port), "-i", str(self.key), "root@127.0.0.1"]
+                "-p", str(self.ssh_port), "-i", str(self.key), self.user + "@127.0.0.1"]
 
     def _scp_base(self) -> list[str]:
         return ["scp", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -71,7 +73,9 @@ class SshVM:
             # snapshot=on: every boot runs on a throwaway overlay, so the downloaded image stays
             # pristine and a killed/rerun build can never leave the guest disk dirty.
             "-drive", "file=%s,if=%s,format=qcow2,snapshot=%s,discard=unmap,detect-zeroes=unmap"
-                      % (self.qcow2, self.disk_if, "on" if self.snapshot else "off"),
+                      % (self.qcow2,
+                         "none" if self.disk_if == "ahci" else self.disk_if,
+                         "on" if self.snapshot else "off"),
             "-netdev", "user,id=net0,net=192.168.122.0/24,dhcpstart=192.168.122.10,ipv6=off,"
                        "hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port,
             "-device", "%s,netdev=net0" % self.nic,
@@ -81,6 +85,12 @@ class SshVM:
             "-vga", "virtio",
             "-global", "kvm-pit.lost_tick_policy=delay",
         ]
+        if self.disk_if == "ahci":
+            cmd += ["-device", "ich9-ahci,id=ahci0",
+                    "-device", "ide-hd,bus=ahci0.0,drive=disk0"]
+            # the drive id must match the one above
+            cmd = [c.replace("file=%s,if=none" % self.qcow2,
+                             "file=%s,if=none,id=disk0" % self.qcow2) for c in cmd]
         for i, (path, fmt) in enumerate(self.extra_drives):
             cmd += ["-drive", "file=%s,if=none,format=%s,id=extra%d" % (path, fmt, i),
                     "-device", "virtio-blk-pci,drive=extra%d" % i]
@@ -106,11 +116,18 @@ class SshVM:
 
     def read(self, remote: str, local: pathlib.Path) -> pathlib.Path:
         local.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(self._scp_base() + ["root@127.0.0.1:" + remote, str(local)],
+        r = subprocess.run(self._scp_base() + [self.user + "@127.0.0.1:" + remote, str(local)],
                            capture_output=True, text=True, timeout=1800)
         if r.returncode != 0:
             raise SystemExit("anyvmvm: scp %s failed: %s" % (remote, (r.stderr or "")[-400:]))
         return local
+
+    def write(self, local: pathlib.Path, remote: str) -> pathlib.Path:
+        r = subprocess.run(self._scp_base() + [str(local), self.user + "@127.0.0.1:" + remote],
+                           capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0:
+            raise SystemExit("anyvmvm: scp %s failed: %s" % (remote, (r.stderr or "")[-400:]))
+        return pathlib.Path(remote)
 
     def stop(self) -> None:
         if self.proc is not None:

@@ -120,27 +120,19 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
         if rc != 0:
             raise SystemExit("unpack sys.tar.gz failed: %s" % o[-500:])
 
-        awk = AWK_CONF % (" ".join(ROOT_BLOCK_OUT), KERNEL_CONF, KERNEL_CONF, KERNEL_CONF)
-        rc, o = sh(awk, 120, "awkconf")
+        # Full kernel: upstream GENERIC (the default compile configuration, unmodified).
+        rc, o = sh("cd /usr/src/sys/arch/amd64/conf && config GENERIC 2>&1 | tail -4", 120, "config")
         if rc != 0:
-            raise SystemExit("derive %s failed: %s" % (KERNEL_CONF, o[-400:]))
+            raise SystemExit("GENERIC config failed: %s" % o[-400:])
 
-        rc, o = sh("cd /usr/src/sys/arch/amd64/conf && config %s 2>&1 | tail -4" % KERNEL_CONF, 120, "config")
-        if rc != 0:
-            raise SystemExit("config failed: %s" % o[-400:])
-
-        # `config` symlinks compile/<CONF>/obj -> /usr/obj/sys/arch/amd64/compile/<CONF>; the built
-        # `bsd` lands in the OBJ dir (not the compile dir).
-        objdir = "/usr/obj/sys/arch/amd64/compile/%s" % KERNEL_CONF
-        # Run `make` SYNCHRONOUSLY over the SSH channel with a long timeout. A detached `nohup &`
-        # leaves the ssh client waiting on the channel (it held the 60 s step and failed in CI).
-        say("building %s with %d jobs (this takes a few minutes)" % (KERNEL_CONF, jobs))
-        rc, o = sh("cd /usr/src/sys/arch/amd64/compile/%s && make -j%d 2>&1 | tail -25" % (KERNEL_CONF, jobs),
+        objdir = "/usr/obj/sys/arch/amd64/compile/GENERIC"
+        say("building GENERIC with %d jobs (this takes a few minutes)" % jobs)
+        rc, o = sh("cd /usr/src/sys/arch/amd64/compile/GENERIC && make -j%d 2>&1 | tail -25" % jobs,
                    timeout_s, "make")
         rc2, o2 = vm.run("test -f %s/bsd && echo BSD_YES || echo BSD_NO" % objdir, timeout=60)
         say("result: %s" % (o2 or "").strip()[-100:])
         if "BSD_YES" not in (o2 or ""):
-            raise SystemExit("kernel build failed:\n%s" % (o or "")[-2000:])
+            raise SystemExit("GENERIC kernel build failed:\n%s" % (o or "")[-2000:])
 
         out = work / "bsd"
         vm.read(objdir + "/bsd", out)

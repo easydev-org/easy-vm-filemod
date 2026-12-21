@@ -31,6 +31,9 @@ on:
       - "fileos/builder/openbsd-kernel.py"
       - "fileos/builder/dragonfly-kernel.py"
       - "fileos/builder/illumos-kernel.py"
+      - "fileos/builder/redox-kernel.py"
+      - "fileos/builder/haiku-kernel.py"
+      - "fileos/builder/hurd-kernel.py"
       - "fileos/builder/anyvmvm.py"
       - "fileos/builder/*.conf"
       - "fileos/builder/linux-appliance.config"
@@ -54,7 +57,7 @@ jobs:
           M=$(python3 - <<'PY'
           import json, os
           only = (os.environ.get("ONLY") or "").strip()
-          all_os = ["linux", "netbsd", "freebsd", "openbsd", "dragonfly", "illumos"]
+          all_os = ["linux", "netbsd", "freebsd", "openbsd", "dragonfly", "illumos", "redox", "haiku", "hurd"]
           sel = [only] if only else all_os
           if only and only not in all_os:
               raise SystemExit("unknown os: %s" % only)
@@ -66,14 +69,14 @@ jobs:
   # Linux, NetBSD and FreeBSD cross-compile on the Ubuntu runner (no VM needed).
   build-cross:
     needs: plan
-    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'linux') || contains(fromJson(needs.plan.outputs.matrix).os, 'netbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'freebsd') }}
+    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'linux') || contains(fromJson(needs.plan.outputs.matrix).os, 'netbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'freebsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'redox') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        os: [linux, netbsd, freebsd]
+        os: [linux, netbsd, freebsd, redox]
     steps:
       - uses: actions/checkout@v4
 
@@ -109,7 +112,8 @@ jobs:
         run: |
           set -eu
           python3 fileos/builder/kernel.py --work "$EASYVM_WORK"
-          ls -la "$EASYVM_WORK"/microvm-vmlinux "$EASYVM_WORK"/microvm-bzImage
+          ls -la "$EASYVM_WORK"/microvm-vmlinux "$EASYVM_WORK"/microvm-bzImage \
+                 "$EASYVM_WORK"/full-bzImage "$EASYVM_WORK"/full-modules.tar.zst
           readelf -n "$EASYVM_WORK/microvm-vmlinux" | grep -q 0x00000012
 
       - name: NetBSD 11.1 (build.sh cross kernel=EASYFSMOD)
@@ -117,7 +121,7 @@ jobs:
         run: |
           set -eu
           python3 fileos/builder/netbsd-kernel.py --work "$EASYVM_WORK"
-          ls -la "$EASYVM_WORK/netbsd-MICROVM"
+          ls -la "$EASYVM_WORK/netbsd-MICROVM" "$EASYVM_WORK/netbsd-GENERIC"
 
       - name: FreeBSD 15.2 toolchain (build-or-reuse published artifact)
         if: steps.sel.outputs.run == 'true' && matrix.os == 'freebsd'
@@ -136,7 +140,15 @@ jobs:
         run: |
           set -eu
           python3 fileos/builder/freebsd-kernel.py --work "$EASYVM_WORK"
-          ls -la "$EASYVM_WORK/freebsd-kern.bin"
+          ls -la "$EASYVM_WORK/freebsd-kern.bin" "$EASYVM_WORK/freebsd-GENERIC"
+
+      - name: Redox 0.9.0 kernel (cargo rustc, pinned nightly-2024-05-11)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'redox'
+        run: |
+          set -eu
+          rustup toolchain install nightly-2024-05-11 --profile minimal --component rust-src
+          python3 fileos/builder/redox-kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK/redox-kernel"
 
       - name: 上传内核产物
         if: steps.sel.outputs.run == 'true'
@@ -146,21 +158,26 @@ jobs:
           path: |
             work-${{ matrix.os }}/microvm-vmlinux
             work-${{ matrix.os }}/microvm-bzImage
+            work-${{ matrix.os }}/full-bzImage
+            work-${{ matrix.os }}/full-modules.tar.zst
             work-${{ matrix.os }}/netbsd-MICROVM
+            work-${{ matrix.os }}/netbsd-GENERIC
             work-${{ matrix.os }}/freebsd-kern.bin
+            work-${{ matrix.os }}/freebsd-GENERIC
+            work-${{ matrix.os }}/redox-kernel
           if-no-files-found: ignore
 
   # OpenBSD / DragonFly / illumos build inside their own OS VM (anyvm builder qcow2) on a KVM runner.
   build-vm:
     needs: plan
-    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'openbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'dragonfly') || contains(fromJson(needs.plan.outputs.matrix).os, 'illumos') }}
+    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'openbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'dragonfly') || contains(fromJson(needs.plan.outputs.matrix).os, 'illumos') || contains(fromJson(needs.plan.outputs.matrix).os, 'haiku') || contains(fromJson(needs.plan.outputs.matrix).os, 'hurd') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 5
       matrix:
-        os: [openbsd, dragonfly, illumos]
+        os: [openbsd, dragonfly, illumos, haiku, hurd]
     steps:
       - uses: actions/checkout@v4
 
@@ -202,7 +219,7 @@ jobs:
         run: |
           set -eu
           python3 fileos/builder/dragonfly-kernel.py --work "$EASYVM_WORK" --jobs 4
-          ls -la "$EASYVM_WORK/kernel"
+          ls -la "$EASYVM_WORK/kernel" "$EASYVM_WORK/kernel-generic"
 
       - name: illumos r151060 (i86pc unix in OmniOS build VM)
         if: steps.sel.outputs.run == 'true' && matrix.os == 'illumos'
@@ -210,6 +227,29 @@ jobs:
           set -eu
           python3 fileos/builder/illumos-kernel.py --work "$EASYVM_WORK"
           ls -la "$EASYVM_WORK/unix"
+
+      - name: Haiku r1beta5 kernel (kernel_x86_64 in anyvm Haiku builder VM)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'haiku'
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, subprocess
+          src = pathlib.Path("work-haiku/haiku-src.tar.gz")
+          src.parent.mkdir(parents=True, exist_ok=True)
+          if not src.exists():
+              subprocess.run(["curl", "-fsSL", "-o", str(src),
+                              "https://github.com/haiku/haiku/archive/d82ab10606e61dbd2d41ace9c8108778e9180134.tar.gz"],
+                             check=True)
+          PY
+          python3 fileos/builder/haiku-kernel.py --work "$EASYVM_WORK" --jobs 4
+          ls -la "$EASYVM_WORK/haiku-kernel_x86_64"
+
+      - name: GNU Mach 1.8+git20250731 (Debian source build in anyvm Hurd builder VM)
+        if: steps.sel.outputs.run == 'true' && matrix.os == 'hurd'
+        run: |
+          set -eu
+          python3 fileos/builder/hurd-kernel.py --work "$EASYVM_WORK"
+          ls -la "$EASYVM_WORK/hurd-gnumach.gz"
 
       - name: 上传内核产物
         if: steps.sel.outputs.run == 'true'
@@ -219,7 +259,10 @@ jobs:
           path: |
             work-${{ matrix.os }}/bsd
             work-${{ matrix.os }}/kernel
+            work-${{ matrix.os }}/kernel-generic
             work-${{ matrix.os }}/unix
+            work-${{ matrix.os }}/haiku-kernel_x86_64
+            work-${{ matrix.os }}/hurd-gnumach.gz
           if-no-files-found: ignore
 
   publish:
@@ -242,7 +285,7 @@ jobs:
           for d in artifacts/kernel-*; do
             [ -d "$d" ] || continue
             os=${d##*kernel-}
-            for f in microvm-vmlinux microvm-bzImage netbsd-MICROVM freebsd-kern.bin bsd kernel unix; do
+            for f in microvm-vmlinux microvm-bzImage full-bzImage full-modules.tar.zst netbsd-MICROVM netbsd-GENERIC freebsd-kern.bin freebsd-GENERIC bsd kernel kernel-generic unix redox-kernel haiku-kernel_x86_64 hurd-gnumach.gz; do
               [ -s "$d/$f" ] && cp "$d/$f" "rel/$os-$f"
             done
           done

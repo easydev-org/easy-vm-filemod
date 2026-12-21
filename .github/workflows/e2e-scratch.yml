@@ -116,11 +116,13 @@ jobs:
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
           case "$OS" in
             linux)
-              cp work/kernels/linux-microvm-bzImage work/kernel
+              # scratch ISO root uses the FULL default-config kernel (x86_64_defconfig); the
+              # PVH microvm kernel stays unchanged as linux-microvm-vmlinux/bzImage.
+              cp work/kernels/linux-full-bzImage work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-linux-amd64'
               cp work/agents/easy-hypervisor-agent-linux-amd64 work/agent ;;
             freebsd)
-              cp work/kernels/freebsd-freebsd-kern.bin work/kernel
+              cp work/kernels/freebsd-freebsd-GENERIC work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-freebsd-amd64'
               cp work/agents/easy-hypervisor-agent-freebsd-amd64 work/agent
               # FreeBSD runtime libs + loader + boot/lua + boot/defaults from the official base.txz
@@ -132,7 +134,7 @@ jobs:
               mv work/support/loader.efi work/support/boot/loader.efi 2>/dev/null || true
               ls -la work/support work/support/lib work/support/boot ;;
             netbsd)
-              cp work/kernels/netbsd-netbsd-MICROVM work/kernel
+              cp work/kernels/netbsd-netbsd-GENERIC work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-netbsd-amd64'
               cp work/agents/easy-hypervisor-agent-netbsd-amd64 work/agent
               # NetBSD runtime libs + ld.elf_so + UEFI bootx64.efi from the NetBSD 11.1 release sets
@@ -174,7 +176,7 @@ jobs:
               rm -rf work/support/usr/mdec
               ls -la work/support/usr/lib work/support/usr/libexec work/support/boot ;;
             dragonfly)
-              cp work/kernels/dragonfly-kernel work/kernel
+              cp work/kernels/dragonfly-kernel-generic work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-dragonfly-amd64'
               cp work/agents/easy-hypervisor-agent-dragonfly-amd64 work/agent
               # DragonFly runtime libs (libc.so.8, ld-elf.so.2, libpthread, libexecinfo) bundled
@@ -209,7 +211,8 @@ jobs:
                 zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
                 rm -f work/support/redox-support.tar.zst
               fi
-              cp work/support/boot/kernel work/kernel
+              # kernel built from source (redox-os/kernel 9673fa26) in fileos-kernels
+              cp work/kernels/redox-redox-kernel work/kernel
               # agent-redox-amd64 is built in this workflow's own redox job? No: fetch from
               # easy-hypervisor-agent's artifacts/release if present, else build from source.
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-redox-amd64' 2>/dev/null || true
@@ -235,7 +238,8 @@ jobs:
                 zstd -dc work/support/hurd-support.tar.zst | tar xf - -C work/support
                 rm -f work/support/hurd-support.tar.zst
               fi
-              cp work/support/boot_area.bin work/kernel
+              # gnumach built from source (Debian gnumach 1.8+git20250731) in fileos-kernels
+              cp work/kernels/hurd-hurd-gnumach.gz work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-hurd-amd64'
               cp work/agents/easy-hypervisor-agent-hurd-amd64 work/agent
               ls -la work/support | head ;;
@@ -247,7 +251,8 @@ jobs:
                 zstd -dc work/support/haiku-support.tar.zst | tar xf - -C work/support
                 rm -f work/support/haiku-support.tar.zst
               fi
-              cp work/support/boot/stage1.bin work/kernel
+              # kernel_x86_64 built from source (Haiku r1beta5) in fileos-kernels
+              cp work/kernels/haiku-haiku-kernel_x86_64 work/kernel
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-haiku-amd64'
               cp work/agents/easy-hypervisor-agent-haiku-amd64 work/agent
               ls -la work/support work/support/tools | head ;;

@@ -252,6 +252,23 @@ def main() -> int:
     out = work / "freebsd-kern.bin"
     shutil.copy2(built, out)
     say("freebsd-kern.bin: %d MiB from %s" % (out.stat().st_size >> 20, built.relative_to(obj)))
+
+    # --- 4. the FULL kernel: upstream GENERIC + built-in ZFS (the default config, with
+    #        `options ZFS` added because the appliance edits ZFS target disks) ------------
+    genconf = srcdir / "sys" / "amd64" / "conf" / "EASYFSMOD_GENERIC"
+    genconf.write_text((srcdir / "sys" / "amd64" / "conf" / "GENERIC").read_text()
+                       + "\n# FileOS appliance: ZFS built in for target-disk editing\noptions\tZFS\n")
+    env2 = dict(env)
+    env2["KERNCONF"] = "EASYFSMOD_GENERIC"
+    say("phase 3/3: buildkernel KERNCONF=EASYFSMOD_GENERIC (full GENERIC + ZFS)")
+    run(["bmake", "-j%d" % jobs, "buildkernel", "KERNCONF=EASYFSMOD_GENERIC"], cwd=srcdir,
+        step="bmake buildkernel EASYFSMOD_GENERIC", env=env2)
+    gfound = sorted(obj.glob("**/sys/EASYFSMOD_GENERIC/kernel"))
+    if not gfound:
+        raise SystemExit("no EASYFSMOD_GENERIC kernel was produced under %s" % obj)
+    gout = work / "freebsd-GENERIC"
+    shutil.copy2(gfound[0], gout)
+    say("freebsd-GENERIC: %d MiB" % (gout.stat().st_size >> 20))
     return 0
 
 
