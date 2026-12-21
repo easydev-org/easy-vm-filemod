@@ -302,28 +302,27 @@ jobs:
               # macOS Recovery (Intel, Tahoe 26) + OpenCore firmware assets from the public ghcr
               # package easydev-org/easyvm-macos. Apple's Recovery image is NOT stored in this
               # repo or its releases; the patched copy is only used for this CI run.
+              # The layers are raw images mislabelled as tar layers, so crane export fails with
+              # "invalid tar header"; fetch the blob by manifest digest instead.
               curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
-              /tmp/crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}" >/dev/null
-              ok=0
-              for i in 1 2 3 4 5 6; do
-                if /tmp/crane export ghcr.io/easydev-org/easyvm-macos:macos-recovery-tahoe - > work/kernel.part; then
-                  mv work/kernel.part work/kernel; ok=1; break
-                fi
-                sleep $((i * 15))
-              done
-              [ "$ok" = 1 ] || { echo "::error::could not pull macOS Recovery from ghcr"; exit 1; }
               mkdir -p work/support
-              for t in machine:macos-firmware-26-boot:boot.img machine:macos-firmware-26-rom:macos.rom machine:macos-firmware-26-vars:macos.vars; do
-                tag=$(echo "$t" | cut -d: -f2); f=$(echo "$t" | cut -d: -f3)
+              blob_pull() { # repo tag outfile
+                local repo="$1" tag="$2" out="$3" dig ok i
+                dig=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:easydev-org/easyvm-macos:pull" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])' | \
+                  { read -r tok; curl -fsSL -H "Authorization: Bearer $tok" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$repo/manifests/$tag" | python3 -c 'import sys,json;print(json.load(sys.stdin)["layers"][0]["digest"])'; })
                 ok=0
                 for i in 1 2 3 4 5 6; do
-                  if /tmp/crane export "ghcr.io/easydev-org/easyvm-macos:$tag" - > "work/support/$f.part"; then
-                    mv "work/support/$f.part" "work/support/$f"; ok=1; break
+                  if /tmp/crane blob "ghcr.io/$repo@$dig" > "$out.part" 2>/dev/null && [ -s "$out.part" ]; then
+                    mv "$out.part" "$out"; ok=1; break
                   fi
                   sleep $((i * 15))
                 done
-                [ "$ok" = 1 ] || { echo "::error::could not pull $tag from ghcr"; exit 1; }
-              done
+                [ "$ok" = 1 ] || { echo "::error::could not pull $repo:$tag"; exit 1; }
+              }
+              blob_pull easydev-org/easyvm-macos macos-recovery-tahoe work/kernel
+              blob_pull easydev-org/easyvm-macos macos-firmware-26-boot work/support/boot.img
+              blob_pull easydev-org/easyvm-macos macos-firmware-26-rom work/support/macos.rom
+              blob_pull easydev-org/easyvm-macos macos-firmware-26-vars work/support/macos.vars
               mkdir -p work/agent-src
               git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
               (cd work/agent-src && rustup target add x86_64-apple-darwin && \
