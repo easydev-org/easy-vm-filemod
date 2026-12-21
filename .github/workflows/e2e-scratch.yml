@@ -51,8 +51,12 @@ jobs:
             (cd work/ul-src && cargo build --release --target x86_64-unknown-linux-musl)
             cp work/ul-src/target/x86_64-unknown-linux-musl/release/fileos-userland work/userland
           elif [ "$OS" = redox ]; then
-            # Redox userland: rustup target + the relibc static archive/crt from the official
-            # Redox image (extracted by the support bundle's redox-sysroot). See below.
+            # Redox userland: rustup target + the relibc static archive/crt from the support
+            # bundle (the bundle step below also extracts it into work/support).
+            mkdir -p work/support
+            gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'redox-support.tar.zst'
+            zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
+            rm -f work/support/redox-support.tar.zst
             rustup target add x86_64-unknown-redox
             (cd work/ul-src && \
               RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
@@ -171,9 +175,11 @@ jobs:
               # Redox 0.9: UEFI ESP + RedoxFS v6 root. The support bundle carries the kernel,
               # bootstrap, BOOTX64.EFI, runtime daemons/initfs drivers, host redoxfs-ar /
               # redox-initfs-ar tools, the relibc static sysroot and /etc config.
-              gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'redox-support.tar.zst'
-              zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
-              rm -f work/support/redox-support.tar.zst
+              if [ ! -f work/support/boot/kernel ]; then
+                gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'redox-support.tar.zst'
+                zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
+                rm -f work/support/redox-support.tar.zst
+              fi
               cp work/support/boot/kernel work/kernel
               # agent-redox-amd64 is built in this workflow's own redox job? No: fetch from
               # easy-hypervisor-agent's artifacts/release if present, else build from source.
