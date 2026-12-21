@@ -54,10 +54,22 @@ crypto, namefs, rpc/NFS on Solaris): QEMU-unused physical hardware drivers are d
 ISO root AND from both `boot_archive`s (HBA firmware qlc/pmcs/kgss, IPP traffic management,
 audio/1394/PCMCIA/CardBus, storage multipath stmf/sad/fct/fp, physical NICs, ipsec/rds, unused USB
 serial/audio minor drivers, udfs/autofs/nfs on illumos). illumos 25.02 -> 21.90 MB zst,
-solaris 37.16 -> 36.10 MB zst. Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too;
-illumos unused kernel module trees (HBA firmware, crypto, NFS, UDF/autofs/namefs, storage
-multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: its route/
-dhcpagent path needs them).
+solaris 37.16 -> 36.10 MB zst. Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too.
+Kernel modules are kept complete: no kernel module tree is dropped from the illumos/Solaris ISO
+root or boot_archive (only hardlink dedup + gzip -9).
+
+Kernels (release `kernels-v1`, all built from source unless noted): `linux` keeps its PVH
+microvm kernel (`linux-microvm-vmlinux`/`linux-microvm-bzImage`) and adds a full default-config
+kernel (`linux-full-bzImage` from `x86_64_defconfig` + `linux-full-modules.tar.zst`); `netbsd`
+keeps `netbsd-netbsd-MICROVM` and adds `netbsd-netbsd-GENERIC`; `freebsd` keeps
+`freebsd-freebsd-kern.bin` and adds `freebsd-freebsd-GENERIC` (upstream GENERIC + built-in ZFS);
+`openbsd` builds unmodified `GENERIC`; `dragonfly` keeps `dragonfly-kernel` and adds
+`dragonfly-kernel-generic` (unmodified `X86_64_GENERIC`); `illumos` builds `unix` from OmniOS
+r151060 source; `redox` builds `redox-redox-kernel` from redox-os/kernel 0.9.0 (rev 9673fa26);
+`haiku` builds `haiku-haiku-kernel_x86_64` from Haiku r1beta5 source; `hurd` builds
+`hurd-hurd-gnumach.gz` from Debian gnumach 1.8+git20250731 source. Solaris has no public kernel
+source and reuses the official image's kernel. The scratch disks boot the full default-config
+kernels.
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
 illumos, solaris, redox, hurd, haiku]`). illumos/Solaris/Redox/Hurd/Haiku runtime support
