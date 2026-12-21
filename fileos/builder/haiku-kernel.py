@@ -71,7 +71,7 @@ if "include-fixed" not in s:
     s=s.replace("HAIKU_CCFLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;",
                 "HAIKU_CCFLAGS_$(architecture) += $(ccBaseFlags) -nostdinc"+inc+" ;")
     s=s.replace("HAIKU_C++FLAGS_$(architecture) += $(ccBaseFlags) -nostdinc ;",
-                "HAIKU_C++FLAGS_$(architecture) += $(ccBaseFlags) -nostdinc"+cxxinc+" ;")
+                "HAIKU_C++FLAGS_$(architecture) += $(ccBaseFlags) -nostdinc"+inc+cxxinc+" ;")
     open(p,"w").write(s)
 print("headers patched")
 '''
@@ -79,16 +79,20 @@ print("headers patched")
 PATCH_LIBS = r'''
 p="build/jam/SystemLibraryRules"
 s=open(p).read()
-old1="""		return [
+oldsupc=["""		return [
 			BuildFeatureAttribute QUALIFIED $(TARGET_KERNEL_ARCH):gcc_syslibs_devel
 				: libsupc++-kernel.a : $(flags)
-		] ;"""
+		] ;""","""		return [
+			BuildFeatureAttribute gcc_syslibs_devel
+				: libsupc++-kernel.a : $(flags)
+		] ;"""]
+for o in oldsupc:
+    if o in s:
+        s=s.replace(o, "		return /boot/home/libsupc++-kernel.a ;")
 old2="""		return [
 			BuildFeatureAttribute QUALIFIED $(TARGET_KERNEL_ARCH):gcc_syslibs_devel
 				: libgcc-kernel.a : $(flags)
 		] ;"""
-if old1 in s:
-    s=s.replace(old1, "		return /boot/home/libsupc++-kernel.a ;")
 if old2 in s:
     s=s.replace(old2, "		return /boot/system/develop/tools/lib/gcc/x86_64-unknown-haiku/13.3.0/libgcc-kernel.a ;")
 open(p,"w").write(s)
