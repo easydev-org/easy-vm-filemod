@@ -559,7 +559,10 @@ jobs:
               varsfd = work / "ovmf_vars.fd"
               shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
               cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
-                     "-cpu", "Skylake-Client-v4", "-smp", "4", "-m", "4096",
+                     # XNU keys early CPU setup (AppleAPIC) off the GenuineIntel vendor string;
+                     # GitHub's AMD EPYC runners panic at boot unless the vendor is pinned.
+                     "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc",
+                     "-smp", "4", "-m", "4096",
                      "-display", "none", "-serial", "file:%s" % (work / "console.log"),
                      "-qmp", "unix:%s,server=on,wait=off" % qmp,
                      "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
