@@ -681,12 +681,21 @@ jobs:
                   for _ in range(150):
                       if qmp.exists() or p.poll() is not None: break
                       time.sleep(0.1)
-                  if not qmp.exists():
+                  # the QMP socket file appears before QEMU listens: retry the connect briefly
+                  q = None
+                  for _ in range(100):
+                      if p.poll() is not None:
+                          break
+                      try:
+                          q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); break
+                      except OSError:
+                          q.close(); q = None; time.sleep(0.1)
+                  if q is None:
                       qlog.flush()
                       print("QEMU EXITED rc=%s" % p.poll(), flush=True)
                       print(open(work / "macosrecovery-qemu.log", errors="replace").read()[-2000:], flush=True)
                       raise SystemExit("qemu did not start for macosrecovery")
-                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
+                  qf = q.makefile("rwb")
                   qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
                   deadline = time.time() + 300
                   sent = 0
