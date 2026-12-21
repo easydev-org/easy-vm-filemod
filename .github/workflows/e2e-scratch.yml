@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -50,6 +50,18 @@ jobs:
             rustup target add x86_64-unknown-linux-musl
             (cd work/ul-src && cargo build --release --target x86_64-unknown-linux-musl)
             cp work/ul-src/target/x86_64-unknown-linux-musl/release/fileos-userland work/userland
+          elif [ "$OS" = redox ]; then
+            # Redox userland: rustup target + the relibc static archive/crt from the official
+            # Redox image (extracted by the support bundle's redox-sysroot). See below.
+            rustup target add x86_64-unknown-redox
+            (cd work/ul-src && \
+              RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
+                -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crt0.o \
+                -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crti.o \
+                -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crtn.o \
+                -C link-arg=-L$GITHUB_WORKSPACE/work/support/redoxlibs" \
+              cargo build --release --target x86_64-unknown-redox)
+            cp work/ul-src/target/x86_64-unknown-redox/release/fileos-userland work/userland
           else
             # non-linux binaries are built in their own OS VM by easy-vm-userland's build-userland
             # workflow and published as release artifacts/artifacts; download the newest one.
@@ -155,6 +167,32 @@ jobs:
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-solaris-amd64'
               cp work/agents/easy-hypervisor-agent-solaris-amd64 work/agent
               ls -la work/support work/support/sbin work/support/lib | head -40 ;;
+            redox)
+              # Redox 0.9: UEFI ESP + RedoxFS v6 root. The support bundle carries the kernel,
+              # bootstrap, BOOTX64.EFI, runtime daemons/initfs drivers, host redoxfs-ar /
+              # redox-initfs-ar tools, the relibc static sysroot and /etc config.
+              gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'redox-support.tar.zst'
+              zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
+              rm -f work/support/redox-support.tar.zst
+              cp work/support/boot/kernel work/kernel
+              # agent-redox-amd64 is built in this workflow's own redox job? No: fetch from
+              # easy-hypervisor-agent's artifacts/release if present, else build from source.
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-redox-amd64' 2>/dev/null || true
+              if [ -f work/agents/easy-hypervisor-agent-redox-amd64 ]; then
+                cp work/agents/easy-hypervisor-agent-redox-amd64 work/agent
+              else
+                git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
+                rustup target add x86_64-unknown-redox
+                (cd work/agent-src && \
+                  RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
+                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crt0.o \
+                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crti.o \
+                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crtn.o \
+                    -C link-arg=-L$GITHUB_WORKSPACE/work/support/redoxlibs" \
+                  cargo build --release --target x86_64-unknown-redox)
+                cp work/agent-src/target/x86_64-unknown-redox/release/easy-hypervisor-agent work/agent
+              fi
+              ls -la work/support work/support/boot work/support/tools | head -30 ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
@@ -177,6 +215,11 @@ jobs:
           import pathlib, subprocess
           import os
           joliet = os.environ.get("OS") in ("illumos", "solaris")
+          if os.environ.get("OS") == "redox":
+              raws = list(pathlib.Path("work/scratch").glob("redox-scratch.raw"))
+              assert raws, "no redox-scratch.raw built"
+              print("SCRATCH REDOX DISK OK:", raws[0])
+              raise SystemExit(0)
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
               out = subprocess.run(["isoinfo", "-l", "-J" if joliet else "-R", "-i", str(iso)],
                                    capture_output=True, text=True).stdout

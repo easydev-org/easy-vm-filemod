@@ -1156,6 +1156,130 @@ _IL_SOL_TOOLS = [
 ]
 
 
+def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                        kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """Redox OS 0.9: UEFI ESP (BOOTX64.EFI) + RedoxFS v6 root partition at LBA 4096.
+
+    Redox's bootloader only reads a RedoxFS volume (no ISO9660 root) and its init is a userspace
+    service manager started from the initfs scheme. The support bundle (release scratch-support-v1,
+    redox-support.tar.zst) carries the Redox kernel/bootstrap/bootloader, the runtime daemons our
+    init.d needs (redoxfs, pcid, smolnetd, dnsd, dhcpd, e1000d, AHCI/virtio-blk initfs drivers),
+    the host redoxfs-ar / redox-initfs-ar tools, and the /etc net + pcid config. The builder swaps
+    /bin/init in the initfs for our self-written userland and adds a 90_fileos init.d unit that
+    runs it as starter (DHCP wait + agent).
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "userland binary")
+    agent = _need(agent, "redox agent binary")
+    if support is None:
+        raise SystemExit("fileos_scratch: redox needs --support (redox support bundle)")
+    support = pathlib.Path(support)
+    arfs = _need(support / "tools/redoxfs-ar", "redoxfs-ar host tool")
+    arinitfs = _need(support / "tools/redox-initfs-ar", "redox-initfs-ar host tool")
+    bootx64 = _need(support / "boot/BOOTX64.EFI", "Redox UEFI bootloader")
+    kernel_src = _need(kernel if kernel and kernel.exists() else support / "boot/kernel", "Redox kernel")
+    bootstrap = _need(support / "boot/bootstrap", "Redox bootstrap")
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _fill_with_tree(tree, userland)
+    # Redox init.d units call /usr/bin/fileos-userland; _fill_with_tree only places /bin/fileos-userland.
+    (tree / "usr/bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(userland, tree / "usr/bin/fileos-userland")
+    (tree / "usr/bin/fileos-userland").chmod(0o755)
+    _copy_support(tree, support / "root")
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    for d in ("etc/net", "etc/pcid.d", "usr/lib/init.d", "usr/lib/drivers",
+              "usr/local/bin", "bin", "sbin", "usr/sbin", "proc", "tmp", "var/run", "var/log", "root"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    (tree / "etc/os-release").write_text(
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (self-hosted userland)"\n'
+        'VERSION="1.0"\nVERSION_ID=1.0\n')
+    (tree / "etc/hostname").write_text("redox\n")
+    (tree / "etc/passwd").write_text("root:x:0:0:root:/root:/usr/bin/sh\n")
+    (tree / "etc/group").write_text("root:x:0:\n")
+    (tree / "etc/hosts").write_text("127.0.0.1 localhost\n")
+    (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
+    (tree / "usr/lib/init.d/05_netdev").write_text("pcid /etc/pcid.d/\n")
+    (tree / "usr/lib/init.d/10_net").write_text("smolnetd\ndnsd\ndhcpd -b\n")
+    (tree / "usr/lib/init.d/90_fileos").write_text("/usr/bin/fileos-userland init --starter\n")
+    # Redox device nodes are symlinks into the kernel/user schemes; the agent opens /dev/null for
+    # child stdio and /dev/tty, so they must exist in the RedoxFS tree.
+    dev = tree / "dev"
+    dev.mkdir(parents=True, exist_ok=True)
+    for name, target in [("null", "/scheme/null"), ("zero", "/scheme/zero"),
+                         ("random", "/scheme/rand"), ("urandom", "/scheme/rand"),
+                         ("tty", "libc:tty")]:
+        p = dev / name
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        p.symlink_to(target)
+    for f in (tree / "usr/lib/init.d").iterdir():
+        f.chmod(0o644)
+    for f in (tree / "usr/bin").iterdir():
+        if f.is_file() and not f.is_symlink():
+            f.chmod(0o755)
+    for f in (tree / "usr/lib/drivers").iterdir():
+        if f.is_file():
+            f.chmod(0o755)
+
+    # initfs: minimal service-manager image with our userland as /bin/init
+    initfs_tree = work / "scratch-initfs"
+    if initfs_tree.exists():
+        shutil.rmtree(initfs_tree)
+    shutil.copytree(support / "initfs", initfs_tree, symlinks=True)
+    # Keep Redox's own init as initfs /bin/init: it mounts the RedoxFS root and runs
+    # /usr/lib/init.d/90_fileos, which starts OUR userland as the starter (network + agent).
+    _need(initfs_tree / "bin/init", "Redox initfs /bin/init")
+    initfs_img = work / "scratch-initfs.img"
+    subprocess.run([str(arinitfs), str(initfs_tree), str(bootstrap), "-o", str(initfs_img)],
+                   check=True, capture_output=True)
+    (tree / "boot").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(initfs_img, tree / "boot/initfs")
+    shutil.copy2(kernel_src, tree / "boot/kernel")
+    shutil.copy2(bootstrap, tree / "boot/bootstrap")
+    say("redox root tree: %d bytes userland, %d bytes initfs" %
+        (userland.stat().st_size, initfs_img.stat().st_size))
+
+    # RedoxFS v6 partition image (redoxfs-ar truncates it to the used size)
+    part = work / "scratch-redoxfs.img"
+    part.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "384M", str(part)], check=True)
+    subprocess.run([str(arfs), str(part), str(tree)], check=True, capture_output=True)
+    part_bytes = part.stat().st_size
+    p2sectors = (part_bytes + 511) // 512
+    p2s, p2e = 4096, 4096 + p2sectors - 1
+    total_sectors = p2e + 2048
+    disk = work / "redox-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%d" % (total_sectors * 512), str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=2048",
+                    "-n", "1:2048:4095", "-t", "1:ef00", "-c", "1:EFI",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:8300", "-c", "2:REDOX",
+                    str(disk)], check=True, capture_output=True)
+    with open(disk, "r+b") as d, open(part, "rb") as p:
+        d.seek(p2s * 512)
+        shutil.copyfileobj(p, d)
+    # 1 MiB FAT12 ESP with EFI/BOOT/BOOTX64.EFI (matches the official Redox image layout)
+    esp = work / "redox-esp.img"
+    esp.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "1M", str(esp)], check=True)
+    subprocess.run(["mkfs.vfat", "-F", "12", "-n", "EFI", str(esp)], check=True, capture_output=True)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mmd", "-i", str(esp), "::/EFI", "::/EFI/BOOT"], check=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", str(esp), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"],
+                   check=True, env=env)
+    with open(disk, "r+b") as d, open(esp, "rb") as e:
+        d.seek(2048 * 512)
+        d.write(e.read())
+    return _zst(disk, "redox", total_sectors // 2048, "RedoxFS v6 root (300+ MiB)")
+
+
 def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
     """illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
@@ -1503,6 +1627,7 @@ BUILDERS = {
     "dragonfly": build_dragonfly_scratch,
     "illumos": build_illumos_scratch,
     "solaris": build_solaris_scratch,
+    "redox": build_redox_scratch,
 }
 
 
