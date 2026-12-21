@@ -90,9 +90,9 @@ jobs:
             zstd -dc work/support/haiku-sysroot.tar.zst | tar xf - -C work/hsys
             rm -f work/support/haiku-sysroot.tar.zst
             rustup toolchain install nightly --profile minimal --component rust-src
-            (cd work/ul-src && \\
-              RUSTFLAGS="-C linker=rust-lld -C link-arg=$GITHUB_WORKSPACE/work/hsys/crt1.o \\
-                -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \\
+            (cd work/ul-src && \
+              RUSTFLAGS="-C linker=rust-lld -C link-arg=$GITHUB_WORKSPACE/work/hsys/crt1.o \
+                -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \
               cargo +nightly build --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort)
             cp work/ul-src/target/x86_64-unknown-haiku/release/fileos-userland work/userland
           else
