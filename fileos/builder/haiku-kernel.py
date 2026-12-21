@@ -179,8 +179,16 @@ def build_kernel(work: pathlib.Path, *, mem_mib: int = 4096, jobs: int = 4,
         if rc != 0:
             raise SystemExit("configure failed: %s" % o[-500:])
         say("building kernel_x86_64 with %d jobs" % jobs)
-        rc, o = sh("cd /boot/home/haiku-src && LIBRARY_PATH=/boot/system/lib HAIKU_REVISION=%s "
-                   "jam -j%d -q kernel_x86_64 2>&1 | tail -15" % (os.environ.get("HAIKU_REVISION", "hrev57937+113"), jobs),
+        # ResComp1 writes into these generated dirs; on this image the first jam pass fails
+        # unless they already exist.
+        rc, o = sh("cd /boot/home/haiku-src && mkdir -p "
+                   "generated/objects/haiku/x86_64/common/data/mime_db "
+                   "generated/objects/common/data/mime_db/application "
+                   "generated/objects/haiku/x86_64/common/system/kernel && "
+                   "LIBRARY_PATH=/boot/system/lib HAIKU_REVISION=%s "
+                   "jam -j%d -q kernel_x86_64 > /tmp/jam.log 2>&1; echo jamrc=$?; "
+                   "grep -c '^\\.\\.\\.failed' /tmp/jam.log; tail -4 /tmp/jam.log"
+                   % (os.environ.get("HAIKU_REVISION", "hrev57937+113"), jobs),
                    timeout_s, "jam")
         kobj = "generated/objects/haiku/x86_64/release/system/kernel/kernel_x86_64"
         rc2, o2 = vm.run("test -s /boot/home/haiku-src/%s && echo KERN_YES || echo KERN_NO" % kobj,
