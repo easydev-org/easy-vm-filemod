@@ -97,6 +97,9 @@ jobs:
         if: steps.sel.outputs.run == 'true'
         run: |
           set -eu
+          # the runner image ships a Microsoft apt repo that intermittently returns 403,
+          # failing `apt-get update`; drop it before updating.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y build-essential bmake bc libssl-dev libncurses-dev \
             libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl \
@@ -198,6 +201,9 @@ jobs:
         if: steps.sel.outputs.run == 'true'
         run: |
           set -eu
+          # the runner image ships a Microsoft apt repo that intermittently returns 403,
+          # failing `apt-get update`; drop it before updating.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl openssh-client
           python3 -m pip install --quiet -e .

@@ -31,6 +31,9 @@ jobs:
       - name: Install deps
         run: |
           set -eu
+          # the runner image ships a Microsoft apt repo that intermittently returns 403,
+          # failing `apt-get update`; drop it before updating.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
             gdisk genisoimage grub-efi-amd64-bin grub-common
