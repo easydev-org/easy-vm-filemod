@@ -80,7 +80,10 @@ initfs image (Redox's own `/bin/init` + AHCI/virtio-blk drivers), host `redoxfs-
 bring up the netstack and get a lease, then `90_fileos` runs `/usr/bin/fileos-userland init
 --starter` (waits for the `/scheme/netcfg` lease, starts the agent). Measured `.raw.zst`: ~2.7 MB.
 `easy-hypervisor-agent` needs a synchronous reverse-channel loop on Redox because relibc cannot
-`dup()` a socket (`TcpStream::try_clone()` returns EINVAL).
+`dup()` a socket (`TcpStream::try_clone()` returns EINVAL). In the e2e VMs the Redox disk must
+be attached as AHCI (`ide-hd` on `ich9-ahci`), not virtio-blk: Redox 0.9's `virtio-blkd` panics
+on partition enumeration of the boot disk; the bootloader's resolution menu also needs an Enter
+keypress (sent via QMP).
 
 ### Haiku (BIOS MBR + BFS v2 root)
 
