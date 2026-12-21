@@ -654,6 +654,11 @@ jobs:
               from fileos.agent import ReverseAgentServer
               import time, socket
               srv = ReverseAgentServer(47590).start()
+              # copy the OpenCore boot image out of work/scratch (built under sudo) into the
+              # per-run work dir so QEMU opens it as the runner user
+              bootimg = work / "macosrecovery-boot.img"
+              shutil.copy2(pathlib.Path("work/scratch/macosrecovery-boot.img"), bootimg)
+              bootimg.chmod(0o644)
               qmp = work / "macosrecovery.qmp"
               cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                      "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,+invtsc,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,+xsaveopt,+xgetbv1,+movbe,+rdrand,check",
@@ -662,7 +667,7 @@ jobs:
                      "-qmp", "unix:%s,server=on,wait=off" % qmp,
                      "-drive", "if=pflash,format=raw,readonly=on,file=work/support/macos.rom",
                      "-drive", "if=pflash,format=raw,file=work/support/macos.vars",
-                     "-drive", "file=work/scratch/macosrecovery-boot.img,format=raw,if=none,id=oc",
+                     "-drive", "file=%s,format=raw,if=none,id=oc" % bootimg,
                      "-device", "virtio-blk-pci,drive=oc,bootindex=0",
                      "-device", "qemu-xhci,id=xhci",
                      "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",

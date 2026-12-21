@@ -2112,6 +2112,10 @@ def build_macosrecovery_scratch(work: pathlib.Path, userland: pathlib.Path, agen
     for srcbin, name in ((userland, "fileos-userland"), (agent, "easy-hypervisor-agent")):
         subprocess.run(["mcopy", "-o", "-i", "%s@@%d" % (boot_out, esp_off),
                         str(srcbin), "::/FileOS/%s" % name], check=True, env=env)
+    try:
+        boot_out.chmod(0o644)
+    except OSError:
+        pass
     total_mib = (disk.stat().st_size + boot_out.stat().st_size) // (1024 * 1024)
     return _zst(disk, "macosrecovery", total_mib,
                 "macOS Recovery HFS+ root (recoveryosd -> starter) + OpenCore ESP /FileOS")
