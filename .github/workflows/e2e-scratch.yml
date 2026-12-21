@@ -305,7 +305,14 @@ jobs:
               # IPs hit ghcr 429 rate limits).
               curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
               /tmp/crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}" >/dev/null
-              /tmp/crane export ghcr.io/easydev-org/easyvm-windows:iso-win11iot-ltsc - > work/kernel
+              ok=0
+              for i in 1 2 3 4 5 6; do
+                if /tmp/crane export ghcr.io/easydev-org/easyvm-windows:iso-win11iot-ltsc - > work/kernel.part; then
+                  mv work/kernel.part work/kernel; ok=1; break
+                fi
+                sleep $((i * 15))
+              done
+              [ "$ok" = 1 ] || { echo "::error::could not pull Windows ISO from ghcr (rate limited)"; exit 1; }
               mkdir -p work/agent-src
               git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
               (cd work/agent-src && rustup target add x86_64-pc-windows-gnu && \
