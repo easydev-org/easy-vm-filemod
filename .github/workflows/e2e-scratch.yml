@@ -304,6 +304,77 @@ jobs:
           subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
           usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
           kw = {"nic": "e1000"} if osname == "solaris" else {}
+          if osname == "redox":
+              # Redox UEFI: OVMF + AHCI disk. Redox 0.9's virtio-blkd panics on partition
+              # enumeration of the boot disk, so the appliance disk is AHCI (ide-hd on
+              # ich9-ahci), like the real Redox hardware setup. The bootloader shows a
+              # resolution menu and waits for Enter -> press it via QMP until the agent dials.
+              from fileos.agent import ReverseAgentServer
+              import time, socket, shutil as _sh
+              srv = ReverseAgentServer(47590).start()
+              qmp = work / "redox.qmp"
+              varsfd = work / "ovmf_vars.fd"
+              _sh.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-cpu", "host",
+                     "-smp", "2", "-m", "1024", "-display", "none", "-vga", "std",
+                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                     "-drive", "if=pflash,format=raw,file=%s" % varsfd,
+                     "-device", "ich9-ahci,id=ahci",
+                     "-drive", "file=%s,if=none,format=raw,id=d" % disk,
+                     "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0",
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(150):
+                      if qmp.exists(): break
+                      time.sleep(0.1)
+                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
+                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
+                  time.sleep(8)
+                  deadline = time.time() + 240
+                  sent = 0
+                  while time.time() < deadline:
+                      if srv.conn is not None and srv.healthz():
+                          break
+                      if sent < 40:
+                          try:
+                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
+                              qf.flush()
+                          except Exception:
+                              pass
+                          sent += 1
+                      time.sleep(1)
+                  else:
+                      raise SystemExit("redox agent never answered on :47590")
+                  a = srv.agent()
+                  info = a.info()
+                  print("REDOX INFO:", info, flush=True)
+                  assert info.get("os") == "redox", info
+                  def sh(c, t=60):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  o = sh("/bin/fileos-userland os; ls -l /bin/init /bin/sh")
+                  assert "redox" in o, "wrong OS: %s" % o
+                  o = sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
+                  assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
+                  o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/g")
+                  assert "abcdef" in o and "XYZdef" in o, "applets failed: %s" % o
+                  o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                  assert "abcdef" in o, "tar failed: %s" % o
+                  o = sh("echo scratch-persist > /root/marker && sync && cat /root/marker")
+                  assert "scratch-persist" in o, "writable root failed: %s" % o
+                  print("ALL PASSED: scratch FileOS redox runs the self-written userland as PID1")
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: srv.close()
+                  except Exception: pass
+              raise SystemExit(0)
           if osname == "haiku":
               # Haiku BIOS: official MBR -> BFS stage1 -> haiku_loader -> kernel -> our
               # launch_daemon. No OVMF; the loader menu needs a few Enter presses.
@@ -419,24 +490,7 @@ jobs:
               print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-600:]), flush=True)
               return rc, o or ""
           try:
-              if osname == "redox":
-                  # Redox's UEFI bootloader shows a resolution menu and waits for Enter; press it
-                  # (repeatedly, in case the first keys arrive before the menu is drawn).
-                  import time
-                  a.start(agent_timeout=300, wait_agent=False)
-                  deadline = time.time() + 300
-                  while time.time() < deadline:
-                      if a._probe():
-                          break
-                      try:
-                          a.sendkey("ret")
-                      except Exception:
-                          pass
-                      time.sleep(2)
-                  else:
-                      raise SystemExit("redox agent never answered on :47590")
-              else:
-                  a.start(agent_timeout=300)
+              a.start(agent_timeout=300)
               print("BOOT_OK: agent connected -> our init mounted pseudo-fs, net, agent")
               rc, o = sh("/bin/fileos-userland os; ls -l /bin/init /bin/sh /sbin/init")
               assert osname in o, "wrong OS: %s" % o
