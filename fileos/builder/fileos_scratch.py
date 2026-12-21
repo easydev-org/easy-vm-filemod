@@ -1832,16 +1832,31 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     else:
         shutil.copy2(src, disk)
     # locate the ext4 root partition (GPT partition 2)
-    info = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True,
-                          check=True).stdout
-    first = last = None
-    for line in info.splitlines():
-        if line.startswith("First sector:"):
-            first = int(line.split(":")[1].strip().split()[0])
-        elif line.startswith("Last sector:"):
-            last = int(line.split(":")[1].strip().split()[0])
-    if first is None or last is None:
-        raise SystemExit("fileos_scratch: could not parse darwin root partition")
+    r = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True)
+    info = (r.stdout or "") + "\n" + (r.stderr or "")
+    import re as _re
+    m1 = _re.search(r"First sector:\s*(\d+)", info)
+    m2 = _re.search(r"Last sector:\s*(\d+)", info)
+    if not m1 or not m2:
+        # fall back to the GPT header's partition entry (type 0FC63DAF = Linux/Darwin ext4)
+        with open(disk, "rb") as f:
+            f.seek(512)
+            hdr = f.read(92)
+            plba = struct.unpack_from("<Q", hdr, 72)[0]
+            n = struct.unpack_from("<I", hdr, 80)[0]
+            esz = struct.unpack_from("<I", hdr, 84)[0]
+            f.seek(plba * 512)
+            for _ in range(n):
+                e = f.read(esz)
+                if e[:16] == b"\0" * 16:
+                    continue
+                first, last = struct.unpack_from("<QQ", e, 32)
+                if last - first > 4096:
+                    break
+            else:
+                raise SystemExit("fileos_scratch: could not parse darwin root partition")
+    else:
+        first, last = int(m1.group(1)), int(m2.group(1))
     root = work / "darwin-root.img"
     with open(disk, "rb") as f:
         f.seek(first * 512)
