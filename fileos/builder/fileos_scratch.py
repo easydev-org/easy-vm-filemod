@@ -1416,6 +1416,15 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     p0 = work / "scratch-haiku-bfs.img"
     p0.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "350M", str(p0)], check=True)
+    # libroot_build.so (inside the support bundle) stores host attributes under a fixed
+    # directory; the bundle is patched to use /tmp/haiku-attrs, which must exist and be
+    # writable by whoever runs bfs_shell (the builder may run as an unprivileged user).
+    attr_dir = pathlib.Path("/tmp/haiku-attrs")
+    attr_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        attr_dir.chmod(0o1777)
+    except OSError:
+        pass
     env = dict(os.environ, LD_LIBRARY_PATH=str(support / "tools"))
     subprocess.run([str(bfs), "--initialize", str(p0), "Haiku", "block_size 2048"],
                    check=True, capture_output=True, env=env)
