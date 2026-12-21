@@ -301,9 +301,11 @@ jobs:
               # Windows PE: the ISO is pulled from the public ghcr windows image at build time;
               # it is NOT stored in this repo or its releases (Microsoft licence forbids
               # redistributing modified WinPE). The resulting ISO is only used for this CI run.
-              curl -fsSL -o work/pull_oci.py \
-                "https://raw.githubusercontent.com/easydev-org/easy-vm-filemod/main/fileos/builder/pull_oci.py"
-              python3 work/pull_oci.py easydev-org/easyvm-windows iso-win11iot-ltsc work/kernel
+              # Use crane with the workflow token (anonymous range requests from shared runner
+              # IPs hit ghcr 429 rate limits).
+              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
+              /tmp/crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}" >/dev/null
+              /tmp/crane export ghcr.io/easydev-org/easyvm-windows:iso-win11iot-ltsc - > work/kernel
               mkdir -p work/agent-src
               git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
               (cd work/agent-src && rustup target add x86_64-pc-windows-gnu && \
