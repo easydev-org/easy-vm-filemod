@@ -280,16 +280,25 @@ def main() -> int:
     # --- 4. ALSO the FULL kernel: upstream x86_64_defconfig (the default compile config) + its
     # modules. This is a separate artifact from the PVH microvm kernel above, which is unchanged.
     # `make defconfig` is the plain default config - not allmodconfig/all-yes - and the modules
-    # are the default module set. `O=build-full` keeps it in its own object dir.
-    full = tree / "build-full"
+    # are the default module set. The in-tree microvm build leaves the tree dirty, and O= needs a
+    # clean source tree, so unpack a second clean tree for the full build.
+    full_tree = work / ("linux-full-%s" % VERSION)
+    if not (full_tree / "Makefile").exists():
+        if full_tree.exists():
+            shutil.rmtree(full_tree)
+        say("unpacking a second source tree for the full kernel")
+        full_tree.mkdir(parents=True, exist_ok=True)
+        run(["tar", "xJf", str(tarball), "-C", str(full_tree), "--strip-components=1"],
+            step="untar (full kernel)")
+    full = full_tree / "build-full"
     full.mkdir(exist_ok=True)
     full_config = full / ".config"
     if not full_config.exists():
         say("full kernel: make defconfig (default x86_64_defconfig)")
-        run(["make", "O=%s" % full, "defconfig"], cwd=tree, step="make defconfig (full kernel)")
+        run(["make", "O=%s" % full, "defconfig"], cwd=full_tree, step="make defconfig (full kernel)")
     say("full kernel: building bzImage + modules with %d job(s)" % jobs)
-    run(["make", "-j%d" % jobs, "O=%s" % full, "bzImage"], cwd=tree, step="make bzImage (full kernel)")
-    run(["make", "-j%d" % jobs, "O=%s" % full, "modules"], cwd=tree, step="make modules (full kernel)")
+    run(["make", "-j%d" % jobs, "O=%s" % full, "bzImage"], cwd=full_tree, step="make bzImage (full kernel)")
+    run(["make", "-j%d" % jobs, "O=%s" % full, "modules"], cwd=full_tree, step="make modules (full kernel)")
     fbz = full / "arch/x86/boot/bzImage"
     if not fbz.exists() or fbz.stat().st_size == 0:
         raise SystemExit("full kernel bzImage was not produced")
@@ -302,7 +311,7 @@ def main() -> int:
     moddir.mkdir(parents=True)
     env = dict(os.environ, DEPMOD="true")
     r = subprocess.run(["make", "O=%s" % full, "INSTALL_MOD_PATH=%s" % moddir, "modules_install"],
-                       cwd=str(tree), env=env, capture_output=True, text=True)
+                       cwd=str(full_tree), env=env, capture_output=True, text=True)
     if r.returncode != 0:
         tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-10:]
         raise SystemExit("modules_install failed (exit %d):\n%s" % (r.returncode, "\n".join(tail)))

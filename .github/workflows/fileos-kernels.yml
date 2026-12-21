@@ -102,10 +102,10 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y build-essential bmake bc libssl-dev libncurses-dev \
-            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl \
+            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl nasm \
             gcc-14 g++-14 gcc-14-aarch64-linux-gnu 2>/dev/null || \
           sudo apt-get install -y build-essential bmake bc libssl-dev libncurses-dev \
-            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl
+            libelf-dev libarchive-dev libbz2-dev liblzma-dev flex bison zstd curl nasm
           python3 -m pip install --quiet -e .
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           echo "EASYVM_WORK=$GITHUB_WORKSPACE/work-${{ matrix.os }}" >> "$GITHUB_ENV"

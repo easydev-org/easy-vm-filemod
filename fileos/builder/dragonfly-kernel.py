@@ -189,8 +189,8 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, src_tgz: pat
         sh("rm -rf /usr/obj/usr/src/sys/X86_64_GENERIC; mkdir -p /usr/obj/usr/src/sys/X86_64_GENERIC; "
            "cd /usr/src/sys/config && config -d /usr/obj/usr/src/sys/X86_64_GENERIC X86_64_GENERIC 2>&1 | tail -3",
            120, "config-generic")
-        rc, o = sh("cd /usr/obj/usr/src/sys/X86_64_GENERIC && (make -j1 WERROR= KERNEL=kernel depend; "
-                   "make -j1 WERROR= genassym.o assym.s; make -j%d WERROR= KERNEL=kernel) 2>&1 | tail -30"
+        rc, o = sh("cd /usr/obj/usr/src/sys/X86_64_GENERIC && (make -j1 WERROR= KERNEL=kernel NO_MODULES=yes depend; "
+                   "make -j1 WERROR= genassym.o assym.s; make -j%d WERROR= KERNEL=kernel NO_MODULES=yes) 2>&1 | tail -30"
                    % jobs, timeout_s, "make-generic")
         rc2, o2 = vm.run("test -s /usr/obj/usr/src/sys/X86_64_GENERIC/kernel && echo KERN_YES || echo KERN_NO",
                          timeout=60)
