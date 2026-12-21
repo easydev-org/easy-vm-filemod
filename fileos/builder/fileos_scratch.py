@@ -1827,7 +1827,9 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
         raise SystemExit("fileos_scratch: darwin needs --kernel <puredarwin minimal .img[.zst]>")
     disk = work / "darwin-scratch.raw"
     disk.unlink(missing_ok=True)
-    if src.suffix == ".zst":
+    with open(src, "rb") as _f:
+        is_zst = _f.read(4) == b"\x28\xb5\x2f\xfd"
+    if is_zst:
         subprocess.run(["zstd", "-q", "-d", "-f", str(src), "-o", str(disk)], check=True)
     else:
         shutil.copy2(src, disk)
