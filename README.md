@@ -60,9 +60,11 @@ multipath, audio/1394/PCMCIA, e1000g) are dropped (Solaris keeps all modules: it
 dhcpagent path needs them).
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
-illumos, solaris, redox, hurd]`). illumos/Solaris/Redox/Hurd runtime support bundles live in
-release `scratch-support-v1` (`illumos-support.tar.zst`, `solaris-support.tar.zst`,
-`redox-support.tar.zst` + `redoxlibs` inside it, `hurd-support.tar.zst`, `hurd-sysroot.tar.zst`);
+illumos, solaris, redox, hurd, haiku]`). illumos/Solaris/Redox/Hurd/Haiku runtime support
+bundles live in release `scratch-support-v1` (`illumos-support.tar.zst`,
+`solaris-support.tar.zst`, `redox-support.tar.zst` + `redoxlibs` inside it,
+`hurd-support.tar.zst`, `hurd-sysroot.tar.zst`, `haiku-support.tar.zst`,
+`haiku-sysroot.tar.zst`);
 the userland comes from `easy-vm-userland`'s `build-userland` artifacts and the kernel/agent
 from `kernels-v1` / `agents-v1`.
 
@@ -79,6 +81,27 @@ bring up the netstack and get a lease, then `90_fileos` runs `/usr/bin/fileos-us
 --starter` (waits for the `/scheme/netcfg` lease, starts the agent). Measured `.raw.zst`: ~2.7 MB.
 `easy-hypervisor-agent` needs a synchronous reverse-channel loop on Redox because relibc cannot
 `dup()` a socket (`TcpStream::try_clone()` returns EINVAL).
+
+### Haiku (BIOS MBR + BFS v2 root)
+
+`fileos_scratch.py haiku` builds a BIOS disk: the official Haiku MBR boot code, then a BFS v2
+root partition at LBA 12288 whose first two sectors carry the Haiku BIOS stage1 (block 0 +
+bytes 676..1024 of block 1, partition LBA at offset 506). Stage1 resolves
+`system/packages/haiku_loader*.hpkg` on the BFS volume and loads the stage2 loader, which reads
+`system/kernel_x86_64` and the kernel boot add-ons (`system/add-ons/kernel/boot`). The support
+bundle `haiku-support.tar.zst` carries the stage1/MBR, the host-built Haiku `bfs_shell` tool
+(with `libroot_build.so`) and the minimal `system/` runtime tree (kernel, runtime_loader,
+libroot/libbsd/libnetwork/libgnu/libstdc++/libgcc_s, PCI/ATA/AHCI/virtio storage, random bus
+manager, the network stack + ipro1000/virtio_net drivers, devfs null/zero/console, and the
+haiku_loader hpkg). The builder packs the tree into a fresh 350 MiB BFS image with `bfs_shell`,
+places our userland as `system/servers/launch_daemon` (the kernel's init process) and
+`system/bin/fileos-userland` + applet symlinks, and the agent as
+`system/bin/easy-hypervisor-agent`. There is no `net_server`: our starter configures the first
+`/dev/net` device directly with `SIOCAIFADDR`/`SIOCSIFFLAGS`/`SIOCADDRT` (10.0.2.15/24, gw
+10.0.2.2), then starts the agent. `easy-hypervisor-agent` serves the reverse channel with raw
+`recv`/`send` on the socket fd (Haiku's `TcpStream::read()` on a connected socket returns EOF
+immediately) and the server uses a `BTreeMap` (no `HashMap` getentropy dependency on a minimal
+disk). Measured `.raw.zst`: ~5.5 MB.
 
 ### GNU/Hurd (BIOS GRUB + gnumach + ext2 translator root)
 

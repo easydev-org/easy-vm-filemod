@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -82,6 +82,19 @@ jobs:
                 -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \
               cargo +nightly build --release --target x86_64-unknown-hurd-gnu -Zbuild-std=std,panic_abort)
             cp work/ul-src/target/x86_64-unknown-hurd-gnu/release/fileos-userland work/userland
+          elif [ "$OS" = haiku ]; then
+            # Haiku userland: nightly -Zbuild-std + hand-written crt1 + the Haiku runtime libs
+            # from the haiku-sysroot bundle (libroot/libbsd/libnetwork/libgnu/libstdc++/libgcc_s).
+            mkdir -p work/support work/hsys
+            gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'haiku-sysroot.tar.zst'
+            zstd -dc work/support/haiku-sysroot.tar.zst | tar xf - -C work/hsys
+            rm -f work/support/haiku-sysroot.tar.zst
+            rustup toolchain install nightly --profile minimal --component rust-src
+            (cd work/ul-src && \\
+              RUSTFLAGS="-C linker=rust-lld -C link-arg=$GITHUB_WORKSPACE/work/hsys/crt1.o \\
+                -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \\
+              cargo +nightly build --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort)
+            cp work/ul-src/target/x86_64-unknown-haiku/release/fileos-userland work/userland
           else
             # non-linux binaries are built in their own OS VM by easy-vm-userland's build-userland
             # workflow and published as release artifacts/artifacts; download the newest one.
@@ -226,6 +239,18 @@ jobs:
               gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-hurd-amd64'
               cp work/agents/easy-hypervisor-agent-hurd-amd64 work/agent
               ls -la work/support | head ;;
+            haiku)
+              # Haiku: support bundle carries the BIOS stage1/MBR, host bfs_shell + the minimal
+              # /boot/system runtime tree (kernel, drivers, net stack, haiku_loader hpkg).
+              if [ ! -f work/support/tools/bfs_shell ]; then
+                gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'haiku-support.tar.zst'
+                zstd -dc work/support/haiku-support.tar.zst | tar xf - -C work/support
+                rm -f work/support/haiku-support.tar.zst
+              fi
+              cp work/support/boot/stage1.bin work/kernel
+              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-haiku-amd64'
+              cp work/agents/easy-hypervisor-agent-haiku-amd64 work/agent
+              ls -la work/support work/support/tools | head ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
@@ -248,7 +273,7 @@ jobs:
           import pathlib, subprocess
           import os
           joliet = os.environ.get("OS") in ("illumos", "solaris")
-          if os.environ.get("OS") in ("redox", "hurd"):
+          if os.environ.get("OS") in ("redox", "hurd", "haiku"):
               raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % os.environ["OS"]))
               assert raws, "no %s-scratch.raw built" % os.environ["OS"]
               print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
@@ -279,6 +304,67 @@ jobs:
           subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
           usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
           kw = {"nic": "e1000"} if osname == "solaris" else {}
+          if osname == "haiku":
+              # Haiku BIOS: official MBR -> BFS stage1 -> haiku_loader -> kernel -> our
+              # launch_daemon. No OVMF; the loader menu needs a few Enter presses.
+              from fileos.agent import ReverseAgentServer
+              import time, socket
+              srv = ReverseAgentServer(47590).start()
+              qmp = work / "haiku.qmp"
+              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                     "-cpu", "Skylake-Client-v4", "-smp", "2", "-m", "1024",
+                     "-display", "none", "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                     "-drive", "file=%s,if=none,format=raw,id=target" % disk,
+                     "-device", "ide-hd,drive=target,bus=ide.0,bootindex=0",
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(150):
+                      if qmp.exists(): break
+                      time.sleep(0.1)
+                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
+                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
+                  deadline = time.time() + 240
+                  sent = 0
+                  while time.time() < deadline:
+                      if srv.conn is not None and srv.healthz():
+                          break
+                      if sent < 30:
+                          try:
+                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
+                              qf.flush()
+                          except Exception:
+                              pass
+                          sent += 1
+                      time.sleep(1)
+                  else:
+                      raise SystemExit("agent never answered on :47590 (haiku)")
+                  a = srv.agent()
+                  info = a.info()
+                  print("HAIKU INFO:", info, flush=True)
+                  assert info.get("os") == "haiku", info
+                  def sh(c, t=60):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:100], (o or "").strip()[-400:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  o = sh("/boot/system/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
+                  assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
+                  o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/g")
+                  assert "abcdef" in o and "XYZdef" in o, "applets failed: %s" % o
+                  o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                  assert "abcdef" in o, "tar failed: %s" % o
+                  o = sh("echo scratch-persist > /boot/home/marker && sync && cat /boot/home/marker")
+                  assert "scratch-persist" in o, "writable root failed: %s" % o
+                  print("ALL PASSED: scratch FileOS haiku runs the self-written userland as PID1")
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: srv.close()
+                  except Exception: pass
+              raise SystemExit(0)
           if osname == "hurd":
               # Debian GNU/Hurd boots via SeaBIOS (MBR + GRUB) on q35 with an IDE disk; no OVMF.
               from fileos.agent import ReverseAgentServer

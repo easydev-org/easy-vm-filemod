@@ -1351,6 +1351,109 @@ def build_hurd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathli
     return _zst(disk, "hurd", total_sectors // 2048, "ext2 root (Debian GNU/Hurd, patched)")
 
 
+_HAIKU_APPLETS = ("ls cat cp mv rm mkdir rmdir ln chmod chown chgrp dd df du touch stat readlink "
+                  "realpath basename dirname echo printf test [ true false uname hostname id whoami "
+                  "sleep sync mktemp tee head tail wc cut tr sort uniq find xargs grep sed tar gzip "
+                  "gunzip sha256sum md5sum cksum chroot kill ps free date mknod").split()
+
+
+def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                        kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """Haiku (BIOS): MBR + BFS v2 root (starting at LBA 12288) with a minimal /boot/system.
+
+    Haiku's BIOS stage1 is embedded in the first two sectors of the BFS partition (block 0 and
+    the code part of block 1, bytes 676..1024; offset 506 holds the partition start LBA). It
+    resolves system/packages/haiku_loader* on the BFS volume, loads the stage2 loader from that
+    hpkg, which reads system/kernel_x86_64 and the kernel boot add-ons (add-ons/kernel/boot).
+
+    The support bundle (release scratch-support-v1, haiku-support.tar.zst) carries the Haiku
+    boot loader build (stage1.bin), the official MBR boot code, the host-built bfs_shell tool
+    (with libroot_build.so) and a minimal /boot/system runtime tree (kernel, runtime_loader,
+    libroot/libbsd/libnetwork/libgnu/libstdc++/libgcc_s, PCI/ATA/AHCI/virtio storage, the
+    network stack + ipro1000/virtio_net drivers, devfs console/null/zero/random, and the
+    haiku_loader hpkg). The builder places our self-written userland as
+    system/servers/launch_daemon (the kernel's init process) and system/bin/fileos-userland +
+    applet symlinks, the agent as system/bin/easy-hypervisor-agent, then packs the tree into a
+    fresh BFS image with bfs_shell.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(userland, "haiku userland binary")
+    agent = _need(agent, "haiku agent binary")
+    if support is None:
+        raise SystemExit("fileos_scratch: haiku needs --support (haiku support bundle)")
+    support = pathlib.Path(support)
+    bfs = _need(support / "tools/bfs_shell", "Haiku host bfs_shell tool")
+    stage1 = _need(support / "boot/stage1.bin", "Haiku BIOS stage1")
+    mbr = _need(support / "boot/mbr.bin", "Haiku MBR boot code")
+    sysroot = _need(support / "root/system", "Haiku /boot/system runtime tree")
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    shutil.copytree(support / "root", tree, symlinks=True)
+    system = tree / "system"
+    # our userland = the kernel's init process (system/servers/launch_daemon) + applet links
+    (system / "servers").mkdir(parents=True, exist_ok=True)
+    (system / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(userland, system / "servers/launch_daemon")
+    shutil.copy2(userland, system / "bin/fileos-userland")
+    shutil.copy2(userland, system / "bin/sh")
+    for a in _HAIKU_APPLETS:
+        link = system / "bin" / a
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to("fileos-userland")
+    shutil.copy2(agent, system / "bin/easy-hypervisor-agent")
+    for f in (system / "servers/launch_daemon", system / "bin/fileos-userland",
+              system / "bin/sh", system / "bin/easy-hypervisor-agent"):
+        f.chmod(0o755)
+    (system / "settings/network").mkdir(parents=True, exist_ok=True)
+    (system / "settings/network/hostname").write_text("haiku\n")
+
+    # bfs_shell needs libroot_build.so: provide a private copy next to a rewritten RPATH is not
+    # possible without patchelf, so run it with LD_LIBRARY_PATH pointing at the tools dir.
+    p0 = work / "scratch-haiku-bfs.img"
+    p0.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "350M", str(p0)], check=True)
+    env = dict(os.environ, LD_LIBRARY_PATH=str(support / "tools"))
+    subprocess.run([str(bfs), "--initialize", str(p0), "Haiku", "block_size 2048"],
+                   check=True, capture_output=True, env=env)
+    cmds = ["cp -r --ignore-attributes :%s /myfs/system" % system,
+            "sync", "quit"]
+    r = subprocess.run([str(bfs), str(p0)], input="\n".join(cmds) + "\n", text=True,
+                       capture_output=True, env=env)
+    if r.returncode != 0 or "Error:" in r.stdout or "Error:" in r.stderr:
+        say("haiku bfs_shell output: %s %s" % (r.stdout[-2000:], r.stderr[-1000:]))
+        raise SystemExit("fileos_scratch: haiku bfs_shell failed")
+    home = tree.parent / "scratch-haiku-home"
+    if (support / "root/home").exists():
+        cmds = ["cp -r --ignore-attributes :%s /myfs/home" % (support / "root/home"), "sync", "quit"]
+        subprocess.run([str(bfs), str(p0)], input="\n".join(cmds) + "\n", text=True,
+                       capture_output=True, env=env)
+
+    # patch stage1 into BFS block 0 + the second half of block 1, with the partition start LBA
+    s1 = stage1.read_bytes()
+    with open(p0, "r+b") as f:
+        f.seek(0); f.write(s1[:512])
+        f.seek(676); f.write(s1[676:1024])
+        f.seek(506); f.write(struct.pack("<I", 12288))
+    # MBR: official boot code + one active partition (type 0xBeOS = 0xeb) at LBA 12288
+    disk = work / "haiku-scratch.raw"
+    disk.unlink(missing_ok=True)
+    total_sectors = 12288 + p0.stat().st_size // 512
+    with open(disk, "wb") as d:
+        d.write(mbr.read_bytes()[:440])
+        d.write(b"\0" * 6)
+        d.write(struct.pack("<BBBBBBBBII", 0x80, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff,
+                            12288, p0.stat().st_size // 512))
+        d.write(b"\0" * 48)
+        d.write(b"\x55\xaa")
+        d.seek(12288 * 512)
+        shutil.copyfileobj(open(p0, "rb"), d)
+    return _zst(disk, "haiku", total_sectors // 2048, "BFS v2 root (Haiku)")
+
+
 def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
                           kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
     """illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
@@ -1700,6 +1803,7 @@ BUILDERS = {
     "solaris": build_solaris_scratch,
     "redox": build_redox_scratch,
     "hurd": build_hurd_scratch,
+    "haiku": build_haiku_scratch,
 }
 
 
