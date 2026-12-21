@@ -1976,6 +1976,146 @@ def build_winpe_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     return _zst(iso, "winpe", total_sectors // 2048,
                 "WinPE boot.wim with FileOS userland + agent (remastered ISO)")
 
+
+def _gpt_first_partition_offset(disk: pathlib.Path) -> int:
+    """Byte offset of the first GPT partition (the OpenCore ESP in boot.img)."""
+    with open(disk, "rb") as f:
+        f.seek(512)
+        hdr = f.read(92)
+        if hdr[:8] != b"EFI PART":
+            return 1048576
+        plba = struct.unpack_from("<Q", hdr, 72)[0]
+        n = struct.unpack_from("<I", hdr, 80)[0]
+        esz = struct.unpack_from("<I", hdr, 84)[0]
+        f.seek(plba * 512)
+        for _ in range(n):
+            e = f.read(esz)
+            if e[:16] == b"\0" * 16:
+                continue
+            first, last = struct.unpack_from("<QQ", e, 32)
+            if last - first > 16:
+                return first * 512
+    return 1048576
+
+
+def _patch_recovery_image(path: pathlib.Path, starter: bytes) -> int:
+    """Replace /usr/libexec/recoveryosd (the Recovery UI binary) with our starter script in place.
+
+    The binary is located by a unique string it embeds and then its Mach-O 64 header by scanning
+    backwards. The whole 53 KiB allocation extent is rewritten so the file shrinks logically but
+    keeps its inode blocks. The HFS+ journal is disabled so journal replay cannot revert the edit.
+    Works on the file via mmap (the image is 2.5 GiB; no full copy in RAM). Returns the offset.
+    """
+    import mmap
+    needle = b"recoveryosd was told to reboot and exit"
+    magic = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64 (little-endian)
+    extent = 53248  # 51744 bytes of Mach-O content, sector padded
+    if len(starter) >= extent:
+        raise SystemExit("fileos_scratch: macosrecovery: starter script is too large")
+    with open(path, "r+b") as f:
+        m = mmap.mmap(f.fileno(), 0)
+        try:
+            pos = m.find(needle)
+            if pos < 0:
+                raise SystemExit("fileos_scratch: macosrecovery: recoveryosd binary not found")
+            start = None
+            probe = pos
+            while probe > max(0, pos - 4 * 1024 * 1024):
+                probe = m.rfind(magic, 0, probe)
+                if probe < 0:
+                    break
+                if m[probe + 4:probe + 8] in (b"\x07\x00\x00\x01", b"\x0c\x00\x00\x01"):
+                    start = probe
+                    break
+            if start is None:
+                raise SystemExit("fileos_scratch: macosrecovery: recoveryosd Mach-O header not found")
+            m[start:start + extent] = starter + b"\n" * (extent - len(starter))
+            # disable the HFS+ journal (volume header is at offset 1024 of the volume; the
+            # Recovery HFS+ volume starts right after the GPT header area at 0x4800)
+            vh = m.find(b"H+\x00\x04", 1024, 1024 * 1024)
+            if vh >= 0:
+                attrs = struct.unpack_from(">I", m, vh + 4)[0]
+                struct.pack_into(">I", m, vh + 4, attrs & ~0x2000)
+                jiblk = struct.unpack_from(">I", m, vh + 12)[0]
+                struct.pack_into(">I", m, vh + 12, 0)
+                if jiblk and jiblk * 512 + 512 < len(m):
+                    m[jiblk * 512:jiblk * 512 + 512] = b"\0" * 512
+            m.flush()
+            return start
+        finally:
+            m.close()
+
+
+def build_macosrecovery_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
+                                kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+    """FileOS macOS Recovery (Intel): Apple Recovery image with our userland as the recovery UI.
+
+    LICENSING: macOS Recovery is Apple-proprietary. This builder takes a Recovery image supplied
+    by the caller (``--kernel``, a ``recovery.dmg`` or already-converted raw image) and produces
+    a local patched copy for self-use / CI verification only; no Apple binaries are published by
+    this repository.
+
+    Layout and injection (measured on macOS Tahoe 26 Recovery, x86_64):
+      * Recovery is a GPT disk whose root volume ``macOS Base System`` is HFS+ (``/dev/disk1s1``
+        on the USB bus). Its launchd runs ``/usr/libexec/recoveryosd``, the Reinstall / Disk
+        Utility menu. The builder replaces that file in place (same extent, padded with newlines)
+        with ``macosrecovery-starter.sh`` (a ``/bin/sh`` script) and disables the HFS+ journal so
+        journal replay cannot revert the edit;
+      * the OpenCore ESP (``boot.img``, GPT + FAT) gets ``/FileOS/fileos-userland`` and
+        ``/FileOS/easy-hypervisor-agent`` -- Recovery mounts it at ``/dev/disk0s1``;
+      * the starter mounts the ESP, copies the two binaries to ``/tmp`` and runs
+        ``fileos-userland init --starter`` (network + reverse-channel agent). The Darwin starter
+        detects the first real ethernet interface and falls back to the static slirp address
+        10.0.2.15 when configd is not running (as in Recovery).
+    Outputs: ``macosrecovery-scratch.raw.zst`` (patched Recovery disk) and the sidecar
+    ``macosrecovery-boot.img`` (OpenCore ESP with /FileOS). Boot with OpenCore + macos.rom/vars
+    from the support bundle, USB-storing the Recovery disk, QEMU e1000 NIC, and press Enter at
+    the OpenCore picker (it shows the Recovery USB entry when an ESP without an OS is present).
+    """
+    work = pathlib.Path(work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    userland = _need(pathlib.Path(userland).resolve(), "darwin userland binary")
+    agent = _need(pathlib.Path(agent).resolve(), "darwin agent binary")
+    if support is None:
+        raise SystemExit("fileos_scratch: macosrecovery needs --support (boot.img/macos.rom/macos.vars)")
+    support = pathlib.Path(support).resolve()
+    boot = _need(support / "boot.img", "macosrecovery support boot.img")
+    _need(support / "macos.rom", "macosrecovery support macos.rom")
+    _need(support / "macos.vars", "macosrecovery support macos.vars")
+    starter_path = pathlib.Path(__file__).with_name("macosrecovery-starter.sh")
+    starter = _need(starter_path, "macosrecovery starter script").read_bytes()
+    src = pathlib.Path(kernel).resolve() if kernel else None
+    if src is None or not src.exists():
+        raise SystemExit("fileos_scratch: macosrecovery needs --kernel <recovery.dmg|recovery.raw>")
+    disk = work / "macosrecovery-scratch.raw"
+    disk.unlink(missing_ok=True)
+    with open(src, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - 512))
+        tail = f.read(512)
+    if tail[:4] == b"koly":
+        # UDIF DMG -> raw (qemu-img reads both zlib and raw blkx runs)
+        subprocess.run(["qemu-img", "convert", "-f", "dmg", "-O", "raw", str(src), str(disk)],
+                       check=True)
+    else:
+        shutil.copyfile(src, disk)
+    start = _patch_recovery_image(disk, starter)
+    say("macosrecovery: recoveryosd at 0x%x -> starter (%d bytes)" % (start, len(starter)))
+    # add /FileOS/{fileos-userland,easy-hypervisor-agent} to the OpenCore ESP (boot.img)
+    boot_out = work / "macosrecovery-boot.img"
+    shutil.copyfile(boot, boot_out)
+    esp_off = _gpt_first_partition_offset(boot_out)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mmd", "-i", "%s@@%d" % (boot_out, esp_off), "::/FileOS"],
+                   capture_output=True, env=env)
+    for srcbin, name in ((userland, "fileos-userland"), (agent, "easy-hypervisor-agent")):
+        subprocess.run(["mcopy", "-o", "-i", "%s@@%d" % (boot_out, esp_off),
+                        str(srcbin), "::/FileOS/%s" % name], check=True, env=env)
+    total_mib = (disk.stat().st_size + boot_out.stat().st_size) // (1024 * 1024)
+    return _zst(disk, "macosrecovery", total_mib,
+                "macOS Recovery HFS+ root (recoveryosd -> starter) + OpenCore ESP /FileOS")
+
 BUILDERS = {
     "linux": build_linux_scratch,
     "freebsd": build_freebsd_scratch,
@@ -1989,6 +2129,7 @@ BUILDERS = {
     "haiku": build_haiku_scratch,
     "darwin": build_darwin_scratch,
     "winpe": build_winpe_scratch,
+    "macosrecovery": build_macosrecovery_scratch,
 }
 
 

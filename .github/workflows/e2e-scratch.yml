@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku, darwin, winpe]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku, darwin, winpe, macosrecovery]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -98,9 +98,10 @@ jobs:
                 -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \
               cargo +nightly build --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort)
             cp work/ul-src/target/x86_64-unknown-haiku/release/fileos-userland work/userland
-          elif [ "$OS" = darwin ]; then
-            # Darwin/PureDarwin userland: x86_64-apple-darwin cross-built with zig cc as the linker
-            # and a hand-written libiconv stub (rustc links -liconv even when unused).
+          elif [ "$OS" = darwin ] || [ "$OS" = macosrecovery ]; then
+            # Darwin userland (PureDarwin disk / macOS Recovery): x86_64-apple-darwin cross-built
+            # with zig cc as the linker and a hand-written libiconv stub (rustc links -liconv
+            # even when unused).
             curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
             tar -xf /tmp/zig.tar.xz -C /tmp
             ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
@@ -297,6 +298,39 @@ jobs:
                 RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
                 cargo build --release --target x86_64-apple-darwin)
               cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent ;;
+            macosrecovery)
+              # macOS Recovery (Intel, Tahoe 26) + OpenCore firmware assets from the public ghcr
+              # package easydev-org/easyvm-macos. Apple's Recovery image is NOT stored in this
+              # repo or its releases; the patched copy is only used for this CI run.
+              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
+              /tmp/crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}" >/dev/null
+              ok=0
+              for i in 1 2 3 4 5 6; do
+                if /tmp/crane export ghcr.io/easydev-org/easyvm-macos:macos-recovery-tahoe - > work/kernel.part; then
+                  mv work/kernel.part work/kernel; ok=1; break
+                fi
+                sleep $((i * 15))
+              done
+              [ "$ok" = 1 ] || { echo "::error::could not pull macOS Recovery from ghcr"; exit 1; }
+              mkdir -p work/support
+              for t in machine:macos-firmware-26-boot:boot.img machine:macos-firmware-26-rom:macos.rom machine:macos-firmware-26-vars:macos.vars; do
+                tag=$(echo "$t" | cut -d: -f2); f=$(echo "$t" | cut -d: -f3)
+                ok=0
+                for i in 1 2 3 4 5 6; do
+                  if /tmp/crane export "ghcr.io/easydev-org/easyvm-macos:$tag" - > "work/support/$f.part"; then
+                    mv "work/support/$f.part" "work/support/$f"; ok=1; break
+                  fi
+                  sleep $((i * 15))
+                done
+                [ "$ok" = 1 ] || { echo "::error::could not pull $tag from ghcr"; exit 1; }
+              done
+              mkdir -p work/agent-src
+              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
+              (cd work/agent-src && rustup target add x86_64-apple-darwin && \
+                RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
+                cargo build --release --target x86_64-apple-darwin)
+              cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent
+              ls -la work/kernel work/support work/agent ;;
             winpe)
               # Windows PE: the ISO is pulled from the public ghcr windows image at build time;
               # it is NOT stored in this repo or its releases (Microsoft licence forbids
@@ -341,7 +375,7 @@ jobs:
           import pathlib, subprocess
           import os
           joliet = os.environ.get("OS") in ("illumos", "solaris")
-          if os.environ.get("OS") in ("redox", "hurd", "haiku", "darwin"):
+          if os.environ.get("OS") in ("redox", "hurd", "haiku", "darwin", "macosrecovery"):
               raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % os.environ["OS"]))
               assert raws, "no %s-scratch.raw built" % os.environ["OS"]
               print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
@@ -605,6 +639,84 @@ jobs:
                   o = sh("echo persist > /var/root/marker && sync && cat /var/root/marker")
                   assert "persist" in o, "writable root failed: %s" % o
                   print("ALL PASSED: scratch FileOS darwin (PureDarwin) runs the self-written userland via launchd")
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: srv.close()
+                  except Exception: pass
+              raise SystemExit(0)
+          if osname == "macosrecovery":
+              # macOS Recovery (Tahoe 26, x86_64) under OpenCore/OVMF: Recovery USB on xHCI,
+              # OpenCore boot.img on virtio-blk, e1000 NIC. Our starter replaced
+              # /usr/libexec/recoveryosd and carries /FileOS on the ESP; press Enter at the
+              # OpenCore picker until the agent dials.
+              from fileos.agent import ReverseAgentServer
+              import time, socket
+              srv = ReverseAgentServer(47590).start()
+              qmp = work / "macosrecovery.qmp"
+              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                     "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,+invtsc,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,+xsaveopt,+xgetbv1,+movbe,+rdrand,check",
+                     "-smp", "4,sockets=1,dies=1,cores=4,threads=1", "-m", "12288",
+                     "-display", "none", "-vga", "none",
+                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                     "-drive", "if=pflash,format=raw,readonly=on,file=work/support/macos.rom",
+                     "-drive", "if=pflash,format=raw,file=work/support/macos.vars",
+                     "-drive", "file=work/scratch/macosrecovery-boot.img,format=raw,if=none,id=oc",
+                     "-device", "virtio-blk-pci,drive=oc,bootindex=0",
+                     "-device", "qemu-xhci,id=xhci",
+                     "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",
+                     "-drive", "file=%s,media=disk,if=none,id=rec,readonly=on" % disk,
+                     "-device", "usb-storage,bus=xhci.0,drive=rec",
+                     "-global", "ICH9-LPC.disable_s3=1", "-global", "ICH9-LPC.disable_s4=1",
+                     "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
+                     "-rtc", "base=utc", "-smbios", "type=2",
+                     "-device", "virtio-vga",
+                     "-audiodev", "none,id=snd0", "-device", "usb-audio,bus=xhci.0,audiodev=snd0",
+                     "-device", "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc",
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  for _ in range(150):
+                      if qmp.exists(): break
+                      time.sleep(0.1)
+                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
+                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
+                  deadline = time.time() + 300
+                  sent = 0
+                  last = 0
+                  while time.time() < deadline:
+                      if srv.conn is not None and srv.healthz():
+                          break
+                      if sent < 8 and time.time() - last > 4:
+                          try:
+                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
+                              qf.flush(); qf.readline()
+                          except Exception:
+                              pass
+                          sent += 1; last = time.time()
+                      time.sleep(1)
+                  else:
+                      raise SystemExit("macosrecovery agent never answered on :47590")
+                  a = srv.agent()
+                  info = a.info()
+                  print("MACOSRECOVERY INFO:", info, flush=True)
+                  assert info.get("os") in ("macos", "darwin"), info
+                  def sh(c, t=60):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-500:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  o = sh("/tmp/fileos-userland os; uname -a")
+                  assert "darwin" in o and "Darwin" in o, "wrong OS: %s" % o
+                  o = sh("/tmp/fileos-userland sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
+                  assert "loop3" in o and "var=5" in o, "shell failed: %s" % o
+                  o = sh("echo abcdef > /tmp/f && /tmp/fileos-userland cp /tmp/f /tmp/g && /tmp/fileos-userland cat /tmp/g && /tmp/fileos-userland md5sum /tmp/g")
+                  assert "abcdef" in o, "applets failed: %s" % o
+                  o = sh("echo recovery-persist > /tmp/marker && sync && cat /tmp/marker")
+                  assert "recovery-persist" in o, "tmp write failed: %s" % o
+                  print("ALL PASSED: FileOS macOS Recovery runs the self-written userland + agent")
               finally:
                   try: p.terminate(); p.wait(5)
                   except Exception:

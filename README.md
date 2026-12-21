@@ -186,6 +186,34 @@ WinPE media. The builder takes the ISO from the caller and produces a local imag
 self-use / CI verification only — no Windows binaries are stored in this repository or its
 releases.
 
+### macOS Recovery (Intel, Tahoe 26; self-use only)
+
+`fileos_scratch.py macosrecovery` remasters an Intel macOS Recovery image (a Tahoe 26
+`recovery.dmg` or its raw HFS+ disk, supplied by the caller as `--kernel`) so that the
+self-written userland replaces Recovery's own UI:
+
+- Recovery's `launchd` runs `/usr/libexec/recoveryosd` (the Reinstall macOS / Disk Utility
+  menu). The builder locates that Mach-O in the 2.5 GiB image (unique embedded lockout string
+  + backward scan for the x86_64 Mach-O header) and rewrites its 53 KiB allocation extent in
+  place with `fileos/builder/macosrecovery-starter.sh` (padded with newlines, same inode blocks).
+  The HFS+ journal is disabled in the volume header so journal replay cannot revert the edit;
+- the OpenCore ESP (`boot.img`, GPT + FAT, mounted by Recovery as `/dev/disk0s1`) gets
+  `/FileOS/fileos-userland` and `/FileOS/easy-hypervisor-agent` via `mmd`/`mcopy`;
+- the starter mounts the ESP, copies the two Darwin binaries to `/tmp` and runs
+  `fileos-userland init --starter`. The Darwin starter detects the first real ethernet
+  interface (`ifconfig -l`), waits for `ipconfig getifaddr`, and falls back to the static slirp
+  address (10.0.2.15/24, gw 10.0.2.2 via `ifconfig`/`route`) since configd does not run in
+  Recovery, then starts the agent (which dials 10.0.2.2:47590) and stays alive.
+
+The builder outputs `macosrecovery-scratch.raw.zst` (patched Recovery disk) and the sidecar
+`macosrecovery-boot.img`. Boot it under OpenCore (`macos-firmware-26-boot` for `boot.img`,
+plus `macos-firmware-26-rom`/`-vars`) with the Recovery disk as USB mass storage and an e1000
+NIC; press Enter at the OpenCore picker until the agent dials (measured: ~25 s).
+
+**Licensing:** macOS Recovery is Apple-proprietary. The builder takes the image from the caller
+(CI pulls `easydev-org/easyvm-macos:macos-recovery-tahoe` at build time); no Apple binaries are
+stored in this repository or its releases, and the patched image is for self-use / CI only.
+
 ## Appliance disks
 
 Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`:
