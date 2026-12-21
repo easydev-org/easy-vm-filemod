@@ -679,7 +679,7 @@ jobs:
                      "-device", "virtio-vga",
                      "-audiodev", "none,id=snd0", "-device", "usb-audio,bus=xhci.0,audiodev=snd0",
                      "-device", "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc",
-                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+                     "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:56:4d:01,romfile="]
               qlog = open(work / "macosrecovery-qemu.log", "w")
               p = subprocess.Popen(cmd, stdout=qlog, stderr=qlog)
               try:
