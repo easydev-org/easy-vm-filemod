@@ -802,7 +802,11 @@ def _bsd_common_rc(tree: pathlib.Path, *, dev_mode: str, tmpfs: str, dhcp: str,
             "( /sbin/dhcpleased >/tmp/dhcp.log 2>&1 & ifconfig \"$IF\" inet autoconf >/tmp/dhcp2.log 2>&1 ) &",
         ]
     lines += [
-        "sleep 2",
+        "i=0",
+        "while [ $i -lt 20 ]; do",
+        "  if ifconfig \"$IF\" 2>/dev/null | grep -q 'inet 10\\.' && ! ifconfig \"$IF\" 2>/dev/null | grep -q TENTATIVE; then break; fi",
+        "  i=$((i + 1)); sleep 1",
+        "done",
         "ulimit -d unlimited 2>/dev/null || true",
         "ulimit -s unlimited 2>/dev/null || true",
         "ulimit -n 1024 2>/dev/null || true",
