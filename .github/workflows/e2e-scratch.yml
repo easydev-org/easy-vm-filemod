@@ -57,7 +57,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
-        timeout-minutes: 10
         run: |
           set -eu
           # the runner image ships a Microsoft apt repo that intermittently returns 403,
@@ -65,7 +64,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk genisoimage grub-efi-amd64-bin grub-common wimtools p7zip-full gcc-mingw-w64-x86-64
+            gdisk genisoimage grub-efi-amd64-bin grub-common
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
