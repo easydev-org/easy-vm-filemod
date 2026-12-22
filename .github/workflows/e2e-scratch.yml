@@ -45,6 +45,7 @@ jobs:
         if: matrix.os == 'darwin'
         run: |
           set -eu
+          mkdir -p work
           curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
           tar -xf /tmp/zig.tar.xz -C /tmp
           ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
