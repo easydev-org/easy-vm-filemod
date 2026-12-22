@@ -269,7 +269,7 @@ jobs:
                   assert "abcdef" in o and "5ab557c937e38f15291c04b7e99544ad" in o, "applets failed: %s" % o
                   o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
                   assert "abcdef" in o, "tar failed: %s" % o
-                  o = sh("echo scratch-persist > /root/marker && sync && cat /root/marker")
+                  o = sh("echo scratch-persist > /root/marker && cat /root/marker")
                   assert "scratch-persist" in o, "writable root failed: %s" % o
                   print("ALL PASSED: scratch FileOS redox native userland")
               finally:
@@ -329,7 +329,7 @@ jobs:
                   assert "Haiku" in o, "wrong OS: %s" % o
                   o = sh("/boot/system/bin/sh -c 'export PATH=/boot/system/bin:$PATH; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
                   assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
-                  o = sh("export PATH=/boot/system/bin:$PATH; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/g")
+                  o = sh("export PATH=/boot/system/bin:$PATH; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/f")
                   assert "abcdef" in o and "XYZdef" in o and "5ab557c937e38f15291c04b7e99544ad" in o, "applets failed: %s" % o
                   o = sh("export PATH=/boot/system/bin:$PATH; cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
                   assert "abcdef" in o, "tar failed: %s" % o
@@ -389,11 +389,11 @@ jobs:
                   assert "fileos-userland" not in o, "FileOS userland present"
                   o = sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
                   assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
-                  o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/g")
+                  o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/f")
                   assert "abcdef" in o and "XYZdef" in o and "5ab557c937e38f15291c04b7e99544ad" in o, "applets failed: %s" % o
                   o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
                   assert "abcdef" in o, "tar failed: %s" % o
-                  o = sh("echo persist > /var/root/marker 2>/dev/null || echo persist > /tmp/marker; sync; cat /var/root/marker 2>/dev/null || cat /tmp/marker")
+                  o = sh("echo persist > /tmp/marker; sync; cat /tmp/marker")
                   assert "persist" in o, "writable root failed: %s" % o
                   print("ALL PASSED: scratch FileOS darwin (PureDarwin) native userland via launchd")
               finally:

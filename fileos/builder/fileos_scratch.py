@@ -642,7 +642,6 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
     shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
     (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
     _write_native_etc(tree, "linux")
-    _stage_readonly_etc(tree)
     (tree / "etc/udhcpc.script").write_text(
         "#!/bin/sh\n"
         "case \"$1\" in\n"
@@ -666,19 +665,25 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
         "cp -a /etc.ro/. /etc/ 2>/dev/null || true\n"
         "mkdir -p /etc /tmp /var/run /var/log /var/tmp /root /mnt\n"
         "hostname FileOS 2>/dev/null || true\n"
+        "echo FILEOS_RC2 > /dev/console\n"
         "IF=eth0\n"
         "for i in /sys/class/net/*; do n=$(basename $i); [ \"$n\" = lo ] || { IF=$n; break; }; done 2>/dev/null\n"
+        "echo IF=$IF > /dev/console\n"
         "ip link set lo up 2>/dev/null || true\n"
-        "udhcpc -i \"$IF\" -s /etc/udhcpc.script -n -q -t 6 -T 2 >/tmp/dhcp.log 2>&1 || {\n"
-        "  ip link set \"$IF\" up 2>/dev/null || true\n"
+        "ip link set \"$IF\" up 2>/dev/null || true\n"
+        "( udhcpc -i \"$IF\" -s /etc/udhcpc.script -n -q -t 4 -T 1 >/tmp/dhcp.log 2>&1 ) &\n"
+        "sleep 3\n"
+        "if ! ip addr show \"$IF\" 2>/dev/null | grep -q 'inet 10\\.'; then\n"
         "  ip addr add 10.0.2.15/24 dev \"$IF\" 2>/dev/null || true\n"
         "  ip route add default via 10.0.2.2 2>/dev/null || true\n"
         "  echo nameserver 10.0.2.3 > /etc/resolv.conf\n"
-        "}\n"
+        "fi\n"
+        "echo AFTER_DHCP > /dev/console\n"
         "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &\n"
         "echo booted > /tmp/booted\n"
         "while true; do sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)
+    _stage_readonly_etc(tree)
     (tree / "etc/inittab").write_text(
         "::sysinit:/etc/rc.fileos\n"
         "::respawn:/bin/sh\n"
