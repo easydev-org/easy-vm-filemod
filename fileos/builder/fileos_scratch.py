@@ -1142,84 +1142,6 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     return _zst(disk, "redox", total_sectors // 2048, "RedoxFS v6 root (300+ MiB)")
 
 
-def build_hurd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                       kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """Debian GNU/Hurd: GRUB (BIOS, MBR) + gnumach multiboot + Hurd servers + ext2 root (p2).
-
-    Hurd's root is a userspace ext2fs translator started by the multiboot modules (pci-arbiter,
-    acpi, rumpdisk, ext2fs, exec); /hurd/init then runs /usr/libexec/runsystem.hurd. The
-    support bundle (release scratch-support-v1, hurd-support.tar.zst) carries the official
-    Debian GNU/Hurd disk image's boot area (first 1 MiB: MBR + GRUB core) and the ext2 root
-    partition. The builder patches the root with debugfs: /usr/sbin/init and /bin/sh become our
-    self-written userland, /usr/local/bin/easy-hypervisor-agent is added, and
-    /etc/hurd/runsystem.hurd + /usr/libexec/runsystem.hurd start pfinet (static slirp address
-    10.0.2.15/24, gateway 10.0.2.2) and exec our init as PID 1.
-    """
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "hurd userland binary")
-    agent = _need(agent, "hurd agent binary")
-    if support is None:
-        raise SystemExit("fileos_scratch: hurd needs --support (hurd support bundle)")
-    support = pathlib.Path(support)
-    boot_area = _need(support / "boot_area.bin", "Debian Hurd GRUB boot area (1 MiB)")
-    root_img_src = _need(support / "root.ext2", "Debian Hurd ext2 root partition")
-    # --kernel is the gnumach built from source (release kernels-v1/hurd-gnumach.gz); when
-    # omitted the support bundle's own gnumach is used.
-    built_kernel = pathlib.Path(kernel).resolve() if kernel and pathlib.Path(kernel).exists() else None
-    root = work / "scratch-hurd-root.ext2"
-    if root.exists():
-        root.unlink()
-    shutil.copy2(root_img_src, root)
-    # patch the root with debugfs (no mount / no root needed)
-    shutil.copy2(userland, work / "hurd-init")
-    shutil.copy2(agent, work / "hurd-agent")
-    runsystem = (
-        "#!/bin/sh\n"
-        "PATH=/bin:/sbin:/usr/bin:/usr/sbin\n"
-        "export PATH\n"
-        "umask 022\n"
-        "fsysopts / --update --writable\n"
-        "settrans -fg /servers/socket/2 /hurd/pfinet --interface=/dev/eth0 "
-        "--address=10.0.2.15 --netmask=255.255.255.0 --gateway=10.0.2.2\n"
-        "exec /sbin/init -a\n")
-    (work / "hurd-runsystem").write_text(runsystem)
-    cmds = [
-        "rm /usr/sbin/init",
-        "write %s /usr/sbin/init" % (work / "hurd-init"),
-        "set_inode_field /usr/sbin/init mode 0100755",
-        "rm /usr/local/bin/easy-hypervisor-agent",
-        "write %s /usr/local/bin/easy-hypervisor-agent" % (work / "hurd-agent"),
-        "set_inode_field /usr/local/bin/easy-hypervisor-agent mode 0100755",
-    ]
-    for rel in ("/etc/hurd/runsystem.hurd", "/usr/libexec/runsystem.hurd"):
-        cmds += ["rm " + rel, "write %s %s" % (work / "hurd-runsystem", rel),
-                 "set_inode_field %s mode 0100755" % rel]
-    if built_kernel is not None:
-        cmds += ["rm /boot/gnumach-1.8-amd64-up.gz",
-                 "write %s /boot/gnumach-1.8-amd64-up.gz" % built_kernel,
-                 "set_inode_field /boot/gnumach-1.8-amd64-up.gz mode 0100644"]
-    for c in cmds:
-        subprocess.run(["debugfs", "-w", "-R", c, str(root)], check=True,
-                       capture_output=True)
-    subprocess.run(["e2fsck", "-fy", str(root)], capture_output=True)
-    p2_start = 1953792
-    p2_sectors = root.stat().st_size // 512
-    total_sectors = p2_start + p2_sectors
-    disk = work / "hurd-scratch.raw"
-    disk.unlink(missing_ok=True)
-    with open(disk, "wb") as d:
-        d.truncate(total_sectors * 512)
-        d.seek(0)
-        d.write(boot_area.read_bytes())
-        # fix the MBR p2 size field (offset 446+16+12) to our partition length
-        d.seek(446 + 16 + 12)
-        d.write(struct.pack("<I", p2_sectors))
-        d.seek(p2_start * 512)
-        shutil.copyfileobj(open(root, "rb"), d)
-    return _zst(disk, "hurd", total_sectors // 2048, "ext2 root (Debian GNU/Hurd, patched)")
-
-
 _HAIKU_APPLETS = ("ls cat cp mv rm mkdir rmdir ln chmod chown chgrp dd df du touch stat readlink "
                   "realpath basename dirname echo printf test [ true false uname hostname id whoami "
                   "sleep sync mktemp tee head tail wc cut tr sort uniq find xargs grep sed tar gzip "
@@ -1629,7 +1551,6 @@ BUILDERS = {
     "dragonfly": build_dragonfly_scratch,
     "illumos": build_illumos_scratch,
     "redox": build_redox_scratch,
-    "hurd": build_hurd_scratch,
     "haiku": build_haiku_scratch,
     "darwin": build_darwin_scratch,
 }

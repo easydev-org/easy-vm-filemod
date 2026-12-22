@@ -33,7 +33,6 @@ on:
       - "fileos/builder/illumos-kernel.py"
       - "fileos/builder/redox-kernel.py"
       - "fileos/builder/haiku-kernel.py"
-      - "fileos/builder/hurd-kernel.py"
       - "fileos/builder/anyvmvm.py"
       - "fileos/builder/*.conf"
       - "fileos/builder/linux-appliance.config"
@@ -57,7 +56,7 @@ jobs:
           M=$(python3 - <<'PY'
           import json, os
           only = (os.environ.get("ONLY") or "").strip()
-          all_os = ["linux", "netbsd", "freebsd", "openbsd", "dragonfly", "illumos", "redox", "haiku", "hurd"]
+          all_os = ["linux", "netbsd", "freebsd", "openbsd", "dragonfly", "illumos", "redox", "haiku"]
           sel = [only] if only else all_os
           if only and only not in all_os:
               raise SystemExit("unknown os: %s" % only)
@@ -173,14 +172,14 @@ jobs:
   # OpenBSD / DragonFly / illumos build inside their own OS VM (anyvm builder qcow2) on a KVM runner.
   build-vm:
     needs: plan
-    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'openbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'dragonfly') || contains(fromJson(needs.plan.outputs.matrix).os, 'illumos') || contains(fromJson(needs.plan.outputs.matrix).os, 'haiku') || contains(fromJson(needs.plan.outputs.matrix).os, 'hurd') }}
+    if: ${{ contains(fromJson(needs.plan.outputs.matrix).os, 'openbsd') || contains(fromJson(needs.plan.outputs.matrix).os, 'dragonfly') || contains(fromJson(needs.plan.outputs.matrix).os, 'illumos') || contains(fromJson(needs.plan.outputs.matrix).os, 'haiku') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
-        os: [openbsd, dragonfly, illumos, haiku, hurd]
+        os: [openbsd, dragonfly, illumos, haiku]
     steps:
       - uses: actions/checkout@v4
 
@@ -250,13 +249,6 @@ jobs:
           python3 fileos/builder/haiku-kernel.py --work "$EASYVM_WORK" --jobs 4
           ls -la "$EASYVM_WORK/haiku-kernel_x86_64"
 
-      - name: GNU Mach 1.8+git20250731 (Debian source build in anyvm Hurd builder VM)
-        if: steps.sel.outputs.run == 'true' && matrix.os == 'hurd'
-        run: |
-          set -eu
-          python3 fileos/builder/hurd-kernel.py --work "$EASYVM_WORK"
-          ls -la "$EASYVM_WORK/hurd-gnumach.gz"
-
       - name: 上传内核产物
         if: steps.sel.outputs.run == 'true'
         uses: actions/upload-artifact@v4
@@ -268,7 +260,6 @@ jobs:
             work-${{ matrix.os }}/kernel-generic
             work-${{ matrix.os }}/unix
             work-${{ matrix.os }}/haiku-kernel_x86_64
-            work-${{ matrix.os }}/hurd-gnumach.gz
           if-no-files-found: ignore
 
   publish:
@@ -291,7 +282,7 @@ jobs:
           for d in artifacts/kernel-*; do
             [ -d "$d" ] || continue
             os=${d##*kernel-}
-            for f in microvm-vmlinux microvm-bzImage full-bzImage full-modules.tar.zst netbsd-MICROVM netbsd-GENERIC freebsd-kern.bin freebsd-GENERIC bsd kernel kernel-generic unix redox-kernel haiku-kernel_x86_64 hurd-gnumach.gz; do
+            for f in microvm-vmlinux microvm-bzImage full-bzImage full-modules.tar.zst netbsd-MICROVM netbsd-GENERIC freebsd-kern.bin freebsd-GENERIC bsd kernel kernel-generic unix redox-kernel haiku-kernel_x86_64; do
               [ -s "$d/$f" ] && cp "$d/$f" "rel/$os-$f"
             done
           done

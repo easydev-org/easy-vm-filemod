@@ -44,7 +44,7 @@ shared libraries are pruned to the closure of the native tools our init runs, an
 disk is compressed with `zstd --ultra -22 --long=27` (fast decompression; xz is not used).
 
 Measured `.raw.zst` sizes: linux 11.76 MB, netbsd 2.69 MB, freebsd 7.18 MB, openbsd 6.48 MB,
-dragonfly 3.80 MB, illumos 21.90 MB; redox ~2.7 MB, haiku ~5.5 MB, hurd ~364 MB, darwin ~64 MB.
+dragonfly 3.80 MB, illumos 21.90 MB; redox ~2.7 MB, haiku ~5.5 MB, darwin ~64 MB.
 
 Kernel images (FreeBSD/NetBSD/DragonFly) are stripped on the ESP/staging copy too. Kernel modules
 are kept complete: no kernel module tree is dropped from the illumos ISO root or boot_archive
@@ -58,16 +58,14 @@ keeps `netbsd-netbsd-MICROVM` and adds `netbsd-netbsd-GENERIC`; `freebsd` keeps
 `openbsd` builds unmodified `GENERIC`; `dragonfly` keeps `dragonfly-kernel` and adds
 `dragonfly-kernel-generic` (unmodified `X86_64_GENERIC`); `illumos` builds `unix` from OmniOS
 r151060 source; `redox` builds `redox-redox-kernel` from redox-os/kernel 0.9.0 (rev 9673fa26);
-`haiku` builds `haiku-haiku-kernel_x86_64` from Haiku r1beta5 source; `hurd` builds
-`hurd-hurd-gnumach.gz` from Debian gnumach 1.8+git20250731 source. The scratch disks boot the
+`haiku` builds `haiku-haiku-kernel_x86_64` from Haiku r1beta5 source. The scratch disks boot the
 full default-config kernels.
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
-illumos, redox, hurd, haiku, darwin]`). illumos/Redox/Hurd/Haiku runtime support
+illumos, redox, haiku, darwin]`). illumos/Redox/Haiku runtime support
 bundles live in release `scratch-support-v1` (`illumos-support.tar.zst`,
 `redox-support.tar.zst` + `redoxlibs` inside it,
-`hurd-support.tar.zst`, `hurd-sysroot.tar.zst`, `haiku-support.tar.zst`,
-`haiku-sysroot.tar.zst`);
+`haiku-support.tar.zst`, `haiku-sysroot.tar.zst`);
 the userland comes from `easy-vm-userland`'s `build-userland` artifacts and the kernel/agent
 from `kernels-v1` / `agents-v1`.
 
@@ -108,17 +106,6 @@ places our userland as `system/servers/launch_daemon` (the kernel's init process
 `recv`/`send` on the socket fd (Haiku's `TcpStream::read()` on a connected socket returns EOF
 immediately) and the server uses a `BTreeMap` (no `HashMap` getentropy dependency on a minimal
 disk). Measured `.raw.zst`: ~5.5 MB.
-
-### GNU/Hurd (BIOS GRUB + gnumach + ext2 translator root)
-
-`fileos_scratch.py hurd` starts from the Debian GNU/Hurd disk's 1 MiB BIOS/GRUB boot area and
-its ext2 root partition (both in `hurd-support.tar.zst`), and patches the root with `debugfs`:
-`/usr/sbin/init` and `/bin/sh` become the self-written userland, the agent is installed at
-`/usr/local/bin/easy-hypervisor-agent`, and `/etc/hurd/runsystem.hurd` +
-`/usr/libexec/runsystem.hurd` start `pfinet` on `/dev/eth0` with the slirp static address
-(10.0.2.15/24, gateway 10.0.2.2) and `exec /sbin/init -a`. The root is writable (ext2fs
-translator switched writable), so the Hurd userland is PID 1 and the agent connects over
-10.0.2.2:47590. Measured `.raw.zst`: ~364 MB (the Debian root is kept whole for now).
 
 ### Darwin (PureDarwin x86_64 minimal, MPL-2.0 OR BSD-2-Clause)
 
