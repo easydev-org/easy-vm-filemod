@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
-"""easyfsmod — build a FileOS disk FROM AN EMPTY DISK using the self-written userland.
+"""easyfsmod — build a FileOS disk FROM AN EMPTY DISK using each OS's NATIVE userland.
 
-Unlike ``fileos_rebuild.py`` (which slims a mature distro rootfs and swaps a few binaries),
-this builder starts from a blank GPT disk and writes ONLY:
+Unlike ``fileos_rebuild.py`` (which slims a mature distro rootfs), this builder starts from a
+blank GPT disk and writes:
 
-  * our self-written multicall userland (``easydev-org/easy-vm-userland``): it is PID 1
-    (``init``) for the whole OS, provides ``/bin/sh`` and the coreutils applets, and runs
-    the self-written DHCPv4 client;
-  * the Rust ``easy-hypervisor-agent``;
-  * the self-built kernel (``kernels-v1`` release);
-  * the bootloader (GRUB standalone on Linux, loader.efi on FreeBSD, bootx64.efi on NetBSD);
-  * a handful of /etc config files.
+  * the OS's own native userland (init, shell, coreutils, DHCP client) from its official
+    release sets / package files:
+      - linux: static busybox init + ash + applets + udhcpc (Alpine/musl style appliance)
+      - freebsd / netbsd / openbsd / dragonfly: native /sbin/init, /bin/sh, ifconfig and
+        dhclient / dhcpcd / dhcpleased from the official base sets;
+      - illumos: native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dhcpagent,
+        devfsadm and soconfig from OmniOS r151060 packages;
+      - redox: native Redox initfs init + ion/bash/coreutils from the official RedoxFS image;
+      - haiku: native launch_daemon/net_server + Haiku r1beta5 bash/coreutils from the hpkg;
+      - darwin: PureDarwin (launchd, zsh, toybox, configd/ipconfig) — only a launchd job is added;
+  * the Rust ``easy-hypervisor-agent`` (the only FileOS binary in the guest);
+  * the self-built kernel (``kernels-v1`` release) and bootloader;
+  * the OS's own runtime libraries and /etc configuration.
 
-No distro userland (busybox/coreutils/bash/dhclient/native init) is present in the rootfs.
-``mkfs``/``newfs``/``fsck``/loader-install helpers are NOT baked in yet; they are host-side
-(mke2fs/makefs) for disk creation, and native in-guest tools can be added later for the
-hot-plug e2e path.
+There is NO self-written userland binary in the rootfs. Writable paths are overlaid with
+tmpfs/mfs at boot where the root is a read-only ISO9660 image (Linux/BSD/illumos); RedoxFS,
+BFS and PureDarwin's ext4 root are natively writable.
 
-Currently implemented: linux — 64 MiB FAT ESP (GRUB standalone + kernel) + a READ-ONLY
-ISO9660 (Rock Ridge) root partition (~1.8 MiB of content; the partition can be sized to fit).
-ISO9660 is the one simple read-only filesystem every one of the 7 OS kernels can mount
-(cd9660/HSFS/iso9660), so it is the unified root format. Our init (PID 1) mounts a tmpfs and
-builds an overlayfs root with pivot_root, so the read-only ISO stays the lower layer while
-/etc, /var, /root are writable in RAM (ephemeral).
-
+ISO9660 is the unified read-only root format for Linux/BSDs/illumos; GRUB/loader.efi/BOOTX64.EFI
+/UEFI xnu-loader boot the kernel from the ESP.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ import struct
 import subprocess
 
 ESP_MIB = 64
-ROOT_MIB = 24   # read-only ISO9660 root partition; the image itself is ~1.8 MiB for 1 userland + agent
+ROOT_MIB = 24
 ESP_SECTORS = ESP_MIB * 2048
 
 
@@ -269,7 +269,7 @@ def _prune_libraries(tree: pathlib.Path, tools: list[str], keep_extra: tuple[str
     say("pruned %d unused shared libraries" % removed)
 
 
-def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = ()) -> None:
+def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = (), strip: bool = True) -> None:
     """Shrink the ISO tree before building it: strip ELF symbols and hardlink duplicate files.
 
     The multipliers (illumos/Solaris bundles) ship the same library under /lib, /usr/lib and
@@ -278,7 +278,8 @@ def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = ()) -> None
     makes the whole image compress much better.
     """
     stripped = 0
-    for p in sorted(tree.rglob("*")):
+    if strip:
+      for p in sorted(tree.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
         rel = str(p.relative_to(tree))
@@ -310,154 +311,6 @@ def _need(path: pathlib.Path, what: str) -> pathlib.Path:
     if not pathlib.Path(path).exists():
         raise SystemExit("fileos_scratch: missing %s: %s" % (what, path))
     return pathlib.Path(path)
-
-
-def _fill_with_tree(tree: pathlib.Path, userland: pathlib.Path) -> int:
-    """Populate the scratch rootfs from the single self-written userland binary.
-
-    Returns the number of applet symlinks created.
-    """
-    for d in ("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "boot", "etc", "dev",
-              "proc", "sys", "tmp", "var/run", "var/log", "var/tmp", "mnt", "root"):
-        (tree / d).mkdir(parents=True, exist_ok=True)
-    for d in ("dev/pts", "dev/shm"):
-        (tree / d).mkdir(parents=True, exist_ok=True)
-    dst = tree / "bin/fileos-userland"
-    shutil.copy2(userland, dst)
-    dst.chmod(0o755)
-    for link in ("bin/init", "bin/sh", "bin/userland", "sbin/init"):
-        p = tree / link
-        if p.exists() or p.is_symlink():
-            p.unlink()
-        p.symlink_to("/bin/fileos-userland")
-    # The userland binary is for the TARGET OS: it only runs on the build host when both match
-    # (e.g. building linux on linux). Otherwise fall back to the fixed applet list.
-    try:
-        applets = subprocess.run([str(userland), "list"], capture_output=True, text=True,
-                                 check=True).stdout.split()
-    except (OSError, subprocess.CalledProcessError):
-        applets = ("ls cat cp mv rm mkdir rmdir ln chmod chown chgrp dd df du touch stat readlink "
-                   "realpath basename dirname echo printf test [ true false uname hostname id "
-                   "whoami sleep sync mktemp tee head tail wc cut tr sort uniq find xargs grep sed "
-                   "tar gzip gunzip sha256sum md5sum cksum chroot kill ps free date mknod").split()
-    for a in applets:
-        if a in ("sh", "init", "userland"):
-            continue
-        for d in ("bin", "usr/bin"):
-            p = tree / d / a
-            if p.exists() or p.is_symlink():
-                p.unlink()
-            p.symlink_to("/bin/fileos-userland")
-    # passwd/group/shadow so `id`/`whoami` and tools that look at them have sane data
-    (tree / "etc/passwd").write_text(
-        "root:x:0:0:root:/root:/bin/sh\n"
-        "bin:x:1:1:bin:/bin:/sbin/nologin\n"
-        "daemon:x:2:2:daemon:/sbin:/sbin/nologin\n"
-        "nobody:x:65534:65534:nobody:/:/sbin/nologin\n")
-    (tree / "etc/group").write_text("root:x:0:\nbin:x:1:\ndaemon:x:2:\nnobody:x:65534:\n")
-    (tree / "etc/hostname").write_text("FileOS\n")
-    (tree / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 FileOS\n")
-    (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
-    (tree / "etc/os-release").write_text(
-        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (self-hosted userland)"\n'
-        'VERSION="1.0"\nVERSION_ID=1.0\n')
-    (tree / "etc/profile").write_text("export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin\n")
-    (tree / "etc/fstab").write_text(
-        "/dev/vda2 / ext4 rw,relatime 0 1\n"
-        "proc /proc proc defaults 0 0\n"
-        "sysfs /sys sysfs defaults 0 0\n"
-        "devtmpfs /dev devtmpfs defaults 0 0\n"
-        "tmpfs /tmp tmpfs defaults 0 0\n")
-    return len(applets)
-
-
-def build_linux_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                        kernel_bzimage: pathlib.Path) -> pathlib.Path:
-    """Blank GPT disk -> 64 MiB ESP (GRUB + kernel) + read-only ISO9660 (Rock Ridge) root.
-
-    ISO9660 is the unified from-scratch root filesystem for all 7 OSes: simple, read-only,
-    and mountable by every kernel (iso9660/cd9660/HSFS). Our init (PID 1) adds an overlayfs
-    on tmpfs and pivot_roots into it, so /etc, /var, /root are writable in RAM (ephemeral).
-    """
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
-    agent = _need(agent, "linux agent binary")
-    kernel_bzimage = _need(kernel_bzimage, "linux bzImage")
-
-    tree = work / "scratch-root"
-    if tree.exists():
-        shutil.rmtree(tree)
-    tree.mkdir(parents=True)
-    n = _fill_with_tree(tree, userland)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    # the kernel lives on the ESP (not in the read-only root)
-    say("linux iso9660 tree: %d applets, %d bytes userland" % (n, userland.stat().st_size))
-
-    rootimg = work / "scratch-root.iso"
-    rootimg.unlink(missing_ok=True)
-    subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-r", "-V", "FILEOS_ROOT",
-                    "-o", str(rootimg), str(tree)], check=True)
-    say("iso9660 root: %d bytes" % rootimg.stat().st_size)
-    root_mib = max(ROOT_MIB, (rootimg.stat().st_size + 1048575) // 1048576 + 4)
-    disk_mib = ESP_MIB + root_mib + 4
-
-    total = disk_mib * 1024 * 1024 // 512
-    p1s, p1e = 2048, 2048 + ESP_SECTORS - 1
-    p2s = (p1e + 1 + 2047) // 2048 * 2048
-    p2e = total - 34
-    disk = work / "linux-scratch.raw"
-    disk.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
-    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
-    subprocess.run(["sgdisk", "--set-alignment=2048",
-                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:EFI",
-                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:8300", "-c", "2:root",
-                    str(disk)], check=True, capture_output=True)
-    with open(disk, "r+b") as d:
-        d.seek(p2s * 512)
-        d.write(rootimg.read_bytes())
-
-    # ESP: GRUB standalone + embedded grub.cfg + the kernel
-    esp = work / "scratch-esp.img"
-    esp.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "%dM" % ESP_MIB, str(esp)], check=True)
-    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "EFI", str(esp)], check=True, capture_output=True)
-    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-    subprocess.run(["mmd", "-i", str(esp), "::/EFI", "::/EFI/BOOT", "::/boot"], check=True, env=env)
-    subprocess.run(["mcopy", "-o", "-i", str(esp), str(kernel_bzimage), "::/boot/vmlinuz-linux-fileos"],
-                   check=True, env=env)
-    cfg = work / "scratch-grub.cfg"
-    cfg.write_text(
-        "set timeout=0\nset default=0\n"
-        "search --no-floppy --label EFI --set=root\n"
-        'menuentry "FileOS 1.0 (self-hosted userland)" {\n'
-        "    linux /boot/vmlinuz-linux-fileos root=/dev/vda2 rootfstype=iso9660 ro "
-        "console=ttyS0,115200 init=/bin/init\n}\n")
-    bootx64 = work / "scratch-BOOTX64.EFI"
-    mods = "part_gpt part_msdos fat iso9660 linux normal echo search search_label"
-    # grub-mkstandalone defaults to embedding every module, every locale/theme/font (~6.7 MB).
-    # Install only the modules we use and drop locales/themes/fonts; --compress=gz shrinks the
-    # embedded memdisk to ~0.94 MB (xz is rejected by grub-mkstandalone 2.14 for .mod files).
-    subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(bootx64),
-                    "--install-modules=" + mods, "--modules=" + mods,
-                    "--locales=", "--themes=", "--fonts=", "--compress=gz",
-                    "boot/grub/grub.cfg=%s" % cfg], check=True, capture_output=True)
-    subprocess.run(["mcopy", "-o", "-i", str(esp), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"],
-                   check=True, env=env)
-    with open(disk, "r+b") as d, open(esp, "rb") as e:
-        d.seek(p1s * 512)
-        d.write(e.read())
-
-    out = disk.with_suffix(".raw.zst")
-    subprocess.run(["zstd", "-q", "-f", "--ultra", "-22", "--long=27", "--sparse",
-                    str(disk), "-o", str(out)], check=True)
-    say("linux iso9660 disk built: %s (%d bytes, disk %d MiB = 64 ESP + %d root)"
-        % (out, out.stat().st_size, disk_mib, root_mib))
-    return out
-
-
 
 
 def _copy_support(tree: pathlib.Path, support: pathlib.Path | None) -> None:
@@ -577,56 +430,6 @@ def _zst(disk: pathlib.Path, osname: str, disk_mib: int, root_desc: str) -> path
     return out
 
 
-def build_freebsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """FreeBSD: ESP (loader.efi + boot/lua + boot/defaults + loader.conf + kernel) + ISO9660 root
-    (userland + agent + libc/libthr/libsys/libgcc_s + ld-elf.so.1 from the support bundle)."""
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
-    agent = _need(agent, "freebsd agent binary")
-    kernel = _need(kernel, "freebsd kernel")
-    tree = work / "scratch-root"
-    if tree.exists():
-        shutil.rmtree(tree)
-    tree.mkdir(parents=True)
-    n = _fill_with_tree(tree, userland)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/vtbd0p2 / cd9660 ro 0 0\n"
-                                    "devfs /dev devfs rw 0 0\nproc /proc procfs rw 0 0\n")
-    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
-    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
-    _copy_support(tree, support)
-    say("freebsd iso9660 tree: %d applets" % n)
-    _optimize_tree(tree)
-    iso = _make_iso(work, tree)
-    disk, p1s, p2s, disk_mib = _new_gpt(work, "freebsd-scratch.raw", iso.stat().st_size, "a503", "root")
-    _put_iso(disk, p2s, iso)
-    esp = _new_esp(work, "freebsd-esp.img")
-    mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/lua", "::/boot/defaults")
-    b64 = work / "BOOTX64.EFI"
-    shutil.copy2(support / "boot/loader.efi", b64)
-    mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
-    ktrim = work / "kernel.stripped"
-    shutil.copy2(kernel, ktrim)
-    _trim_elf(ktrim)
-    mcopy(ktrim, "::/boot/kernel/kernel")
-    for sub in ("boot/lua", "boot/defaults"):
-        for f in sorted((support / sub).iterdir()):
-            if f.is_file():
-                mcopy(f, "::/%s/%s" % (sub, f.name))
-    lc = work / "loader.conf"
-    lc.write_text('console="comconsole"\nboot_serial="YES"\ncomconsole_speed="115200"\n'
-                  'autoboot_delay="0"\nkernels="kernel"\nvfs.root.mountfrom="cd9660:/dev/vtbd0p2"\n')
-    mcopy(lc, "::/boot/loader.conf")
-    _put_esp(disk, p1s, esp)
-    return _zst(disk, "freebsd", disk_mib, "ISO9660")
-
-
-
-
 def _patch_rr_dev(iso: bytes, names_devs: dict[tuple[str, tuple[int, int]], tuple[int, int]]) -> bytes:
     """Patch Rock Ridge PN (device number) records in an ISO9660 image.
 
@@ -674,260 +477,6 @@ def _make_iso_with_devpatch(work: pathlib.Path, tree: pathlib.Path, name: str,
             mapping[(name, (1, 3))] = dst
         iso.write_bytes(_patch_rr_dev(iso.read_bytes(), mapping))
     return iso
-
-
-def build_netbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                         kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """NetBSD: ESP (UEFI bootx64.efi + /netbsd + boot.cfg) + read-only ISO9660 root.
-
-    NetBSD's static /dev has console at char 0,0 (patched into the Rock Ridge PN record), so
-    our init gets stdio without devfs. libc/libpthread/libgcc_s + ld.elf_so come from the
-    support bundle; the root contains no NetBSD userland.
-    """
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
-    agent = _need(agent, "netbsd agent binary")
-    kernel = _need(kernel, "netbsd kernel")
-    if support is None:
-        raise SystemExit("fileos_scratch: netbsd needs --support (libc/libexec/loader bundle)")
-    support = pathlib.Path(support)
-    tree = work / "scratch-root"
-    if tree.exists():
-        shutil.rmtree(tree)
-    tree.mkdir(parents=True)
-    n = _fill_with_tree(tree, userland)
-    # NetBSD execs /sbin/init and expects a real file (symlink to /bin/fileos-userland works
-    # too, but a copy keeps argv[0] = /sbin/init and avoids any readlink path issue).
-    p = tree / "sbin/init"
-    if p.exists() or p.is_symlink():
-        p.unlink()
-    shutil.copy2(userland, p)
-    p.chmod(0o755)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n"
-                                    "tmpfs /tmp tmpfs rw 0 0\n")
-    _copy_support(tree, support)
-    # NetBSD needs libs under /lib and /usr/lib (we place the bundle as given; CI mirrors both)
-    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)  # placeholder, patched to 0,0
-    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)    # placeholder, patched to 2,2
-    say("netbsd iso9660 tree: %d applets" % n)
-    _optimize_tree(tree)
-    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
-                                  [("console", (0, 0)), ("null", (2, 2))])
-    disk, p1s, p2s, disk_mib = _new_gpt(work, "netbsd-scratch.raw", iso.stat().st_size,
-                                        "A902", "root")
-    _put_iso(disk, p2s, iso)
-    esp = _new_esp(work, "netbsd-esp.img")
-    mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/boot", "::/EFI/NetBSD")
-    mcopy(support / "boot/bootx64.efi", "::/EFI/boot/bootx64.efi")
-    ktrim = work / "kernel.stripped"
-    shutil.copy2(kernel, ktrim)
-    _trim_elf(ktrim)
-    mcopy(ktrim, "::/netbsd")
-    bc = work / "boot.cfg"
-    bc.write_text("timeout=0\ndefault=0\nconsdev=com0\nmenu=FileOS:boot hd0a:/netbsd\n")
-    mcopy(bc, "::/boot.cfg")
-    mcopy(bc, "::/EFI/NetBSD/boot.cfg")
-    _put_esp(disk, p1s, esp)
-    return _zst(disk, "netbsd", disk_mib, "ISO9660")
-
-
-
-
-def build_dragonfly_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                            kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """DragonFly: standard UEFI ESP (loader.efi as BOOTX64.EFI + /boot files) + ISO9660 root (p2).
-
-    DragonFly's EFI loader (loader.efi) runs directly from the FAT ESP; the loader, its
-    defaults/dloader.rc, the kernel and ehci/xhci modules all live on the ESP under /boot,
-    and loader.conf points the kernel at the read-only ISO9660 root partition. No UFS1 boot
-    partition is needed (GPT p2 is the ISO root, mounted as cd9660:vbd0s1).
-    """
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
-    agent = _need(agent, "dragonfly agent binary")
-    kernel = _need(kernel, "dragonfly kernel")
-    if support is None:
-        raise SystemExit("fileos_scratch: dragonfly needs --support (libs bundle)")
-    support = pathlib.Path(support)
-    here = pathlib.Path(__file__).resolve().parent
-    loader = _need(here / "dragonfly-loader.efi", "dragonfly EFI loader")
-    defaults_conf = _need(here / "dragonfly-loader.conf", "dragonfly defaults/loader.conf")
-    dmenu = _need(here / "dragonfly-dloader.menu", "dragonfly defaults/dloader.menu")
-    drc = _need(here / "dragonfly-dloader.rc", "dragonfly dloader.rc")
-    ehci = _need(here / "dragonfly-ehci.ko", "dragonfly ehci.ko")
-    xhci = _need(here / "dragonfly-xhci.ko", "dragonfly xhci.ko")
-
-    tree = work / "scratch-root"
-    if tree.exists():
-        shutil.rmtree(tree)
-    tree.mkdir(parents=True)
-    n = _fill_with_tree(tree, userland)
-    p = tree / "sbin/init"
-    if p.exists() or p.is_symlink():
-        p.unlink()
-    shutil.copy2(userland, p)
-    p.chmod(0o755)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/vbd0s1 / cd9660 ro 0 0\n"
-                                    "devfs /dev devfs rw 0 0\n"
-                                    "tmpfs /tmp tmpfs rw 0 0\n")
-    _copy_support(tree, support)
-    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
-    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
-    say("dragonfly iso9660 tree: %d applets" % n)
-    _optimize_tree(tree)
-    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
-                                  [("console", (0, 0)), ("null", (2, 2))])
-
-    disk, p1s, p2s, disk_mib = _new_gpt(work, "dragonfly-scratch.raw", iso.stat().st_size,
-                                        "bf01", "root")
-    _put_iso(disk, p2s, iso)
-
-    esp = _new_esp(work, "dragonfly-esp.img")
-    mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/defaults")
-    mcopy(loader, "::/EFI/BOOT/BOOTX64.EFI")
-    lc = work / "dragonfly-loader.conf"
-    lc.write_text('vfs.root.mountfrom="cd9660:vbd0s1"\nconsole="comconsole"\n'
-                  'comconsole_speed="115200"\nautoboot_delay="0"\n')
-    mcopy(lc, "::/boot/loader.conf")
-    mcopy(drc, "::/boot/dloader.rc")
-    mcopy(defaults_conf, "::/boot/defaults/loader.conf")
-    mcopy(dmenu, "::/boot/defaults/dloader.menu")
-    ktrim = work / "kernel.stripped"
-    shutil.copy2(kernel, ktrim)
-    _trim_elf(ktrim)
-    mcopy(ktrim, "::/boot/kernel/kernel")
-    mcopy(ehci, "::/boot/kernel/ehci.ko")
-    mcopy(xhci, "::/boot/kernel/xhci.ko")
-    _put_esp(disk, p1s, esp)
-    return _zst(disk, "dragonfly", disk_mib, "ISO9660 (ESP-only boot)")
-
-
-def build_openbsd_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """OpenBSD: standard UEFI ESP (BOOTX64.EFI) + ISO9660 root partition (p2, A600).
-
-    OpenBSD 8.0's EFI loader reads /etc/boot.conf and /bsd from the ISO9660 partition (the
-    GPT A600 partition with fstype FS_ISO9660=12 in its disklabel). The disklabel is embedded
-    in the ISO9660 system area (sector 1), so the ISO root partition itself carries the
-    OpenBSD partition layout: part a/d = ISO root (FS_ISO9660), part c = whole disk. No FFS2
-    boot partition is needed; the kernel and all userland live on the ISO9660 root.
-    """
-    import struct
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
-    agent = _need(agent, "openbsd agent binary")
-    kernel = _need(kernel, "openbsd kernel")
-    if support is None:
-        raise SystemExit("fileos_scratch: openbsd needs --support (libs/loader bundle)")
-    support = pathlib.Path(support)
-    here = pathlib.Path(__file__).resolve().parent
-    mfs_chunks = _need(here / "openbsd-mfs.chunks", "openbsd mfs template")
-
-    tree = work / "scratch-root"
-    if tree.exists():
-        shutil.rmtree(tree)
-    tree.mkdir(parents=True)
-    n = _fill_with_tree(tree, userland)
-    # /sbin/init must be a real file so argv[0] is /sbin/init (OpenBSD execs it as PID1)
-    p = tree / "sbin/init"
-    if p.exists() or p.is_symlink():
-        p.unlink()
-    shutil.copy2(userland, p)
-    p.chmod(0o755)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    # empty newfs-formatted FFS2 template for mfs mounts (decoded by our init into mmap)
-    (tree / "usr/share/fileos").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(mfs_chunks, tree / "usr/share/fileos/mfs.chunks")
-    shutil.copy2(kernel, tree / "bsd")
-    (tree / "bsd").chmod(0o755)
-    (tree / "etc/fstab").write_text("/dev/sd0d / cd9660 ro 0 0\n")
-    (tree / "etc/boot.conf").write_text("set tty com0\nboot sd0d:/bsd\n")
-    _copy_support(tree, support)
-    # static console/null placeholders; Rock Ridge PN records patched to OpenBSD 0,0 and 2,2
-    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
-    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
-    say("openbsd iso9660 tree: %d applets" % n)
-    # OpenBSD's ld.so/rtld does not tolerate section-header-less shared objects; the kernel
-    # (/bsd) and the self-written userland strip fine, keep the system libs untouched.
-    _optimize_tree(tree, skip_strip=("usr/lib", "usr/libexec"))
-    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
-                                  [("console", (0, 0)), ("null", (2, 2))],
-                                  long_names=True)
-
-    # GPT: p1 = 64 MiB ESP, p2 = ISO9660 root (OpenBSD disklabel partition type A600).
-    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
-    disk_mib = ESP_MIB + root_mib + 4
-    total = disk_mib * 1024 * 1024 // 512
-    p1s = 2048
-    p1e = p1s + ESP_MIB * 2048 - 1
-    p2s = p1e + 1
-    p2e = total - 34
-    disk = work / "openbsd-scratch.raw"
-    disk.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
-    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
-    subprocess.run(["sgdisk", "--set-alignment=1",
-                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
-                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a600", "-c", "2:root",
-                    str(disk)], check=True, capture_output=True)
-
-    # Embed an OpenBSD disklabel in the ISO9660 system area (sector 1 of the ISO, which is
-    # otherwise unused): part a/d = ISO root (FS_ISO9660=12), part c = whole disk.
-    iso_bytes = bytearray(iso.read_bytes())
-    if len(iso_bytes) < 1024:
-        raise SystemExit("fileos_scratch: openbsd ISO too small for disklabel")
-    lab = bytearray(4096)
-    struct.pack_into("<I", lab, 0, 0x82564557)            # d_magic
-    struct.pack_into("<H", lab, 4, 4)                      # d_type = DTYPE_SCSI
-    lab[8:8 + 16] = b"SCSI disk       "[:16]
-    lab[24:24 + 16] = b"FileOS          "[:16]
-    struct.pack_into("<I", lab, 40, 512)                   # d_secsize
-    struct.pack_into("<I", lab, 44, 63)                    # d_nsectors
-    struct.pack_into("<I", lab, 48, 16)                    # d_ntracks
-    struct.pack_into("<I", lab, 52, 1)                     # d_ncylinders
-    struct.pack_into("<I", lab, 56, 63 * 16)               # d_secpercyl
-    struct.pack_into("<I", lab, 60, total & 0xffffffff)    # d_secperunit
-    struct.pack_into("<H", lab, 112, (total >> 32) & 0xffff)  # d_secperunith
-    struct.pack_into("<H", lab, 114, 1)                    # d_version
-    struct.pack_into("<I", lab, 132, 0x82564557)           # d_magic2
-    struct.pack_into("<H", lab, 138, 16)                   # d_npartitions
-    def _part(i, psize, poff, fstype):
-        struct.pack_into("<IIHHBBH", lab, 148 + i * 16,
-                         psize & 0xffffffff, poff & 0xffffffff,
-                         (poff >> 32) & 0xffff, (psize >> 32) & 0xffff,
-                         fstype, 0, 0)
-    iso_size = p2e - p2s + 1
-    _part(0, iso_size, p2s, 12)                            # part a: ISO root
-    _part(2, total, 0, 0)                                  # part c: whole disk
-    _part(3, iso_size, p2s, 12)                            # part d: ISO root (root on sd0d)
-    cks = 0
-    for i in range(0, 148 + 52 * 16, 2):
-        if i == 136:
-            continue
-        cks ^= struct.unpack_from("<H", lab, i)[0]
-    struct.pack_into("<H", lab, 136, cks)
-    iso_bytes[512:512 + 512] = lab[:512]
-    with open(disk, "r+b") as d:
-        d.seek(p2s * 512)
-        d.write(bytes(iso_bytes))
-
-    # ESP: BOOTX64.EFI only
-    esp = _new_esp(work, "openbsd-esp.img")
-    mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT")
-    mcopy(support / "boot/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
-    _put_esp(disk, p1s, esp)
-    return _zst(disk, "openbsd", disk_mib, "ISO9660 (ESP-only boot, disklabel in ISO system area)")
 
 
 def _gzip_member_ok(data: bytes) -> bool:
@@ -1014,25 +563,525 @@ _IL_SOL_TOOLS = [
     "sbin/ipadm", "sbin/dladm", "sbin/dlmgmtd", "sbin/dhcpagent", "sbin/ifconfig",
     "sbin/route", "sbin/soconfig", "sbin/modload", "sbin/modinfo", "usr/sbin/devfsadm",
     "lib/inet/ipmgmtd", "lib/svc/bin/svc.configd", "usr/lib/devfsadm/devfsadmd",
-    "bin/fileos-userland", "usr/local/bin/easy-hypervisor-agent",
+    "usr/local/bin/easy-hypervisor-agent",
 ]
 
 
-def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                        kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+
+def _base_dirs(tree: pathlib.Path) -> None:
+    for d in ("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "boot", "etc", "dev",
+              "proc", "sys", "tmp", "var/run", "var/log", "var/tmp", "mnt", "root",
+              "etc/rc.d", "dev/pts", "dev/shm"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+
+
+def _write_native_etc(tree: pathlib.Path, hostname: str = "FileOS") -> None:
+    if not (tree / "etc/passwd").is_file():
+        (tree / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/sh\n"
+            "bin:x:1:1:bin:/bin:/sbin/nologin\n"
+            "daemon:x:2:2:daemon:/sbin:/sbin/nologin\n"
+            "nobody:x:65534:65534:nobody:/:/sbin/nologin\n")
+    if not (tree / "etc/group").is_file():
+        (tree / "etc/group").write_text("root:x:0:\nbin:x:1:\ndaemon:x:2:\nnobody:x:65534:\n")
+    (tree / "etc/hostname").write_text(hostname + "\n")
+    (tree / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
+    (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
+    (tree / "etc/os-release").write_text(
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (native userland)"\n'
+        'VERSION="1.0"\nVERSION_ID=1.0\n')
+    (tree / "etc/profile").write_text("export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin\n")
+
+
+def _stage_readonly_etc(tree: pathlib.Path, keep_etc: bool = True) -> None:
+    """Mark the ISO root's /etc copy as /etc.ro so the boot script can copy it onto a tmpfs /etc."""
+    if keep_etc and (tree / "etc").is_dir():
+        dst = tree / "etc.ro"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(tree / "etc", dst, symlinks=True)
+
+
+def _linux_busybox(support: pathlib.Path | None, work: pathlib.Path) -> pathlib.Path:
+    if support is not None and (pathlib.Path(support) / "busybox").is_file():
+        return pathlib.Path(support) / "busybox"
+    for cand in (work / "busybox", pathlib.Path("/tmp/busybox"), pathlib.Path("/usr/bin/busybox")):
+        if cand.is_file():
+            return cand
+    raise SystemExit("fileos_scratch: linux needs static busybox in --support/busybox")
+
+
+def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage: pathlib.Path,
+                        support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """Blank GPT disk -> 64 MiB ESP (GRUB + kernel) + read-only ISO9660 (Rock Ridge) root
+    using a static busybox (native init + ash + applets + udhcpc) and the Rust agent."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    agent = _need(agent, "linux agent binary")
+    kernel_bzImage = _need(kernel_bzImage, "linux bzImage")
+    bb = _need(_linux_busybox(support, work), "static busybox")
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _base_dirs(tree)
+    shutil.copy2(bb, tree / "bin/busybox")
+    (tree / "bin/busybox").chmod(0o755)
+    applets = subprocess.run([str(bb), "--list"], capture_output=True, text=True, check=True).stdout.split()
+    for a in applets:
+        for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
+            p = tree / d / a
+            if p.exists() or p.is_symlink():
+                p.unlink()
+            p.symlink_to("/bin/busybox")
+    for link, target in (("bin/sh", "/bin/busybox"), ("sbin/init", "/bin/busybox")):
+        p = tree / link
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        p.symlink_to(target)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    _write_native_etc(tree, "linux")
+    _stage_readonly_etc(tree)
+    (tree / "etc/udhcpc.script").write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  deconfig) /sbin/ifconfig \"$interface\" 0.0.0.0 2>/dev/null ;;\n"
+        "  bound|renew)\n"
+        "    /sbin/ifconfig \"$interface\" \"$ip\" netmask \"${subnet:-255.255.255.0}\" up\n"
+        "    [ -n \"$router\" ] && /sbin/route add default gw \"$router\" || true\n"
+        "    echo \"nameserver ${dns:-10.0.2.3}\" | tr ' ' '\\n' > /etc/resolv.conf\n"
+        "    ;;\n"
+        "esac\n")
+    (tree / "etc/udhcpc.script").chmod(0o755)
+    (tree / "etc/rc.fileos").write_text(
+        "#!/bin/sh\n"
+        "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin\n"
+        "export PATH\n"
+        "mkdir -p /dev /proc /sys /tmp /var/run /var/log /var/tmp /root /mnt /etc\n"
+        "mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+        "mount -t proc proc /proc 2>/dev/null || true\n"
+        "mount -t sysfs sysfs /sys 2>/dev/null || true\n"
+        "for d in /tmp /var /root /etc; do mount -t tmpfs tmpfs $d 2>/dev/null || true; done\n"
+        "cp -a /etc.ro/. /etc/ 2>/dev/null || true\n"
+        "mkdir -p /etc /tmp /var/run /var/log /var/tmp /root /mnt\n"
+        "hostname FileOS 2>/dev/null || true\n"
+        "IF=eth0\n"
+        "for i in /sys/class/net/*; do n=$(basename $i); [ \"$n\" = lo ] || { IF=$n; break; }; done 2>/dev/null\n"
+        "ip link set lo up 2>/dev/null || true\n"
+        "udhcpc -i \"$IF\" -s /etc/udhcpc.script -n -q -t 6 -T 2 >/tmp/dhcp.log 2>&1 || {\n"
+        "  ip link set \"$IF\" up 2>/dev/null || true\n"
+        "  ip addr add 10.0.2.15/24 dev \"$IF\" 2>/dev/null || true\n"
+        "  ip route add default via 10.0.2.2 2>/dev/null || true\n"
+        "  echo nameserver 10.0.2.3 > /etc/resolv.conf\n"
+        "}\n"
+        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &\n"
+        "echo booted > /tmp/booted\n"
+        "while true; do sleep 3600; done\n")
+    (tree / "etc/rc.fileos").chmod(0o755)
+    (tree / "etc/inittab").write_text(
+        "::sysinit:/etc/rc.fileos\n"
+        "::respawn:/bin/sh\n"
+        "::ctrlaltdel:/sbin/reboot\n"
+        "::shutdown:/bin/umount -a -r\n")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("linux iso9660 tree: %d busybox applets" % len(applets))
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
+                                  [("console", (5, 1)), ("null", (1, 3))])
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s, p1e = 2048, 2048 + ESP_SECTORS - 1
+    p2s = (p1e + 1 + 2047) // 2048 * 2048
+    p2e = total - 34
+    disk = work / "linux-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=2048",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:EFI",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:8300", "-c", "2:root",
+                    str(disk)], check=True, capture_output=True)
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(iso.read_bytes())
+    esp = work / "scratch-esp.img"
+    esp.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % ESP_MIB, str(esp)], check=True)
+    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "EFI", str(esp)], check=True, capture_output=True)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mmd", "-i", str(esp), "::/EFI", "::/EFI/BOOT", "::/boot"], check=True, env=env)
+    subprocess.run(["mcopy", "-o", "-i", str(esp), str(kernel_bzImage), "::/boot/vmlinuz-linux-fileos"],
+                   check=True, env=env)
+    cfg = work / "scratch-grub.cfg"
+    cfg.write_text(
+        "set timeout=0\nset default=0\n"
+        "search --no-floppy --label EFI --set=root\n"
+        'menuentry "FileOS 1.0 (native busybox)" {\n'
+        "    linux /boot/vmlinuz-linux-fileos root=/dev/vda2 rootfstype=iso9660 ro "
+        "console=ttyS0,115200 init=/sbin/init\n}\n")
+    bootx64 = work / "scratch-BOOTX64.EFI"
+    mods = "part_gpt part_msdos fat iso9660 linux normal echo search search_label"
+    subprocess.run(["grub-mkstandalone", "-O", "x86_64-efi", "-o", str(bootx64),
+                    "--install-modules=" + mods, "--modules=" + mods,
+                    "--locales=", "--themes=", "--fonts=", "--compress=gz",
+                    "boot/grub/grub.cfg=%s" % cfg], check=True, capture_output=True)
+    subprocess.run(["mcopy", "-o", "-i", str(esp), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"],
+                   check=True, env=env)
+    with open(disk, "r+b") as d, open(esp, "rb") as e:
+        d.seek(p1s * 512)
+        d.write(e.read())
+    return _zst(disk, "linux", disk_mib, "ISO9660 (busybox native)")
+
+# ---------------------------------------------------------------------------------------------
+# BSD family: native init + shell + tools + native DHCP client; /etc/rc is a native /bin/sh script
+# that mounts pseudo-fs, overlays writable paths with tmpfs/mfs and starts the agent.
+
+def _bsd_common_rc(tree: pathlib.Path, *, dev_mode: str, tmpfs: str, dhcp: str,
+                   interface_guess: str) -> None:
+    """Write the /etc/rc boot script + minimal /etc files for a BSD scratch root.
+
+    dhcp: 'dhclient' (FreeBSD/DragonFly), 'dhcpcd' (NetBSD), 'dhcpleased' (OpenBSD).
+    """
+    _write_native_etc(tree, "FileOS")
+    _stage_readonly_etc(tree)
+    lines = [
+        "#!/bin/sh",
+        "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin",
+        "export PATH",
+        "mkdir -p /dev /tmp /var /var/run /var/log /var/tmp /root /mnt /proc /etc",
+        "echo FILEOS_RC_START > /dev/console",
+    ]
+    if dev_mode == "devfs":
+        lines += ["mount -t devfs devfs /dev >/dev/console 2>&1 || true"]
+    if tmpfs == "mfs":
+        lines += [
+            "for d in /etc /var /root /tmp; do",
+            "  /sbin/mount_mfs -s 32768 swap $d >/dev/console 2>&1 || true",
+            "done",
+            "/sbin/mount_mfs -s 32768 swap /dev >/dev/null 2>&1 || true",
+            "/sbin/mknod /dev/console c 0 0 || true",
+            "/sbin/mknod /dev/null c 2 2 || true",
+        ]
+    else:
+        lines += [
+            "for d in /etc /var /root /tmp; do",
+            "  /sbin/mount -t tmpfs tmpfs $d >/dev/console 2>&1 || true",
+            "done",
+        ]
+    lines += [
+        "cp -a /etc.ro/. /etc/ 2>/dev/console 2>&1 || true",
+        "mkdir -p /etc /tmp /var/run /var/log /var/tmp /root /mnt /proc /etc",
+        "hostname FileOS >/dev/null 2>&1 || true",
+        "echo FILEOS_RC_MOUNTED > /dev/console",
+        "IF=%s" % interface_guess,
+        "for i in $(ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | cut -d: -f1); do case \"$i\" in lo*) ;; *) IF=$i; break;; esac; done",
+        "ifconfig \"$IF\" up >/dev/console 2>&1 || true",
+        "ifconfig \"$IF\" inet 10.0.2.15 netmask 255.255.255.0 up >/dev/console 2>&1 || true",
+        "route add default 10.0.2.2 >/dev/console 2>&1 || true",
+        "echo nameserver 10.0.2.3 > /etc/resolv.conf 2>/dev/null || true",
+    ]
+    if dhcp == "dhclient":
+        lines += [
+            "( dhclient -nw \"$IF\" >/tmp/dhcp.log 2>&1 ) &",
+        ]
+    elif dhcp == "dhcpcd":
+        lines += [
+            "mkdir -p /var/chroot/dhcpcd /var/db/dhcpcd /etc/dhcpcd",
+            "cp /etc.ro/dhcpcd.conf /etc/dhcpcd.conf 2>/dev/null || true",
+            "( dhcpcd -b -q -t 10 \"$IF\" >/tmp/dhcp.log 2>&1 ) &",
+        ]
+    elif dhcp == "dhcpleased":
+        lines += [
+            "( /sbin/dhcpleased >/tmp/dhcp.log 2>&1 & ifconfig \"$IF\" inet autoconf >/tmp/dhcp2.log 2>&1 ) &",
+        ]
+    lines += [
+        "sleep 2",
+        "ulimit -d unlimited 2>/dev/null || true",
+        "ulimit -s unlimited 2>/dev/null || true",
+        "ulimit -n 1024 2>/dev/null || true",
+        "ulimit -p unlimited 2>/dev/null || true",
+        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &",
+        "echo FILEOS_RC_AGENT > /dev/console",
+        "sleep 2",
+        "echo FILEOS_RC_DBG > /dev/console",
+        "cat /tmp/dhcp.log > /dev/console 2>&1 || true",
+        "cat /tmp/agent.log > /dev/console 2>&1 || true",
+        "ps -ax > /dev/console 2>&1 || ps > /dev/console 2>&1 || true",
+        "ifconfig -a > /dev/console 2>&1 || ifconfig > /dev/console 2>&1 || true",
+        "echo FILEOS_RC_DONE > /dev/console",
+        "echo booted > /tmp/booted",
+        "while true; do sleep 3600; done",
+    ]
+    (tree / "etc/rc").write_text("\n".join(lines) + "\n")
+    (tree / "etc/rc").chmod(0o755)
+    (tree / "etc/ttys").write_text("console\tnone\tunknown\toff secure\n")
+    (tree / "etc/rc.conf").write_text("rc_configured=YES\nhostname=FileOS\n")
+
+
+def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """FreeBSD: ESP (loader.efi + lua/defaults + loader.conf + kernel) + ISO9660 root with the
+    native FreeBSD userland (init/sh/ifconfig/dhclient/awk/sed/...) and agent."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    agent = _need(agent, "freebsd agent binary")
+    kernel = _need(kernel, "freebsd kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: freebsd needs --support (native base bundle)")
+    support = pathlib.Path(support)
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _base_dirs(tree)
+    _copy_support(tree, support)
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    _bsd_common_rc(tree, dev_mode="devfs", tmpfs="tmpfs", dhcp="dhclient", interface_guess="vtnet0")
+    (tree / "etc/fstab").write_text("/dev/vtbd0p2 / cd9660 ro 0 0\n"
+                                    "devfs /dev devfs rw 0 0\nproc /proc procfs rw 0 0\n")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("freebsd iso9660 tree")
+    _optimize_tree(tree, strip=False)
+    iso = _make_iso(work, tree)
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "freebsd-scratch.raw", iso.stat().st_size, "a503", "root")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "freebsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/lua", "::/boot/defaults")
+    b64 = work / "BOOTX64.EFI"
+    shutil.copy2(support / "boot/loader.efi", b64)
+    mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/boot/kernel/kernel")
+    for sub in ("boot/lua", "boot/defaults"):
+        for f in sorted((support / sub).iterdir()):
+            if f.is_file():
+                mcopy(f, "::/%s/%s" % (sub, f.name))
+    lc = work / "loader.conf"
+    lc.write_text('console="comconsole"\nboot_serial="YES"\ncomconsole_speed="115200"\n'
+                  'autoboot_delay="0"\nkernels="kernel"\nvfs.root.mountfrom="cd9660:/dev/vtbd0p2"\n')
+    mcopy(lc, "::/boot/loader.conf")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "freebsd", disk_mib, "ISO9660 (native FreeBSD userland)")
+
+
+def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                         support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """NetBSD: ESP (bootx64.efi + /netbsd + boot.cfg) + ISO9660 root with native NetBSD
+    userland (init/sh/ifconfig/dhcpcd/...) and the agent."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    agent = _need(agent, "netbsd agent binary")
+    kernel = _need(kernel, "netbsd kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: netbsd needs --support (native base bundle)")
+    support = pathlib.Path(support)
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _base_dirs(tree)
+    _copy_support(tree, support)
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    _bsd_common_rc(tree, dev_mode="static", tmpfs="tmpfs", dhcp="dhcpcd", interface_guess="vioif0")
+    (tree / "etc/fstab").write_text("/dev/cd0a / cd9660 ro 0 0\n")
+    # static device nodes; console 0,0 / null 2,2 placeholders patched below
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("netbsd iso9660 tree")
+    _optimize_tree(tree, strip=False)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso", [("console", (0, 0)), ("null", (2, 2))])
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "netbsd-scratch.raw", iso.stat().st_size, "A902", "root")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "netbsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/boot", "::/EFI/NetBSD")
+    mcopy(support / "boot/bootx64.efi", "::/EFI/boot/bootx64.efi")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/netbsd")
+    bc = work / "boot.cfg"
+    bc.write_text("timeout=0\ndefault=0\nconsdev=com0\nmenu=FileOS:boot hd0a:/netbsd\n")
+    mcopy(bc, "::/boot.cfg")
+    mcopy(bc, "::/EFI/NetBSD/boot.cfg")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "netbsd", disk_mib, "ISO9660 (native NetBSD userland)")
+
+
+def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                            support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """DragonFly: ESP (loader.efi + /boot) + ISO9660 root with native DragonFly userland
+    (init/sh/ifconfig/dhclient/...) and the agent."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    agent = _need(agent, "dragonfly agent binary")
+    kernel = _need(kernel, "dragonfly kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: dragonfly needs --support (native base bundle)")
+    support = pathlib.Path(support)
+    here = pathlib.Path(__file__).resolve().parent
+    loader = _need(here / "dragonfly-loader.efi", "dragonfly EFI loader")
+    defaults_conf = _need(here / "dragonfly-loader.conf", "dragonfly defaults/loader.conf")
+    dmenu = _need(here / "dragonfly-dloader.menu", "dragonfly defaults/dloader.menu")
+    drc = _need(here / "dragonfly-dloader.rc", "dragonfly dloader.rc")
+    ehci = _need(here / "dragonfly-ehci.ko", "dragonfly ehci.ko")
+    xhci = _need(here / "dragonfly-xhci.ko", "dragonfly xhci.ko")
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _base_dirs(tree)
+    _copy_support(tree, support)
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    _bsd_common_rc(tree, dev_mode="devfs", tmpfs="tmpfs", dhcp="dhclient", interface_guess="vtnet0")
+    (tree / "etc/fstab").write_text("/dev/vbd0s1 / cd9660 ro 0 0\n"
+                                    "devfs /dev devfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("dragonfly iso9660 tree")
+    _optimize_tree(tree, strip=False)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso", [("console", (0, 0)), ("null", (2, 2))])
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "dragonfly-scratch.raw", iso.stat().st_size, "bf01", "root")
+    _put_iso(disk, p2s, iso)
+    esp = _new_esp(work, "dragonfly-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/defaults")
+    mcopy(loader, "::/EFI/BOOT/BOOTX64.EFI")
+    lc = work / "dragonfly-loader.conf"
+    lc.write_text('vfs.root.mountfrom="cd9660:vbd0s1"\nconsole="comconsole"\n'
+                  'comconsole_speed="115200"\nautoboot_delay="0"\n')
+    mcopy(lc, "::/boot/loader.conf")
+    mcopy(drc, "::/boot/dloader.rc")
+    mcopy(defaults_conf, "::/boot/defaults/loader.conf")
+    mcopy(dmenu, "::/boot/defaults/dloader.menu")
+    ktrim = work / "kernel.stripped"
+    shutil.copy2(kernel, ktrim)
+    _trim_elf(ktrim)
+    mcopy(ktrim, "::/boot/kernel/kernel")
+    mcopy(ehci, "::/boot/kernel/ehci.ko")
+    mcopy(xhci, "::/boot/kernel/xhci.ko")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "dragonfly", disk_mib, "ISO9660 (native DragonFly userland)")
+
+
+def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """OpenBSD: UEFI ESP (BOOTX64.EFI) + ISO9660 root (disklabel in ISO system area) with
+    native OpenBSD userland (init/ksh/ifconfig/dhcpleased/...) and the agent."""
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    agent = _need(agent, "openbsd agent binary")
+    kernel = _need(kernel, "openbsd kernel")
+    if support is None:
+        raise SystemExit("fileos_scratch: openbsd needs --support (native base bundle)")
+    support = pathlib.Path(support)
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    _base_dirs(tree)
+    _copy_support(tree, support)
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
+    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    shutil.copy2(kernel, tree / "bsd")
+    (tree / "bsd").chmod(0o755)
+    (tree / "etc/boot.conf").write_text("set tty com0\nboot sd0d:/bsd\n")
+    (tree / "etc/fstab").write_text("/dev/sd0d / cd9660 ro 0 0\n")
+    # OpenBSD has no tmpfs: mount_mfs (native) + static dev nodes (0,0 console, 2,2 null)
+    _bsd_common_rc(tree, dev_mode="static", tmpfs="mfs", dhcp="dhcpleased", interface_guess="vio0")
+    _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
+    _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
+    say("openbsd iso9660 tree")
+    _optimize_tree(tree, strip=False)
+    iso = _make_iso_with_devpatch(work, tree, "scratch-root.iso",
+                                  [("console", (0, 0)), ("null", (2, 2))], long_names=True)
+    root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
+    disk_mib = ESP_MIB + root_mib + 4
+    total = disk_mib * 1024 * 1024 // 512
+    p1s = 2048
+    p1e = p1s + ESP_MIB * 2048 - 1
+    p2s = p1e + 1
+    p2e = total - 34
+    disk = work / "openbsd-scratch.raw"
+    disk.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
+    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
+    subprocess.run(["sgdisk", "--set-alignment=1",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:esp",
+                    "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:a600", "-c", "2:root",
+                    str(disk)], check=True, capture_output=True)
+    iso_bytes = bytearray(iso.read_bytes())
+    if len(iso_bytes) < 1024:
+        raise SystemExit("fileos_scratch: openbsd ISO too small for disklabel")
+    lab = bytearray(4096)
+    struct.pack_into("<I", lab, 0, 0x82564557)
+    struct.pack_into("<H", lab, 4, 4)
+    lab[8:8 + 16] = b"SCSI disk       "[:16]
+    lab[24:24 + 16] = b"FileOS          "[:16]
+    struct.pack_into("<I", lab, 40, 512)
+    struct.pack_into("<I", lab, 44, 63)
+    struct.pack_into("<I", lab, 48, 16)
+    struct.pack_into("<I", lab, 52, 1)
+    struct.pack_into("<I", lab, 56, 63 * 16)
+    struct.pack_into("<I", lab, 60, total & 0xffffffff)
+    struct.pack_into("<H", lab, 112, (total >> 32) & 0xffff)
+    struct.pack_into("<H", lab, 114, 1)
+    struct.pack_into("<I", lab, 132, 0x82564557)
+    struct.pack_into("<H", lab, 138, 16)
+    def _part(i, psize, poff, fstype):
+        struct.pack_into("<IIHHBBH", lab, 148 + i * 16,
+                         psize & 0xffffffff, poff & 0xffffffff,
+                         (poff >> 32) & 0xffff, (psize >> 32) & 0xffff,
+                         fstype, 0, 0)
+    iso_size = p2e - p2s + 1
+    _part(0, iso_size, p2s, 12)
+    _part(2, total, 0, 0)
+    _part(3, iso_size, p2s, 12)
+    cks = 0
+    for i in range(0, 148 + 52 * 16, 2):
+        if i == 136:
+            continue
+        cks ^= struct.unpack_from("<H", lab, i)[0]
+    struct.pack_into("<H", lab, 136, cks)
+    iso_bytes[512:512 + 512] = lab[:512]
+    with open(disk, "r+b") as d:
+        d.seek(p2s * 512)
+        d.write(bytes(iso_bytes))
+    esp = _new_esp(work, "openbsd-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(support / "boot/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "openbsd", disk_mib, "ISO9660 (native OpenBSD userland)")
+
+# ---------------------------------------------------------------------------------------------
+# Redox: official RedoxFS root + initfs; native init (Redox init) runs /etc/rc.fileos via bash.
+
+def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                        support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """Redox OS 0.9: UEFI ESP (BOOTX64.EFI) + RedoxFS v6 root partition at LBA 4096.
 
-    Redox's bootloader only reads a RedoxFS volume (no ISO9660 root) and its init is a userspace
-    service manager started from the initfs scheme. The support bundle (release scratch-support-v1,
-    redox-support.tar.zst) carries the Redox kernel/bootstrap/bootloader, the runtime daemons our
-    init.d needs (redoxfs, pcid, smolnetd, dnsd, dhcpd, e1000d, AHCI/virtio-blk initfs drivers),
-    the host redoxfs-ar / redox-initfs-ar tools, and the /etc net + pcid config. The builder swaps
-    /bin/init in the initfs for our self-written userland and adds a 90_fileos init.d unit that
-    runs it as starter (DHCP wait + agent).
+    The support bundle carries the Redox kernel/bootstrap/bootloader, the runtime daemons
+    (redoxfs, pcid, smolnetd, dnsd, dhcpd, e1000d/virtio-netd drivers), the initfs, the host
+    redoxfs-ar / redox-initfs-ar tools, and the native Redox userland (ion/bash/coreutils/tar/
+    grep/gzip/find extracted from the official Redox image). No FileOS userland is injected:
+    /etc/rc.fileos is a native bash script that brings up pcid/netstack/DHCP and runs the agent.
     """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
     agent = _need(agent, "redox agent binary")
     if support is None:
         raise SystemExit("fileos_scratch: redox needs --support (redox support bundle)")
@@ -1047,19 +1096,15 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     if tree.exists():
         shutil.rmtree(tree)
     tree.mkdir(parents=True)
-    _fill_with_tree(tree, userland)
-    # Redox init.d units call /usr/bin/fileos-userland; _fill_with_tree only places /bin/fileos-userland.
-    (tree / "usr/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(userland, tree / "usr/bin/fileos-userland")
-    (tree / "usr/bin/fileos-userland").chmod(0o755)
     _copy_support(tree, support / "root")
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
     (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
     for d in ("etc/net", "etc/pcid.d", "usr/lib/init.d", "usr/lib/drivers",
               "usr/local/bin", "bin", "sbin", "usr/sbin", "proc", "tmp", "var/run", "var/log", "root"):
         (tree / d).mkdir(parents=True, exist_ok=True)
     (tree / "etc/os-release").write_text(
-        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (self-hosted userland)"\n'
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (native Redox userland)"\n'
         'VERSION="1.0"\nVERSION_ID=1.0\n')
     (tree / "etc/hostname").write_text("redox\n")
     (tree / "etc/passwd").write_text("root:x:0:0:root:/root:/usr/bin/sh\n")
@@ -1068,9 +1113,21 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
     (tree / "usr/lib/init.d/05_netdev").write_text("pcid /etc/pcid.d/\n")
     (tree / "usr/lib/init.d/10_net").write_text("smolnetd\ndnsd\ndhcpd -b\n")
-    (tree / "usr/lib/init.d/90_fileos").write_text("/usr/bin/fileos-userland init --starter\n")
-    # Redox device nodes are symlinks into the kernel/user schemes; the agent opens /dev/null for
-    # child stdio and /dev/tty, so they must exist in the RedoxFS tree.
+    for f in (tree / "usr/lib/init.d").iterdir():
+        f.chmod(0o644)
+    (tree / "etc/rc.fileos").write_text(
+        "# native Redox userland startup: netstack daemons + agent\n"
+        "export PATH=/bin\n"
+        "/usr/bin/mkdir -p /tmp /var/run /var/log\n"
+        "/usr/bin/pcid /etc/pcid.d/ >/var/log/pcid.log 2>&1 &\n"
+        "/usr/bin/sleep 2\n"
+        "/usr/bin/smolnetd >/var/log/smolnetd.log 2>&1 &\n"
+        "/usr/bin/dnsd >/var/log/dnsd.log 2>&1 &\n"
+        "/usr/bin/dhcpd -b >/var/log/dhcpd.log 2>&1 &\n"
+        "/usr/bin/sleep 3\n"
+        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/agent.log 2>&1 &\n"
+        "while true; do /usr/bin/sleep 3600; done\n")
+    (tree / "etc/rc.fileos").chmod(0o755)
     dev = tree / "dev"
     dev.mkdir(parents=True, exist_ok=True)
     for name, target in [("null", "/scheme/null"), ("zero", "/scheme/zero"),
@@ -1080,8 +1137,21 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         if p.exists() or p.is_symlink():
             p.unlink()
         p.symlink_to(target)
-    for f in (tree / "usr/lib/init.d").iterdir():
-        f.chmod(0o644)
+    # coreutils is Redox's native multi-call binary: link every applet it provides
+    coreutils_applets = (
+        "[ b2sum b3sum base32 base64 basename basenc cat chmod cksum comm cp csplit cut "
+        "date dd df dir dircolors dirname du echo env expand expr factor false fmt fold "
+        "hashsum head join link ln ls md5sum mkdir mktemp more mv nl numfmt od paste pr "
+        "printenv printf ptx pwd readlink realpath rm rmdir seq sha1sum sha224sum "
+        "sha256sum sha3-224sum sha3-256sum sha3-384sum sha3-512sum sha384sum sha3sum "
+        "sha512sum shake128sum shake256sum shred shuf sleep sort split stat sum tac tail "
+        "tee test touch tr true truncate tsort uname unexpand uniq unlink vdir wc yes").split()
+    cu = tree / "usr/bin/coreutils"
+    if cu.is_file():
+        for a in coreutils_applets:
+            q = tree / "usr/bin" / a
+            if not q.exists() and not q.is_symlink():
+                q.symlink_to("coreutils")
     for f in (tree / "usr/bin").iterdir():
         if f.is_file() and not f.is_symlink():
             f.chmod(0o755)
@@ -1089,25 +1159,27 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         if f.is_file():
             f.chmod(0o755)
 
-    # initfs: minimal service-manager image with our userland as /bin/init
+    # initfs: Redox's own init; init.rc runs /etc/rc.fileos with native bash
     initfs_tree = work / "scratch-initfs"
     if initfs_tree.exists():
         shutil.rmtree(initfs_tree)
     shutil.copytree(support / "initfs", initfs_tree, symlinks=True)
-    # Keep Redox's own init as initfs /bin/init: it mounts the RedoxFS root and runs
-    # /usr/lib/init.d/90_fileos, which starts OUR userland as the starter (network + agent).
     _need(initfs_tree / "bin/init", "Redox initfs /bin/init")
+    rc = initfs_tree / "etc/init.rc"
+    lines = [l for l in rc.read_text().splitlines()
+             if not l.startswith("run.d ") and "rc.fileos" not in l]
+    lines.append("export PATH /bin")
+    lines.append("/usr/bin/bash /etc/rc.fileos")
+    rc.write_text("\n".join(lines) + "\n")
     initfs_img = work / "scratch-initfs.img"
-    subprocess.run([str(arinitfs), str(initfs_tree), str(bootstrap), "-o", str(initfs_img)],
+    subprocess.run([str(arinitfs), "--output", str(initfs_img), str(initfs_tree), str(bootstrap)],
                    check=True, capture_output=True)
     (tree / "boot").mkdir(parents=True, exist_ok=True)
     shutil.copy2(initfs_img, tree / "boot/initfs")
     shutil.copy2(kernel_src, tree / "boot/kernel")
     shutil.copy2(bootstrap, tree / "boot/bootstrap")
-    say("redox root tree: %d bytes userland, %d bytes initfs" %
-        (userland.stat().st_size, initfs_img.stat().st_size))
+    say("redox root tree: %d bytes initfs" % initfs_img.stat().st_size)
 
-    # RedoxFS v6 partition image (redoxfs-ar truncates it to the used size)
     part = work / "scratch-redoxfs.img"
     part.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "384M", str(part)], check=True)
@@ -1127,7 +1199,6 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     with open(disk, "r+b") as d, open(part, "rb") as p:
         d.seek(p2s * 512)
         shutil.copyfileobj(p, d)
-    # 1 MiB FAT12 ESP with EFI/BOOT/BOOTX64.EFI (matches the official Redox image layout)
     esp = work / "redox-esp.img"
     esp.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "1M", str(esp)], check=True)
@@ -1139,37 +1210,25 @@ def build_redox_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     with open(disk, "r+b") as d, open(esp, "rb") as e:
         d.seek(2048 * 512)
         d.write(e.read())
-    return _zst(disk, "redox", total_sectors // 2048, "RedoxFS v6 root (300+ MiB)")
+    return _zst(disk, "redox", total_sectors // 2048, "RedoxFS v6 root (native Redox userland)")
 
 
-_HAIKU_APPLETS = ("ls cat cp mv rm mkdir rmdir ln chmod chown chgrp dd df du touch stat readlink "
-                  "realpath basename dirname echo printf test [ true false uname hostname id whoami "
-                  "sleep sync mktemp tee head tail wc cut tr sort uniq find xargs grep sed tar gzip "
-                  "gunzip sha256sum md5sum cksum chroot kill ps free date mknod").split()
+# ---------------------------------------------------------------------------------------------
+# Haiku: BIOS MBR + BFS v2 root; native launch_daemon/net_server + Haiku bash/coreutils.
 
+def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                        support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """Haiku (BIOS): MBR + BFS v2 root (LBA 12288) with native Haiku launch_daemon and tools.
 
-def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                        kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """Haiku (BIOS): MBR + BFS v2 root (starting at LBA 12288) with a minimal /boot/system.
-
-    Haiku's BIOS stage1 is embedded in the first two sectors of the BFS partition (block 0 and
-    the code part of block 1, bytes 676..1024; offset 506 holds the partition start LBA). It
-    resolves system/packages/haiku_loader* on the BFS volume, loads the stage2 loader from that
-    hpkg, which reads system/kernel_x86_64 and the kernel boot add-ons (add-ons/kernel/boot).
-
-    The support bundle (release scratch-support-v1, haiku-support.tar.zst) carries the Haiku
-    boot loader build (stage1.bin), the official MBR boot code, the host-built bfs_shell tool
-    (with libroot_build.so) and a minimal /boot/system runtime tree (kernel, runtime_loader,
-    libroot/libbsd/libnetwork/libgnu/libstdc++/libgcc_s, PCI/ATA/AHCI/virtio storage, the
-    network stack + ipro1000/virtio_net drivers, devfs console/null/zero/random, and the
-    haiku_loader hpkg). The builder places our self-written userland as
-    system/servers/launch_daemon (the kernel's init process) and system/bin/fileos-userland +
-    applet symlinks, the agent as system/bin/easy-hypervisor-agent, then packs the tree into a
-    fresh BFS image with bfs_shell.
+    The support bundle carries the Haiku stage1/MBR, host bfs_shell (with libroot_build.so) and
+    a native /boot/system runtime tree: kernel_x86_64, runtime_loader, libroot/libnetwork/libbe/
+    libbnetapi/libstdc++/libgcc_s, storage/net drivers and add-ons, native servers
+    (launch_daemon/net_server/registrar/debug_server/...), and native Haiku shell/tools
+    (bash, coreutils, sed, grep, gawk, tar, gzip, findutils from the Haiku r1beta5 packages).
+    The agent is started by a launch_daemon system job; no FileOS userland binary is injected.
     """
     work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    userland = _need(pathlib.Path(userland).resolve(), "haiku userland binary")
     agent = _need(pathlib.Path(agent).resolve(), "haiku agent binary")
     if support is None:
         raise SystemExit("fileos_scratch: haiku needs --support (haiku support bundle)")
@@ -1177,9 +1236,7 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     bfs = _need(support / "tools/bfs_shell", "Haiku host bfs_shell tool")
     stage1 = _need(support / "boot/stage1.bin", "Haiku BIOS stage1")
     mbr = _need(support / "boot/mbr.bin", "Haiku MBR boot code")
-    sysroot = _need(support / "root/system", "Haiku /boot/system runtime tree")
-    # --kernel is the kernel_x86_64 built from source (release kernels-v1/haiku-kernel_x86_64);
-    # when omitted the support bundle's own kernel is used.
+    system_src = _need(support / "root/system", "Haiku /boot/system runtime tree")
     built_kernel = pathlib.Path(kernel).resolve() if kernel and pathlib.Path(kernel).exists() else None
 
     tree = work / "scratch-root"
@@ -1190,32 +1247,58 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     if built_kernel is not None:
         shutil.copy2(built_kernel, system / "kernel_x86_64")
         (system / "kernel_x86_64").chmod(0o755)
-    # our userland = the kernel's init process (system/servers/launch_daemon) + applet links
-    (system / "servers").mkdir(parents=True, exist_ok=True)
     (system / "bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(userland, system / "servers/launch_daemon")
-    shutil.copy2(userland, system / "bin/fileos-userland")
-    shutil.copy2(userland, system / "bin/sh")
-    for a in _HAIKU_APPLETS:
-        link = system / "bin" / a
-        if link.exists() or link.is_symlink():
-            link.unlink()
-        link.symlink_to("fileos-userland")
+    (system / "servers").mkdir(parents=True, exist_ok=True)
+    _need(system / "servers/launch_daemon", "Haiku native launch_daemon")
     shutil.copy2(agent, system / "bin/easy-hypervisor-agent")
-    for f in (system / "servers/launch_daemon", system / "bin/fileos-userland",
-              system / "bin/sh", system / "bin/easy-hypervisor-agent"):
-        f.chmod(0o755)
+    (system / "bin/easy-hypervisor-agent").chmod(0o755)
+    # ensure the native shell/tools are present (the support bundle normally carries them)
+    for need_bin in ("sh", "bash", "ls", "cat", "cp", "mv", "rm", "mkdir", "ln", "chmod",
+                     "echo", "printf", "test", "[", "true", "false", "sleep", "hostname",
+                     "uname", "id", "wc", "tr", "cut", "head", "tail", "sort", "uniq", "tee",
+                     "touch", "sed", "grep", "awk", "tar", "gzip", "gunzip", "find", "xargs",
+                     "md5sum", "sync", "ps", "kill", "df", "du", "stat", "readlink", "realpath",
+                     "basename", "dirname", "mktemp", "date", "env"):
+        if not (system / "bin" / need_bin).exists() and not (system / "bin" / need_bin).is_symlink():
+            raise SystemExit("fileos_scratch: haiku support missing native /system/bin/%s" % need_bin)
     (system / "settings/network").mkdir(parents=True, exist_ok=True)
     (system / "settings/network/hostname").write_text("haiku\n")
+    # serialize kernel debug output to COM1 so the e2e console log shows boot progress:
+    # the boot loader reads /boot/home/config/settings/kernel/drivers/kernel
+    kdrivers = tree / "home/config/settings/kernel/drivers"
+    kdrivers.mkdir(parents=True, exist_ok=True)
+    (kdrivers / "kernel").write_text(
+        "serial_debug_output true\nserial_debug_port 0\nserial_debug_speed 115200\n")
+    # merge the support bundle's /boot/home tree into the builder's home tree
+    shutil.copytree(support / "root/home", tree / "home", symlinks=True, dirs_exist_ok=True)
+    # launch_daemon system job: start the agent once the system is up; net_server does DHCP
+    # launch_daemon job syntax: each argument is a separate "launch" value; the
+    # "launch" line is a driver_settings string, not a shell command.
+    launch_dir = system / "settings/launch"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    launch_file = launch_dir / "fileos-agent"
+    launch_file.write_text(
+        "job x-vnd.FileOS-agent {\n"
+        "\tlaunch /system/bin/easy-hypervisor-agent\n"
+        "\tlaunch -connect\n"
+        "\tlaunch 10.0.2.2:47590\n"
+        "\tno_safemode\n"
+        "\tlegacy\n"
+        "}\n")
+    legacy_system = launch_dir / "system"
+    if legacy_system.exists():
+        txt = legacy_system.read_text()
+        if "x-vnd.FileOS-agent" in txt:
+            legacy_system.write_text(txt.split("job x-vnd.FileOS-agent")[0])
+    data_launch = system / "data/launch"
+    if data_launch.exists():
+        (data_launch / "fileos-agent").write_text(launch_file.read_text())
+        if (data_launch / "system").exists():
+            (data_launch / "system").write_text(launch_file.read_text())
 
-    # bfs_shell needs libroot_build.so: provide a private copy next to a rewritten RPATH is not
-    # possible without patchelf, so run it with LD_LIBRARY_PATH pointing at the tools dir.
     p0 = work / "scratch-haiku-bfs.img"
     p0.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "350M", str(p0)], check=True)
-    # libroot_build.so (inside the support bundle) stores host attributes under a fixed
-    # directory; the bundle is patched to use /tmp/haiku-attrs, which must exist and be
-    # writable by whoever runs bfs_shell (the builder may run as an unprivileged user).
+    subprocess.run(["truncate", "-s", "420M", str(p0)], check=True)
     attr_dir = pathlib.Path("/tmp/haiku-attrs")
     attr_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -1225,26 +1308,21 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
     env = dict(os.environ, LD_LIBRARY_PATH=str(support / "tools"))
     subprocess.run([str(bfs), "--initialize", str(p0), "Haiku", "block_size 2048"],
                    check=True, capture_output=True, env=env)
-    cmds = ["cp -r --ignore-attributes :%s /myfs/system" % system,
-            "sync", "quit"]
+    cmds = ["cp -r --ignore-attributes :%s /myfs/system" % system, "sync", "quit"]
     r = subprocess.run([str(bfs), str(p0)], input="\n".join(cmds) + "\n", text=True,
                        capture_output=True, env=env)
     if r.returncode != 0 or "Error:" in r.stdout or "Error:" in r.stderr:
         say("haiku bfs_shell output: %s %s" % (r.stdout[-2000:], r.stderr[-1000:]))
         raise SystemExit("fileos_scratch: haiku bfs_shell failed")
-    home = tree.parent / "scratch-haiku-home"
-    if (support / "root/home").exists():
-        cmds = ["cp -r --ignore-attributes :%s /myfs/home" % (support / "root/home"), "sync", "quit"]
+    if (tree / "home").exists():
+        cmds = ["cp -r --ignore-attributes :%s /myfs/home" % (tree / "home"), "sync", "quit"]
         subprocess.run([str(bfs), str(p0)], input="\n".join(cmds) + "\n", text=True,
                        capture_output=True, env=env)
-
-    # patch stage1 into BFS block 0 + the second half of block 1, with the partition start LBA
     s1 = stage1.read_bytes()
     with open(p0, "r+b") as f:
         f.seek(0); f.write(s1[:512])
         f.seek(676); f.write(s1[676:1024])
         f.seek(506); f.write(struct.pack("<I", 12288))
-    # MBR: official boot code + one active partition (type 0xBeOS = 0xeb) at LBA 12288
     disk = work / "haiku-scratch.raw"
     disk.unlink(missing_ok=True)
     total_sectors = 12288 + p0.stat().st_size // 512
@@ -1257,63 +1335,37 @@ def build_haiku_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathl
         d.write(b"\x55\xaa")
         d.seek(12288 * 512)
         shutil.copyfileobj(open(p0, "rb"), d)
-    return _zst(disk, "haiku", total_sectors // 2048, "BFS v2 root (Haiku)")
+    return _zst(disk, "haiku", total_sectors // 2048, "BFS v2 root (native Haiku userland)")
 
 
-def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                          kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+# ---------------------------------------------------------------------------------------------
+# illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root; native Solaris init.
+
+def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """illumos (OmniOS r151060): GRUB2 standalone ESP + Joliet ISO9660 root (p2, bf01).
 
-    The illumos kernel (unix) is a multiboot2 ELF loaded by GRUB from the ESP together with the
-    gzip'd boot_archive module; rootconf mounts the ISO as hsfs. hsfs_mountroot() passes
-    NORRIP, so the ISO MUST be built with Joliet (-J), not Rock Ridge; genisoimage -J does not
-    store symlinks, so every tree entry is a real file or a hardlink to the multicall binary.
-    The static illumos-launcher is /sbin/init: it opens the devfs console, sets fds 0..2 and
-    execve()s /bin/fileos-userland initd (the dynamic Rust userland would abort before /dev/null
-    exists). Network storage/io kernel modules, 64/32-bit runtime libs, devfsadm, dlmgmtd,
-    ipmgmtd, dhcpagent, ipadm/dladm/ifconfig/route/soconfig and /etc tables come from the
-    illumos support bundle (release scratch-support-v1); only the kernel and the self-written
-    userland/agent are supplied separately.
+    The illumos kernel (unix) is loaded by GRUB with the gzip'd boot_archive; rootconf mounts
+    the ISO as hsfs (Joliet only; hsfs ignores Rock Ridge). The root contains the native
+    OmniOS userland from the support bundle: /sbin/init (Solaris init), ksh93/bash, OI
+    coreutils, ipadm/dladm/dlmgmtd/dhcpagent/ifconfig/route/soconfig, devfsadm and SMF
+    (svc.startd/svc.configd). /etc/inittab runs a native-sh /etc/rc.fileos which overlays the
+    writable paths with tmpfs, runs devfsadm, brings up the datalink/IP stack and starts the
+    agent. No self-written userland or launcher is injected.
     """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    userland = _need(userland, "userland binary")
     agent = _need(agent, "illumos agent binary")
     kernel = _need(kernel, "illumos unix kernel")
     if support is None:
         raise SystemExit("fileos_scratch: illumos needs --support (illumos support bundle)")
     support = pathlib.Path(support)
-    here = pathlib.Path(__file__).resolve().parent
-    launcher = _need(here / "illumos-launcher", "illumos static launcher")
-
     tree = work / "scratch-root"
     if tree.exists():
         shutil.rmtree(tree)
     tree.mkdir(parents=True)
-    _fill_with_tree(tree, userland)
-    # Junctions on Joliet: replace symlinks with hardlinks to the multicall binary.
-    for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
-        (tree / d).mkdir(parents=True, exist_ok=True)
-    binp = tree / "bin/fileos-userland"
-    for a in list((tree / "bin").iterdir()) + list((tree / "usr/bin").iterdir()):
-        if a == binp:
-            continue
-        if a.is_symlink():
-            a.unlink()
-            os.link(binp, a)
-    for link in ("bin/init", "bin/sh", "bin/userland"):
-        p = tree / link
-        if p.exists() or p.is_symlink():
-            p.unlink()
-        os.link(binp, p)
-    p = tree / "sbin/init"
-    if p.exists() or p.is_symlink():
-        p.unlink()
-    shutil.copy2(launcher, p)
-    p.chmod(0o755)
-
     _copy_support(tree, support)
-    # replace symlinks copied from support with their real files (ISO/Joliet has no symlinks)
+    # Joliet has no symlinks: replace symlinks with real files where the target exists
     for src in sorted(support.rglob("*")):
         if src.is_symlink():
             real = src.resolve()
@@ -1324,13 +1376,14 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
                 shutil.copy2(real, dst)
             elif dst.is_symlink():
                 dst.unlink()
-
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
     (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
-    for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "etc/ipadm", "etc/dladm", "etc/dhcp",
-              "etc/dev", "etc/devices", "dev", "devices", "proc", "tmp", "var/run", "var/log",
-              "root", "mnt", "system/contract", "system/object", "system/boot", "etc/mnttab",
-              "etc/dfs/sharetab", "usr/kernel", "etc/sock2path.d"):
+    for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "etc/ipadm", "etc/dladm",
+              "etc/dhcp", "etc/dev", "etc/devices", "dev", "devices", "proc", "tmp",
+              "var/run", "var/log", "root", "mnt", "system/contract", "system/object",
+              "system/boot", "system/volatile", "etc/mnttab", "etc/dfs/sharetab",
+              "usr/kernel", "etc/sock2path.d", "dev/net", "dev/dsk", "dev/rdsk"):
         (tree / d).mkdir(parents=True, exist_ok=True)
     rel = tree / "platform/i86pc/kernel/amd64/unix"
     rel.parent.mkdir(parents=True, exist_ok=True)
@@ -1338,39 +1391,143 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     (tree / "etc/hostname").write_text("FileOS\n")
     (tree / "etc/hosts").write_text("127.0.0.1 localhost\n")
     (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
-    (tree / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n"
-                                     "nobody:*:65534:65534:nobody:/:/nonexistent\n")
-    (tree / "etc/group").write_text("root:*:0:\nsys:*:3:\nbin:*:2:\nnobody:*:65534:\n")
-    (tree / "etc/netconfig").write_text(
-        "udp tpi_cots_ord v inet udp /dev/udp - -\n"
-        "tcp tpi_cots_ord v inet tcp /dev/tcp - -\n"
-        "ticlts tpi_cots v loopback - /dev/ticlts udp -\n"
-        "ticots tpi_cots v loopback - /dev/ticots udp -\n"
-        "ticotsord tpi_cots_ord v loopback - /dev/ticotsord udp -\n")
     (tree / "etc/system").write_text(
-        "forceload: drv/vioif\nforceload: drv/dld\nforceload: misc/mac\nforceload: misc/dls\n"
-        "forceload: misc/mac_ether\nforceload: misc/virtio\nforceload: misc/neti\n"
         "set zfs:zpool_cachefile = \"none\"\nset zfs:zfs_arc_max = 0x4000000\n")
     (tree / "etc/os-release").write_text(
-        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (scratch iso)"\n')
-    say("illumos iso9660 tree: %d applets" % len(list((tree / "bin").iterdir())))
-    _prune_libraries(tree, _IL_SOL_TOOLS)
-    # Full kernel module set: keep every module tree in the root.
+        'NAME="FileOS"\nID=fileos\nPRETTY_NAME="FileOS 1.0 (native illumos userland)"\n')
+    # native /etc/inittab: soconfig + our rc.fileos as sysinit
+    (tree / "etc/inittab").write_text(
+        "sp::sysinit:/sbin/soconfig -d /etc/sock2path.d\n"
+        "fs::sysinit:/etc/rc.fileos\n")
+    # The Solaris init's boot_init() runs the "smf" inittab line via /bin/sh; make sure
+    # /bin/sh exists as a real native ksh93 (Joliet has no symlinks).
+    (tree / "bin").mkdir(parents=True, exist_ok=True)
+    if not (tree / "bin/sh").exists() or (tree / "bin/sh").is_symlink():
+        if (tree / "bin/sh").is_symlink():
+            (tree / "bin/sh").unlink()
+        shutil.copy2(tree / "usr/bin/ksh93", tree / "bin/sh")
+        (tree / "bin/sh").chmod(0o755)
+    (tree / "etc/rc.fileos").write_text(
+        "#!/sbin/sh\n"
+        "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin\n"
+        "export PATH\n"
+        "CON=/devices/pseudo/cn@0:console\n"
+        "exec >$CON 2>&1\n"
+        "echo FILEOS_RC_START\n"
+        "for d in /tmp /var /root /etc/dladm /etc/dhcp /etc/ipadm /etc/dev; do\n"
+        "  mount -F tmpfs swap $d\n"
+        "  chmod 777 $d\n"
+        "done\n"
+        "mkdir -p /var/run /var/log /var/tmp\n"
+        ": > /etc/dladm/datalink.conf; chmod 644 /etc/dladm/datalink.conf\n"
+        "cp /etc.ro/dhcp/* /etc/dhcp/; chmod 644 /etc/dhcp/*\n"
+        "cp /etc.ro/dev/.devlink_db /etc/dev/.devlink_db; chmod 644 /etc/dev/.devlink_db\n"
+        ": > /etc/ipadm/ipadm.conf; chmod 644 /etc/ipadm/ipadm.conf\n"
+        "mount -F tmpfs -O swap /dev\n"
+        "chmod 777 /dev\n"
+        "mkdir -p /dev/net /dev/ipnet /dev/dsk /dev/rdsk\n"
+        "ln -s /devices/pseudo/cn@0:console /dev/console\n"
+        "ln -s /devices/pseudo/cn@0:syscon /dev/syscon\n"
+        "ln -s /devices/pseudo/log@0:msglog /dev/msglog\n"
+        "ln -s /devices/pseudo/mm@0:null /dev/null\n"
+        "ln -s /devices/pseudo/mm@0:zero /dev/zero\n"
+        "ln -s /devices/pseudo/random@0:random /dev/random\n"
+        "ln -s /devices/pseudo/random@0:urandom /dev/urandom\n"
+        "ln -s /devices/pseudo/sy@0:tty /dev/tty\n"
+        "ln -s /devices/pseudo/dld@0:ctl /dev/dld\n"
+        "ln -s /devices/pseudo/kstat@0:kstat /dev/kstat\n"
+        "ln -s /devices/pseudo/clone@0:clone /dev/clone\n"
+        "ln -s /devices/pseudo/ip@0:ip /dev/ip\n"
+        "ln -s /devices/pseudo/ip6@0:ip6 /dev/ip6\n"
+        "ln -s /devices/pseudo/udp@0:udp /dev/udp\n"
+        "ln -s /devices/pseudo/udp6@0:udp6 /dev/udp6\n"
+        "ln -s /devices/pseudo/tcp@0:tcp /dev/tcp\n"
+        "ln -s /devices/pseudo/tcp6@0:tcp6 /dev/tcp6\n"
+        "ln -s /devices/pseudo/arp@0:arp /dev/arp\n"
+        "ln -s /devices/pseudo/icmp@0:icmp /dev/rawip\n"
+        "ln -s /devices/pseudo/icmp6@0:icmp6 /dev/rawip6\n"
+        "ln -s /devices/pseudo/tl@0:ticlts /dev/ticlts\n"
+        "ln -s /devices/pseudo/tl@0:ticots /dev/ticots\n"
+        "ln -s /devices/pseudo/tl@0:ticotsord /dev/ticotsord\n"
+        "ln -s /devices/pseudo/rts@0:rts /dev/rts\n"
+        "ln -s /devices/pseudo/sysmsg@0:sysmsg /dev/sysmsg\n"
+        "ln -s /devices/pseudo/log@0:conslog /dev/conslog\n"
+        "ln -s /devices/pseudo/keysock@0:keysock /dev/keysock\n"
+        "ln -s /devices/pseudo/spdsock@0:spdsock /dev/spdsock\n"
+        "ln -s /devices/pseudo/ipnet@0:lo0 /dev/ipnet/lo0\n"
+        "ln -s /devices/pseudo/clone@0:vioif /dev/vioif\n"
+        "ln -s /devices/pseudo/clone@0:e1000g /dev/e1000g\n"
+        "ln -s /devices/pseudo/clone@0:virtio /dev/virtio\n"
+        "mount -F tmpfs swap /etc/svc\n"
+        "cp -r /etc.ro/svc/. /etc/svc/\n"
+        "rm -f /etc/svc/volatile/ipadm/aobjmap.conf /etc/svc/volatile/dladm/*.cache\n"
+        "chmod 600 /etc/svc/repository.db /etc/svc/volatile/svc_nonpersist.db\n"
+        "chmod 777 /etc/svc/volatile /etc/svc/volatile/dladm /etc/svc/volatile/ipadm /etc/svc/volatile/nwam 2>/dev/null\n"
+        "echo FILEOS_RC_TMPFS\n"
+        "/lib/svc/bin/svc.configd -r /etc/svc/repository.db >/tmp/svc.configd.log 2>&1 &\n"
+        "sleep 2\n"
+        "SMF_FMRI=svc:/network/datalink-management:default /sbin/dlmgmtd -d >/tmp/dlmgmtd.log 2>&1 &\n"
+        "sleep 2\n"
+        "SMF_FMRI=svc:/network/ip-interface-management:default /lib/inet/ipmgmtd </dev/null >/tmp/ipmgmtd.log 2>&1\n"
+        "sleep 2\n"
+        "ifconfig lo0 plumb\n"
+        "ifconfig lo0 127.0.0.1 up\n"
+        "echo FILEOS_RC_DAEMONS\n"
+        "/usr/sbin/devfsadm -i vioif\n"
+        "sleep 2\n"
+        "DEV=\n"
+        "IF=\n"
+        "for p in /devices/pci@0,0/*:vioif0 /devices/pci@0,0/*/*:vioif0 /devices/pci@0,0/*:e1000g0 /devices/pci@0,0/*/*:e1000g0; do\n"
+        "  if [ -e \"$p\" ]; then DEV=$p; IF=${p##*:}; break; fi\n"
+        "done\n"
+        "if [ -n \"$DEV\" ]; then\n"
+        "  MM=$(ls -l \"$DEV\" | awk '{print $5, $6}')\n"
+        "  MAJ=${MM%%,*}; MIN=${MM##*, }\n"
+        "  /usr/bin/mknod /dev/net/$IF c $MAJ $MIN 2>/dev/null || true\n"
+        "  chmod 666 /dev/net/$IF 2>/dev/null || true\n"
+        "  ln -s $DEV /dev/$IF 2>/dev/null || true\n"
+        "  /usr/bin/mknod /dev/ipnet/$IF c 107 3 2>/dev/null || true\n"
+        "  chmod 666 /dev/ipnet/$IF 2>/dev/null || true\n"
+        "fi\n"
+        "if [ -z \"$IF\" ]; then IF=vioif0; fi\n"
+        "exec 3<>/dev/vioif 2>/dev/null || true\n"
+        "sleep 2\n"
+        "ifconfig $IF plumb >/tmp/net.log 2>&1\n"
+        "ipadm create-if -t $IF >>/tmp/net.log 2>&1\n"
+        "ipadm create-addr -t -T dhcp -w 15 $IF/v4 >>/tmp/net.log 2>&1 || "
+        "ipadm create-addr -t -T static -a 10.0.2.15/24 $IF/v4 >>/tmp/net.log 2>&1\n"
+        "route add default 10.0.2.2 >>/tmp/net.log 2>&1\n"
+        "echo FILEOS_RC_NET\n"
+        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &\n"
+        "echo FILEOS_RC_AGENT\n"
+        "while true; do sleep 3600; done\n")
+    (tree / "etc/rc.fileos").chmod(0o755)
+    # Joliet cannot store device nodes/symlinks: native /sbin/init opens /dev/console
+    # before any script runs. Provide plain files there so init can open its fds; rc.fileos
+    # then mounts a tmpfs on /dev and lets devfsadm create the real nodes.
+    devdir = tree / "dev"
+    devdir.mkdir(parents=True, exist_ok=True)
+    for n in ("console", "syscon", "msglog", "null", "zero", "random", "urandom", "tty", "dld"):
+        q = devdir / n
+        if q.is_symlink() or q.exists():
+            if q.is_symlink():
+                q.unlink()
+            elif q.is_dir():
+                continue
+        if not q.exists():
+            q.write_text("")
+    # keep an /etc.ro copy for the tmpfs overlays (Joliet root is read-only)
+    if (tree / "etc.ro").exists():
+        shutil.rmtree(tree / "etc.ro")
+    shutil.copytree(tree / "etc", tree / "etc.ro", symlinks=False)
+    say("illumos iso9660 tree")
     _optimize_illumos_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
     _optimize_tree(tree)
-
-    # hsfs_mountroot() ignores Rock Ridge (NORRIP): the ISO must be Joliet, without -R.
-    # genisoimage's Joliet mangles ':' in names to '_' (e.g. user_attr.d/system:core-os ->
-    # system_core-os), which breaks Solaris/illumos security attribute lookups (chkauthattr()
-    # then reports "Insufficient user authorizations"). -relaxed-filenames keeps the ':' so the
-    # Joliet names match what libsecdb expects.
     iso = work / "scratch-root.iso"
     iso.unlink(missing_ok=True)
     subprocess.run(["genisoimage", "-quiet", "-J", "-relaxed-filenames", "-V", "FILEOS_ROOT",
                     "-o", str(iso), str(tree)], check=True)
     say("iso9660 root: %d bytes" % iso.stat().st_size)
-
-    ESP_MIB = 64
     root_mib = max(ROOT_MIB, (iso.stat().st_size + 1048575) // 1048576 + 4)
     disk_mib = ESP_MIB + root_mib + 4
     total = disk_mib * 1024 * 1024 // 512
@@ -1388,12 +1545,11 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     with open(disk, "r+b") as d:
         d.seek(p2s * 512)
         d.write(iso.read_bytes())
-
     esp = _new_esp(work, "illumos-esp.img")
     cfg = work / "illumos-grub.cfg"
     cfg.write_text(
         "set timeout=0\nset default=0\n"
-        'menuentry "FileOS 1.0 (scratch ISO9660 root)" {\n'
+        'menuentry "FileOS 1.0 (native illumos userland)" {\n'
         "  search --no-floppy --file --set=root /platform/i86pc/kernel/amd64/unix\n"
         "  set kern=/platform/i86pc/kernel/amd64/unix\n"
         "  multiboot2 $kern $kern -B console=ttya -B os_console=ttya -B fstype=hsfs\n"
@@ -1411,8 +1567,11 @@ def build_illumos_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pat
     mmd("::/EFI", "::/EFI/BOOT")
     mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
     _put_esp(disk, p1s, esp)
-    return _zst(disk, "illumos", disk_mib, "ISO9660 (Joliet, hsfs)")
+    return _zst(disk, "illumos", disk_mib, "ISO9660 (Joliet, hsfs, native illumos userland)")
 
+
+# ---------------------------------------------------------------------------------------------
+# Darwin (PureDarwin minimal): all-native userland; only a LaunchDaemon wrapper starts the agent.
 
 _DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1422,9 +1581,9 @@ _DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 \t<string>org.fileos.starter</string>
 \t<key>ProgramArguments</key>
 \t<array>
-\t\t<string>/usr/local/bin/fileos-userland</string>
-\t\t<string>init</string>
-\t\t<string>--starter</string>
+\t\t<string>/bin/sh</string>
+\t\t<string>-c</string>
+\t\t<string>for i in $(seq 1 120); do ip=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null); [ -n "$ip" ] &amp;&amp; echo "en0=$ip" &gt;/dev/console &amp;&amp; break; sleep 1; done; echo "nameserver 10.0.2.3" &gt; /etc/resolv.conf; /usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 &gt;/dev/console 2&gt;&amp;1 &amp; wait</string>
 \t</array>
 \t<key>RunAtLoad</key>
 \t<true/>
@@ -1444,24 +1603,17 @@ _DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-                         kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
-    """FileOS Darwin: based on the PureDarwin x86_64 minimal image.
+def build_darwin_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+                         support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
+    """FileOS Darwin: PureDarwin x86_64 minimal image (all-native userland).
 
-    PureDarwin (PureDarwin/PureDarwin, MPL-2.0 OR BSD-2-Clause) is an open-source Darwin
-    distribution with XNU, launchd, libSystem and a small userland. Its minimal x86_64 image is a
-    GPT disk: a FAT ESP carrying xnu-loader + the XNU kernel, and an ext4 root with launchd.
-    We keep the kernel and bootloader unchanged and inject our self-written multicall userland
-    (compiled for x86_64-apple-darwin), the Rust easy-hypervisor-agent, and a launchd
-    LaunchDaemon (org.fileos.starter.plist) that runs `fileos-userland init --starter`
-    (waits for configd's DHCP address on en0, starts the agent, stays alive).
-
-    ``kernel`` is the PureDarwin minimal image (raw .img or .img.zst). Root is injected with
-    debugfs; no PureDarwin build toolchain (Nix) is needed.
+    PureDarwin (PureDarwin/PureDarwin, MPL-2.0 OR BSD-2-Clause) already ships XNU, launchd,
+    libSystem, zsh, toybox, configd and ipconfig. The builder only injects the Rust agent and a
+    LaunchDaemon (org.fileos.starter.plist) that waits for configd's DHCP address on en0 via
+    native `ipconfig`, then starts the agent. No FileOS userland binary is added.
     """
     work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    userland = _need(pathlib.Path(userland).resolve(), "darwin userland binary")
     agent = _need(pathlib.Path(agent).resolve(), "darwin agent binary")
     src = pathlib.Path(kernel).resolve() if kernel else None
     if src is None or not src.exists():
@@ -1474,14 +1626,12 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
         subprocess.run(["zstd", "-q", "-d", "-f", str(src), "-o", str(disk)], check=True)
     else:
         shutil.copy2(src, disk)
-    # locate the ext4 root partition (GPT partition 2)
     r = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True)
     info = (r.stdout or "") + "\n" + (r.stderr or "")
     import re as _re
     m1 = _re.search(r"First sector:\s*(\d+)", info)
     m2 = _re.search(r"Last sector:\s*(\d+)", info)
     if not m1 or not m2:
-        # fall back to the GPT header's partition entry (type 0FC63DAF = Linux/Darwin ext4)
         with open(disk, "rb") as f:
             f.seek(512)
             hdr = f.read(92)
@@ -1504,7 +1654,6 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     with open(disk, "rb") as f:
         f.seek(first * 512)
         root.write_bytes(f.read((last - first + 1) * 512))
-    # our binaries + dirs (debugfs writes into the ext4 image without mounting it)
     def dbg(*cmd: str) -> None:
         subprocess.run(["debugfs", "-w", "-R", " ".join(cmd), str(root)],
                        check=False, capture_output=True)
@@ -1513,9 +1662,6 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     for p in ("/usr/local/bin/fileos-userland", "/usr/local/bin/easy-hypervisor-agent",
               "/System/Library/LaunchDaemons/org.fileos.starter.plist", "/etc/hostname"):
         dbg("rm", p)
-    subprocess.run(["debugfs", "-w", "-R",
-                    "write %s /usr/local/bin/fileos-userland" % userland, str(root)],
-                   check=True, capture_output=True)
     subprocess.run(["debugfs", "-w", "-R",
                     "write %s /usr/local/bin/easy-hypervisor-agent" % agent, str(root)],
                    check=True, capture_output=True)
@@ -1528,19 +1674,17 @@ def build_darwin_scratch(work: pathlib.Path, userland: pathlib.Path, agent: path
     hostname.write_text("darwin\n")
     subprocess.run(["debugfs", "-w", "-R", "write %s /etc/hostname" % hostname, str(root)],
                    check=True, capture_output=True)
-    for p, mode in (("/usr/local/bin/fileos-userland", "0100755"),
-                    ("/usr/local/bin/easy-hypervisor-agent", "0100755"),
+    for p, mode in (("/usr/local/bin/easy-hypervisor-agent", "0100755"),
                     ("/System/Library/LaunchDaemons/org.fileos.starter.plist", "0100644"),
                     ("/etc/hostname", "0100644")):
         subprocess.run(["debugfs", "-w", "-R", "set_inode_field %s mode %s" % (p, mode), str(root)],
                        check=False, capture_output=True)
-    # write the root partition back
     with open(disk, "r+b") as f:
         f.seek(first * 512)
         f.write(root.read_bytes())
     total_sectors = disk.stat().st_size // 512
     return _zst(disk, "darwin", total_sectors // 2048,
-                "PureDarwin ext4 root + FAT ESP (Darwin %s)" % src.name)
+                "PureDarwin ext4 root + FAT ESP (Darwin %s, native userland)" % src.name)
 
 
 BUILDERS = {
@@ -1556,14 +1700,12 @@ BUILDERS = {
 }
 
 
-def build_one(osname: str, work: pathlib.Path, userland: pathlib.Path, agent: pathlib.Path,
-              kernel: pathlib.Path, support: pathlib.Path | None = None) -> pathlib.Path:
+def build_one(osname: str, work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
+              support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     fn = BUILDERS.get(osname)
     if fn is None:
         raise SystemExit("fileos_scratch: no from-empty-disk builder for %s yet" % osname)
-    if osname == "linux":
-        return fn(work, userland, agent, kernel)
-    return fn(work, userland, agent, kernel, support)
+    return fn(work, agent, kernel, support, userland)
 
 
 if __name__ == "__main__":
@@ -1571,12 +1713,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(prog="fileos_scratch.py")
     ap.add_argument("os")
     ap.add_argument("--work", required=True)
-    ap.add_argument("--userland", required=True)
+    ap.add_argument("--userland", default=None,
+                    help="ignored; kept for backwards compatibility with old invocations")
     ap.add_argument("--agent", required=True)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--support", default=None,
-                    help="root-relative support bundle dir (OS libs + boot loader)")
+                    help="root-relative support bundle dir (OS libs + native userland + boot loader)")
     a = ap.parse_args()
-    print(build_one(a.os, pathlib.Path(a.work), pathlib.Path(a.userland),
-                    pathlib.Path(a.agent), pathlib.Path(a.kernel),
-                    pathlib.Path(a.support) if a.support else None))
+    print(build_one(a.os, pathlib.Path(a.work), pathlib.Path(a.agent),
+                    pathlib.Path(a.kernel),
+                    pathlib.Path(a.support) if a.support else None,
+                    pathlib.Path(a.userland) if a.userland else None))
