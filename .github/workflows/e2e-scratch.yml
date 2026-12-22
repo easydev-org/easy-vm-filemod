@@ -266,17 +266,14 @@ jobs:
                   qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
                   time.sleep(8)
                   deadline = time.time() + 240
-                  sent = 0
                   while time.time() < deadline:
                       if srv.conn is not None and srv.healthz():
                           break
-                      if sent < 40:
-                          try:
-                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
-                              qf.flush()
-                          except Exception:
-                              pass
-                          sent += 1
+                      try:
+                          qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
+                          qf.flush()
+                      except Exception:
+                          pass
                       time.sleep(1)
                   else:
                       raise SystemExit("redox agent never answered on :47590")
@@ -330,17 +327,14 @@ jobs:
                   q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
                   qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
                   deadline = time.time() + 240
-                  sent = 0
                   while time.time() < deadline:
                       if srv.conn is not None and srv.healthz():
                           break
-                      if sent < 30:
-                          try:
-                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
-                              qf.flush()
-                          except Exception:
-                              pass
-                          sent += 1
+                      try:
+                          qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
+                          qf.flush()
+                      except Exception:
+                          pass
                       time.sleep(1)
                   else:
                       raise SystemExit("agent never answered on :47590 (haiku)")
