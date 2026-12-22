@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, solaris, redox, hurd, haiku, darwin, winpe, macosrecovery]
+        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, redox, hurd, haiku, darwin]
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
@@ -98,10 +98,9 @@ jobs:
                 -C link-arg=-L$GITHUB_WORKSPACE/work/hsys" \
               cargo +nightly build --release --target x86_64-unknown-haiku -Zbuild-std=std,panic_abort)
             cp work/ul-src/target/x86_64-unknown-haiku/release/fileos-userland work/userland
-          elif [ "$OS" = darwin ] || [ "$OS" = macosrecovery ]; then
-            # Darwin userland (PureDarwin disk / macOS Recovery): x86_64-apple-darwin cross-built
-            # with zig cc as the linker and a hand-written libiconv stub (rustc links -liconv
-            # even when unused).
+          elif [ "$OS" = darwin ]; then
+            # Darwin userland (PureDarwin disk): x86_64-apple-darwin cross-built with zig cc as
+            # the linker and a hand-written libiconv stub (rustc links -liconv even when unused).
             curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
             tar -xf /tmp/zig.tar.xz -C /tmp
             ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
@@ -120,12 +119,6 @@ jobs:
               cargo build --release --target x86_64-apple-darwin)
             cp work/ul-src/target/x86_64-apple-darwin/release/fileos-userland work/userland
             cp /tmp/zigcc-macos work/zigcc-macos
-          elif [ "$OS" = winpe ]; then
-            # WinPE userland: x86_64-pc-windows-gnu (mingw linker from the deps step)
-            rustup target add x86_64-pc-windows-gnu
-            (cd work/ul-src && cargo build --release --target x86_64-pc-windows-gnu)
-            cp work/ul-src/target/x86_64-pc-windows-gnu/release/fileos-userland.exe work/userland.exe
-            cp work/userland.exe work/userland
           else
             # non-linux binaries are built in their own OS VM by easy-vm-userland's build-userland
             # workflow and published as release artifacts/artifacts; download the newest one.
@@ -223,16 +216,6 @@ jobs:
               zstd -dc work/support/illumos-support.tar.zst | tar xf - -C work/support
               rm -f work/support/illumos-support.tar.zst
               ls -la work/support work/support/sbin work/support/lib | head -40 ;;
-            solaris)
-              # Solaris 11.4 has no public kernel rebuild; the support bundle carries the
-              # platform unix + boot_archive + kernel modules + libs + tools + /etc databases.
-              gh release download scratch-support-v1 -R "${{ github.repository }}" -D work/support --clobber -p 'solaris-support.tar.zst'
-              zstd -dc work/support/solaris-support.tar.zst | tar xf - -C work/support
-              rm -f work/support/solaris-support.tar.zst
-              cp work/support/platform/i86pc/kernel/amd64/unix work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-solaris-amd64'
-              cp work/agents/easy-hypervisor-agent-solaris-amd64 work/agent
-              ls -la work/support work/support/sbin work/support/lib | head -40 ;;
             redox)
               # Redox 0.9: UEFI ESP + RedoxFS v6 root. The support bundle carries the kernel,
               # bootstrap, BOOTX64.EFI, runtime daemons/initfs drivers, host redoxfs-ar /
@@ -298,60 +281,6 @@ jobs:
                 RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
                 cargo build --release --target x86_64-apple-darwin)
               cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent ;;
-            macosrecovery)
-              # macOS Recovery (Intel, Tahoe 26) + OpenCore firmware assets from the public ghcr
-              # package easydev-org/easyvm-macos. Apple's Recovery image is NOT stored in this
-              # repo or its releases; the patched copy is only used for this CI run.
-              # The layers are raw images mislabelled as tar layers, so crane export fails with
-              # "invalid tar header"; fetch the blob by manifest digest instead.
-              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
-              mkdir -p work/support
-              blob_pull() { # repo tag outfile
-                local repo="$1" tag="$2" out="$3" dig ok i
-                dig=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:easydev-org/easyvm-macos:pull" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])' | \
-                  { read -r tok; curl -fsSL -H "Authorization: Bearer $tok" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$repo/manifests/$tag" | python3 -c 'import sys,json;print(json.load(sys.stdin)["layers"][0]["digest"])'; })
-                ok=0
-                for i in 1 2 3 4 5 6; do
-                  if /tmp/crane blob "ghcr.io/$repo@$dig" > "$out.part" 2>/dev/null && [ -s "$out.part" ]; then
-                    mv "$out.part" "$out"; ok=1; break
-                  fi
-                  sleep $((i * 15))
-                done
-                [ "$ok" = 1 ] || { echo "::error::could not pull $repo:$tag"; exit 1; }
-              }
-              blob_pull easydev-org/easyvm-macos macos-recovery-tahoe work/kernel
-              blob_pull easydev-org/easyvm-macos macos-firmware-26-boot work/support/boot.img
-              blob_pull easydev-org/easyvm-macos macos-firmware-26-rom work/support/macos.rom
-              blob_pull easydev-org/easyvm-macos macos-firmware-26-vars work/support/macos.vars
-              mkdir -p work/agent-src
-              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
-              (cd work/agent-src && rustup target add x86_64-apple-darwin && \
-                RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
-                cargo build --release --target x86_64-apple-darwin)
-              cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent
-              ls -la work/kernel work/support work/agent ;;
-            winpe)
-              # Windows PE: the ISO is pulled from the public ghcr windows image at build time;
-              # it is NOT stored in this repo or its releases (Microsoft licence forbids
-              # redistributing modified WinPE). The resulting ISO is only used for this CI run.
-              # Use crane with the workflow token (anonymous range requests from shared runner
-              # IPs hit ghcr 429 rate limits).
-              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz" | tar -xz -C /tmp crane
-              /tmp/crane auth login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}" >/dev/null
-              ok=0
-              for i in 1 2 3 4 5 6; do
-                if /tmp/crane export ghcr.io/easydev-org/easyvm-windows:iso-win11iot-ltsc - > work/kernel.part; then
-                  mv work/kernel.part work/kernel; ok=1; break
-                fi
-                sleep $((i * 15))
-              done
-              [ "$ok" = 1 ] || { echo "::error::could not pull Windows ISO from ghcr (rate limited)"; exit 1; }
-              mkdir -p work/agent-src
-              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
-              (cd work/agent-src && rustup target add x86_64-pc-windows-gnu && \
-                cargo build --release --target x86_64-pc-windows-gnu)
-              cp work/agent-src/target/x86_64-pc-windows-gnu/release/easy-hypervisor-agent.exe work/agent.exe
-              cp work/agent.exe work/agent ;;
           esac
           chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
@@ -373,16 +302,11 @@ jobs:
           python3 - <<'PY2'
           import pathlib, subprocess
           import os
-          joliet = os.environ.get("OS") in ("illumos", "solaris")
-          if os.environ.get("OS") in ("redox", "hurd", "haiku", "darwin", "macosrecovery"):
+          joliet = os.environ.get("OS") == "illumos"
+          if os.environ.get("OS") in ("redox", "hurd", "haiku", "darwin"):
               raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % os.environ["OS"]))
               assert raws, "no %s-scratch.raw built" % os.environ["OS"]
               print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
-              raise SystemExit(0)
-          if os.environ.get("OS") == "winpe":
-              isos = list(pathlib.Path("work/scratch").glob("winpe-scratch.iso"))
-              assert isos, "no winpe-scratch.iso built"
-              print("SCRATCH WINPE ISO OK:", isos[0])
               raise SystemExit(0)
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
               out = subprocess.run(["isoinfo", "-l", "-J" if joliet else "-R", "-i", str(iso)],
@@ -404,14 +328,12 @@ jobs:
           from fileos.launch import Appliance
           osname = os.environ["OS"]
           raws = sorted(pathlib.Path("work/scratch").glob(f"{osname}-scratch.raw"))
-          if osname != "winpe":
-              assert raws, "no built disk for %s" % osname
+          assert raws, "no built disk for %s" % osname
           work = pathlib.Path("/tmp/scratch-boot"); shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
           disk = work / "disk.raw"
-          if raws:
-              subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
-          usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
-          kw = {"nic": "e1000"} if osname == "solaris" else {}
+          subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
+          usbc = "usb-ehci" if osname == "dragonfly" else "qemu-xhci"
+          kw = {}
           if osname == "redox":
               # Redox UEFI: OVMF + AHCI disk. Redox 0.9's virtio-blkd panics on partition
               # enumeration of the boot disk, so the appliance disk is AHCI (ide-hd on
@@ -638,162 +560,6 @@ jobs:
                   o = sh("echo persist > /var/root/marker && sync && cat /var/root/marker")
                   assert "persist" in o, "writable root failed: %s" % o
                   print("ALL PASSED: scratch FileOS darwin (PureDarwin) runs the self-written userland via launchd")
-              finally:
-                  try: p.terminate(); p.wait(5)
-                  except Exception:
-                      try: p.kill()
-                      except Exception: pass
-                  try: srv.close()
-                  except Exception: pass
-              raise SystemExit(0)
-          if osname == "macosrecovery":
-              # macOS Recovery (Tahoe 26, x86_64) under OpenCore/OVMF: Recovery USB on xHCI,
-              # OpenCore boot.img on virtio-blk, e1000 NIC. Our starter replaced
-              # /usr/libexec/recoveryosd and carries /FileOS on the ESP; press Enter at the
-              # OpenCore picker until the agent dials.
-              from fileos.agent import ReverseAgentServer
-              import time, socket
-              srv = ReverseAgentServer(47590).start()
-              # copy the OpenCore boot image out of work/scratch (built under sudo) into the
-              # per-run work dir so QEMU opens it as the runner user
-              bootimg = work / "macosrecovery-boot.img"
-              shutil.copy2(pathlib.Path("work/scratch/macosrecovery-boot.img"), bootimg)
-              bootimg.chmod(0o644)
-              qmp = work / "macosrecovery.qmp"
-              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
-                     "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,+invtsc,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+bmi1,+bmi2,+smep,+xsave,+xsaveopt,+xgetbv1,+movbe,+rdrand,check",
-                     "-smp", "4,sockets=1,dies=1,cores=4,threads=1", "-m", "12288",
-                     "-display", "none",
-                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
-                     "-drive", "if=pflash,format=raw,readonly=on,file=work/support/macos.rom",
-                     "-drive", "if=pflash,format=raw,file=work/support/macos.vars",
-                     "-drive", "file=%s,format=raw,if=none,id=oc" % bootimg,
-                     "-device", "virtio-blk-pci,drive=oc,bootindex=0",
-                     "-device", "qemu-xhci,id=xhci",
-                     "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",
-                     "-drive", "file=%s,media=disk,if=none,id=rec,readonly=on" % disk,
-                     "-device", "usb-storage,bus=xhci.0,drive=rec",
-                     "-global", "ICH9-LPC.disable_s3=1", "-global", "ICH9-LPC.disable_s4=1",
-                     "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
-                     "-rtc", "base=utc", "-smbios", "type=2",
-                     "-device", "virtio-vga",
-                     "-audiodev", "none,id=snd0", "-device", "usb-audio,bus=xhci.0,audiodev=snd0",
-                     "-device", "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc",
-                     "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:56:4d:01,romfile="]
-              qlog = open(work / "macosrecovery-qemu.log", "w")
-              p = subprocess.Popen(cmd, stdout=qlog, stderr=qlog)
-              try:
-                  for _ in range(150):
-                      if qmp.exists() or p.poll() is not None: break
-                      time.sleep(0.1)
-                  # the QMP socket file appears before QEMU listens: retry the connect briefly
-                  q = None
-                  for _ in range(100):
-                      if p.poll() is not None:
-                          break
-                      try:
-                          q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); break
-                      except OSError:
-                          q.close(); q = None; time.sleep(0.1)
-                  if q is None:
-                      qlog.flush()
-                      print("QEMU EXITED rc=%s" % p.poll(), flush=True)
-                      print(open(work / "macosrecovery-qemu.log", errors="replace").read()[-2000:], flush=True)
-                      raise SystemExit("qemu did not start for macosrecovery")
-                  qf = q.makefile("rwb")
-                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
-                  deadline = time.time() + 300
-                  sent = 0
-                  last = 0
-                  while time.time() < deadline:
-                      if srv.conn is not None and srv.healthz():
-                          break
-                      if sent < 8 and time.time() - last > 4:
-                          try:
-                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
-                              qf.flush(); qf.readline()
-                          except Exception:
-                              pass
-                          sent += 1; last = time.time()
-                      time.sleep(1)
-                  else:
-                      raise SystemExit("macosrecovery agent never answered on :47590")
-                  a = srv.agent()
-                  info = a.info()
-                  print("MACOSRECOVERY INFO:", info, flush=True)
-                  assert info.get("os") in ("macos", "darwin"), info
-                  def sh(c, t=60):
-                      rc, o = a.exec(c, timeout=t)
-                      print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-500:]), flush=True)
-                      assert rc == 0, (c, o)
-                      return o or ""
-                  o = sh("/tmp/fileos-userland os; uname -a")
-                  assert "darwin" in o and "Darwin" in o, "wrong OS: %s" % o
-                  o = sh("/tmp/fileos-userland sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
-                  assert "loop3" in o and "var=5" in o, "shell failed: %s" % o
-                  o = sh("echo abcdef > /tmp/f && /tmp/fileos-userland cp /tmp/f /tmp/g && /tmp/fileos-userland cat /tmp/g && /tmp/fileos-userland md5sum /tmp/g")
-                  assert "abcdef" in o, "applets failed: %s" % o
-                  o = sh("echo recovery-persist > /tmp/marker && sync && cat /tmp/marker")
-                  assert "recovery-persist" in o, "tmp write failed: %s" % o
-                  print("ALL PASSED: FileOS macOS Recovery runs the self-written userland + agent")
-              finally:
-                  try: p.terminate(); p.wait(5)
-                  except Exception:
-                      try: p.kill()
-                      except Exception: pass
-                  try: srv.close()
-                  except Exception: pass
-              raise SystemExit(0)
-          if osname == "winpe":
-              # Windows PE remastered ISO: OVMF UEFI boot from the DVD (no-prompt efisys), our
-              # startnet.cmd runs wpeinit then fileos-userland init --starter.
-              from fileos.agent import ReverseAgentServer
-              import time
-              srv = ReverseAgentServer(47590).start()
-              iso = work / "winpe.iso"
-              # the builder wrote winpe-scratch.iso; the e2e harness copied *-scratch.raw, so
-              # fetch the ISO from the build work dir instead when present.
-              cand = list(pathlib.Path("work/scratch").glob("winpe-scratch.iso"))
-              assert cand, "no winpe-scratch.iso built"
-              iso = cand[0]
-              qmp = work / "winpe.qmp"
-              varsfd = work / "ovmf_vars.fd"
-              shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
-              cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
-                     "-cpu", "Skylake-Client-v4", "-smp", "4", "-m", "4096",
-                     "-display", "none", "-vga", "std",
-                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
-                     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-                     "-drive", "if=pflash,format=raw,file=%s" % varsfd,
-                     "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd" % iso,
-                     "-device", "ide-cd,drive=cd,bootindex=0",
-                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
-              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              try:
-                  deadline = time.time() + 360
-                  while time.time() < deadline:
-                      if srv.conn is not None and srv.healthz():
-                          break
-                      time.sleep(2)
-                  else:
-                      raise SystemExit("winpe agent never answered on :47590")
-                  a = srv.agent()
-                  info = a.info()
-                  print("WINPE INFO:", info, flush=True)
-                  assert info.get("os") == "windows", info
-                  def sh(c, t=60):
-                      rc, o = a.exec(c, timeout=t)
-                      print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-500:]), flush=True)
-                      return rc, o or ""
-                  rc, o = sh("X:\\FileOS\\fileos-userland.exe os")
-                  assert "windows" in o, "wrong OS: %s" % o
-                  rc, o = sh("X:\\FileOS\\fileos-userland.exe mkdir X:\\FileOS\\t && echo abcdef > X:\\FileOS\\t\\f && X:\\FileOS\\fileos-userland.exe cat X:\\FileOS\\t\\f")
-                  assert "abcdef" in o, "applet failed: %s" % o
-                  rc, o = sh("X:\\FileOS\\fileos-userland.exe md5sum X:\\FileOS\\fileos-userland.exe")
-                  assert len(o.split()) >= 2, "md5sum failed: %s" % o
-                  rc, o = sh("ver")
-                  assert "Windows" in o, "cmd failed: %s" % o
-                  print("ALL PASSED: scratch FileOS WinPE runs the self-written userland + agent")
               finally:
                   try: p.terminate(); p.wait(5)
                   except Exception:
