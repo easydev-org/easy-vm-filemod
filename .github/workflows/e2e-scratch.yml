@@ -19,16 +19,45 @@ permissions:
   actions: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          OS_INPUT: ${{ inputs.os }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import json, os
+          sel_os = (os.environ.get("OS_INPUT") or "").strip()
+          all_os = ["linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "redox", "haiku", "darwin"]
+          if sel_os == "all":
+              sel = all_os
+          elif sel_os:
+              if sel_os not in all_os:
+                  raise SystemExit("unknown os: %s" % sel_os)
+              sel = [sel_os]
+          else:
+              sel = all_os if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" else all_os
+          print(json.dumps({"os": sel}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
   scratch:
+    needs: plan
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        os: [linux, freebsd, netbsd, openbsd, dragonfly, illumos, redox, haiku, darwin]
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
+        timeout-minutes: 10
         run: |
           set -eu
           # the runner image ships a Microsoft apt repo that intermittently returns 403,
