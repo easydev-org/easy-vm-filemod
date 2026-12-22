@@ -184,10 +184,10 @@ jobs:
               print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
               raise SystemExit(0)
           for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
-              out = subprocess.run(["isoinfo", "-l", "-J" if joliet else "-R", "-i", str(iso)],
+              out = subprocess.run(["isoinfo", "-f", "-J" if joliet else "-R", "-i", str(iso)],
                                    capture_output=True, text=True).stdout
               assert "fileos-userland" not in out, "FileOS userland binary present in ISO9660 root"
-              assert "/sbin/init" in out or "/bin/init" in out
+              assert "/sbin/init" in out or "/bin/init" in out, "no native init in ISO9660 root"
               print("SCRATCH ISO9660 ROOT OK:", iso)
           PY2
 
