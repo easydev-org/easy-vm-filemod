@@ -20,18 +20,19 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 `fileos/builder/fileos_scratch.py <os>` builds a disk for any of the 9 OSes from an empty disk
 using each OS's **native userland** (init, shell, coreutils, DHCP client). There is no
 self-written FileOS userland: the only FileOS binary in the guest is the Rust
-`easy-hypervisor-agent`. Writable paths are overlaid with tmpfs/mfs where the root is a
-read-only ISO9660 image (Linux/BSDs/illumos); RedoxFS, BFS and PureDarwin's ext4 root are
-natively writable.
+`easy-hypervisor-agent`. Each OS uses its own native, non-COW, writable root filesystem
+(Linux ext4, FreeBSD UFS2, NetBSD FFSv2/UFS2, OpenBSD FFS/UFS1, DragonFly UFS1, illumos UFS1,
+RedoxFS, BFS, ext4); `/etc`, `/var` and `/root` stay on the writable root, with no tmpfs/mfs
+overlay of those directories.
 
 | OS | native userland | boot layout |
 |---|---|---|
-| linux | static busybox (init + ash + applets + udhcpc) | 64 MiB ESP: GRUB2 standalone + bzImage; Rock Ridge ISO root |
-| freebsd | native /sbin/init, /bin/sh, ifconfig, dhclient, awk/sed/bsdtar | loader.efi + kernel on ESP; Rock Ridge ISO root |
-| netbsd | native /sbin/init, /bin/sh, ifconfig, dhcpcd, tar | bootx64.efi + /netbsd on ESP; Rock Ridge ISO root |
-| openbsd | native /sbin/init, ksh, ifconfig, dhcpleased, tar | BOOTX64.EFI on ESP + embedded disklabel; Rock Ridge + long names ISO root; `mount_mfs` + static dev nodes |
-| dragonfly | native /sbin/init, /bin/sh, ifconfig, dhclient, bsdtar | loader.efi + `/boot` on ESP; Rock Ridge ISO root |
-| illumos | native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dladm/dlmgmtd/ipmgmtd/dhcpagent, devfsadm, soconfig | GRUB2 standalone (multiboot2 unix + boot_archive); **Joliet** ISO root (hsfs NORRIP ignores Rock Ridge) |
+| linux | static busybox (init + ash + applets + udhcpc) | 64 MiB ESP: GRUB2 standalone + bzImage; ext4 root |
+| freebsd | native /sbin/init, /bin/sh, ifconfig, dhclient, awk/sed/bsdtar | loader.efi + kernel on ESP; UFS2 root |
+| netbsd | native /sbin/init, /bin/sh, ifconfig, dhcpcd, tar | bootx64.efi on ESP; FFSv2/UFS2 root (`/netbsd` + `boot.cfg` on root) |
+| openbsd | native /sbin/init, ksh, ifconfig, dhcpleased, tar | BOOTX64.EFI on ESP; OpenBSD FFS/UFS1 root with disklabel in its system area |
+| dragonfly | native /sbin/init, /bin/sh, ifconfig, dhclient, bsdtar | loader.efi + `/boot` on ESP; UFS1 root |
+| illumos | native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dladm/dlmgmtd/ipmgmtd/dhcpagent, devfsadm, soconfig | GRUB2 standalone (multiboot2 unix + boot_archive); UFS1 root |
 | redox | native Redox initfs init + bash/coreutils/applets/ion, pcid/smolnetd/dnsd/dhcpd | FAT12 ESP (`BOOTX64.EFI`) + RedoxFS v6 root at LBA 4096 |
 | haiku | native launch_daemon/net_server + bash/coreutils/sed/grep/awk/tar from r1beta5 packages | BIOS MBR + BFS v2 root at LBA 12288 (stage1 in block 0) |
 | darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | PureDarwin GPT image (ESP + ext4 root); only a LaunchDaemon plist is added |

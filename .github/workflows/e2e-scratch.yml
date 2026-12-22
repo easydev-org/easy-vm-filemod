@@ -64,7 +64,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk genisoimage grub-efi-amd64-bin grub-common
+            gdisk makefs genisoimage grub-efi-amd64-bin grub-common
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
@@ -95,6 +95,24 @@ jobs:
           set -eu
           mkdir -p work/kernels work/agents work/support
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
+          case "$OS" in
+            freebsd|netbsd)
+              # FreeBSD/NetBSD UFS2 needs FreeBSD's bootstrap makefs (fs_sblockloc=65536);
+              # Debian's makefs writes fs_sblockloc=8192 and FreeBSD refuses to mount it.
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'freebsd-makefs-linux-amd64'
+              chmod +x work/freebsd-makefs-linux-amd64 ;;
+          esac
+          case "$OS" in
+            netbsd)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'netbsd-mount_ffs-linux-amd64'
+              chmod +x work/netbsd-mount_ffs-linux-amd64 ;;
+            openbsd)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'openbsd-mount_ffs-linux-amd64'
+              chmod +x work/openbsd-mount_ffs-linux-amd64 ;;
+            dragonfly)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'dragonfly-mount_ufs-linux-amd64'
+              chmod +x work/dragonfly-mount_ufs-linux-amd64 ;;
+          esac
           case "$OS" in
             linux)
               cp work/kernels/linux-full-bzImage work/kernel
@@ -192,31 +210,51 @@ jobs:
               fi ;;
           esac
           chmod +x work/agent
-      - name: Build from-empty-disk FileOS ${{ matrix.os }} (iso9660 root)
+      - name: Build from-empty-disk FileOS ${{ matrix.os }} (native writable root)
         env:
           OS: ${{ matrix.os }}
         run: |
           set -eu
-          # sudo: the NetBSD/OpenBSD roots need static device nodes (mknod) in the ISO tree, and
-          # only root may create them on the runner.
+          # sudo: the NetBSD/OpenBSD/Redox/Haiku roots need static device nodes (mknod) in the tree,
+          # and only root may create them on the runner.
           sudo -E python3 fileos/builder/fileos_scratch.py "$OS" \
             --work work/scratch --agent work/agent --kernel work/kernel --support work/support
           sudo chmod -R a+rX work/scratch
           python3 - <<'PY2'
-          import pathlib, subprocess
+          import pathlib, struct
           import os
-          joliet = os.environ.get("OS") == "illumos"
-          if os.environ.get("OS") in ("redox", "haiku", "darwin"):
-              raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % os.environ["OS"]))
-              assert raws, "no %s-scratch.raw built" % os.environ["OS"]
-              print("SCRATCH %s DISK OK:" % os.environ["OS"].upper(), raws[0])
+          osname = os.environ["OS"]
+          raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % osname))
+          assert raws, "no %s-scratch.raw built" % osname
+          raw = raws[0]
+          roots = list(pathlib.Path("work/scratch").glob("%s-root.*" % osname))
+          if osname in ("redox", "haiku", "darwin"):
+              print("SCRATCH %s DISK OK:" % osname.upper(), raw)
               raise SystemExit(0)
-          for iso in pathlib.Path("work/scratch").glob("scratch-root.iso"):
-              out = subprocess.run(["isoinfo", "-f", "-J" if joliet else "-R", "-i", str(iso)],
-                                   capture_output=True, text=True).stdout
-              assert "fileos-userland" not in out, "FileOS userland binary present in ISO9660 root"
-              assert "/sbin/init" in out or "/bin/init" in out, "no native init in ISO9660 root"
-              print("SCRATCH ISO9660 ROOT OK:", iso)
+          assert roots, "no native root image built for %s" % osname
+          root = roots[0]
+          data = root.read_bytes()
+          # verify the native non-COW filesystem magic and that the native init + agent are inside
+          if osname == "linux":
+              assert data[1080:1082] == b"\x53\xef", "not an ext4 superblock"
+              assert b"busybox" in data[:16 * 1048576]
+              print("SCRATCH EXT4 ROOT OK:", root)
+          elif osname in ("freebsd", "netbsd"):
+              magic = struct.unpack_from("<I", data, 65536 + 1372)[0]
+              assert magic == 0x19540119, "not a UFS2/FFSv2 superblock: %#x" % magic
+              assert b"easy-hypervisor-agent" in data[:32 * 1048576]
+              print("SCRATCH UFS2/FFSv2 ROOT OK:", root)
+          elif osname in ("dragonfly", "openbsd"):
+              magic = struct.unpack_from("<I", data, 8192 + 1372)[0]
+              assert magic == 0x011954, "not a UFS1/FFS superblock: %#x" % magic
+              assert b"easy-hypervisor-agent" in data[:32 * 1048576]
+              print("SCRATCH UFS1/FFS ROOT OK:", root)
+          elif osname == "illumos":
+              magic = struct.unpack_from("<I", data, 8192 + 1372)[0]
+              assert magic == 0x011954, "not an illumos UFS1 superblock: %#x" % magic
+              assert b"easy-hypervisor-agent" in data
+              assert b"FILEOS_RC_START" in data
+              print("SCRATCH ILLUMOS UFS ROOT OK:", root)
           PY2
 
       - name: Boot and verify native userland
@@ -452,7 +490,7 @@ jobs:
               assert "abcdef" in o, "tar failed: %s" % o
               rc, o = sh("echo scratch-persist > /root/marker && sync && cat /root/marker")
               assert "scratch-persist" in o, "writable root failed: %s" % o
-              print("ALL PASSED: scratch iso9660 FileOS %s native userland" % osname)
+              print("ALL PASSED: scratch native-root FileOS %s native userland" % osname)
           finally:
               try: a.stop()
               except Exception: pass
