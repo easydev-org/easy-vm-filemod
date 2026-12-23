@@ -105,9 +105,13 @@ jobs:
               --put /tmp/in-$fs:/who \
               --put /tmp/in-$fs:/dir/sub/nested \
               --get /who:/tmp/out-$fs \
-              --ls /dir/sub
+              --ls /
             got=$(cat /tmp/out-$fs); want=$(cat /tmp/in-$fs)
             test "$got" = "$want" || { echo "::error::mismatch: got '$got' want '$want'"; exit 1; }
+            # re-open and read the nested file back (persistence across invocations)
+            /tmp/vmfilemod edit --fs "$fs" --source /tmp/t-$fs.raw --source-format raw \
+              --work /tmp/w2-$fs --mount --ls /dir/sub --get /dir/sub/nested:/tmp/nested-$fs
+            test "$(cat /tmp/nested-$fs)" = "$want" || { echo "::error::nested mismatch"; exit 1; }
             echo "PASS $fs (go)"
           done
 
