@@ -19,8 +19,8 @@ import (
 
 // FS describes how a target filesystem is made and mounted by an appliance OS.
 type FS struct {
-	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, apfs, illumos-ufs, illumos-zfs, solaris-ufs, solaris-zfs
-	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, solaris, darwin
+	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, apfs, redoxfs, bfs, illumos-ufs, illumos-zfs
+	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, darwin, redox, haiku
 	Partition bool   // mount a disklabel/partition 'a' node rather than the whole disk
 }
 
@@ -44,8 +44,6 @@ var Supported = map[string]FS{
 	"apfs":         {Name: "apfs", OS: "darwin"},
 	"illumos-ufs":  {Name: "illumos-ufs", OS: "illumos"},
 	"illumos-zfs":  {Name: "illumos-zfs", OS: "illumos"},
-	"solaris-ufs":  {Name: "solaris-ufs", OS: "solaris"},
-	"solaris-zfs":  {Name: "solaris-zfs", OS: "solaris"},
 }
 
 // Editor drives one appliance VM and an attached target disk.
@@ -171,7 +169,7 @@ func (e *Editor) Close() {
 		_ = e.Umount()
 	}
 	if e.att != nil {
-		if e.FS.OS == "illumos" || e.FS.OS == "solaris" {
+		if e.FS.OS == "illumos" {
 			_, _, _ = e.VM.Exec("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; done; true", 60*time.Second)
 		}
 		if e.FS.Name == "apfs" {
@@ -214,7 +212,7 @@ func (e *Editor) discoverDevice(baseline map[string]bool) (string, error) {
 	deadline := time.Now().Add(90 * time.Second)
 	first := true
 	for time.Now().Before(deadline) {
-		if !first && (e.FS.OS == "illumos" || e.FS.OS == "solaris") {
+		if !first && e.FS.OS == "illumos" {
 			// `devfsadm` creates the nodes; `-C` (clean) can hang while a USB disk is attached.
 			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm 2>/dev/null; true", 90*time.Second)
 		}
@@ -245,7 +243,7 @@ func (e *Editor) diskSet() map[string]bool {
 		// `ls` in the slim DragonFly appliance is a broken ncurses-linked binary; use the shell's
 		// own glob expansion instead.
 		cmd = "echo /dev/da[0-9]*"
-	case "illumos", "solaris":
+	case "illumos":
 		// /dev/rdsk in the slim images carries STALE cXtYdZ symlinks from build time (e.g. a
 		// leftover c5t0d0 pointing at a storage@1 that no longer exists). A name-only baseline
 		// would then mask the newly hot-plugged disk that reuses the same cXtYdZ name.
@@ -276,7 +274,7 @@ func (e *Editor) diskSet() map[string]bool {
 				out[base] = true
 			}
 		}
-	case "illumos", "solaris":
+	case "illumos":
 		// Each line is a path like /dev/dsk/c5t0d0s2 (only real block devices; stale links are
 		// dropped by ls -L above). Require the cXtYdZ form.
 		re := regexp.MustCompile(`^c[0-9]+t[0-9]+d[0-9]+$`)
@@ -301,7 +299,7 @@ func (e *Editor) devicePath(name string) string {
 		return name
 	}
 	switch e.FS.OS {
-	case "illumos", "solaris":
+	case "illumos":
 		return "/dev/rdsk/" + name
 	case "netbsd", "openbsd", "freebsd", "dragonfly", "linux":
 		return "/dev/" + name
@@ -321,7 +319,7 @@ func (e *Editor) DeviceForMount() string {
 			// UFS can mount the whole slice; if a GPT/label partition exists the caller supplies --partition
 			return d
 		}
-	case "illumos", "solaris":
+	case "illumos":
 		// mount(8) wants the block-device slice node (/dev/dsk/cXtYdZs2), not the whole-disk
 		// raw node (/dev/rdsk/cXtYdZ) that mkfs/discovery use.
 		base := strings.TrimPrefix(strings.TrimPrefix(d, "/dev/rdsk/"), "/dev/dsk/")
@@ -437,13 +435,13 @@ func (e *Editor) Mkfs(label, extra string) error {
 		cmd = fmt.Sprintf("newfs_hammer2%s %s%s", lab, dev, x)
 	case "dragonfly-ufs":
 		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
-	case "illumos-ufs", "solaris-ufs":
+	case "illumos-ufs":
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
 		if !strings.Contains(base, "s") {
 			base += "s2"
 		}
 		cmd = fmt.Sprintf("newfs%s /dev/rdsk/%s%s", lab, base, x)
-	case "illumos-zfs", "solaris-zfs":
+	case "illumos-zfs":
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
 		// The slim appliances carry a stale pool named "tank" in their ZFS cache from build
 		// time; destroy/clear it before creating the target pool.
@@ -571,7 +569,7 @@ func (e *Editor) Umount() error {
 	}
 	// ZFS datasets are unmounted/exported by pool, not by mountpoint; a plain umount of /mnt fails
 	// with "not in mnttab" when the pool was only imported without mounting (or already exported).
-	if e.FS.Name == "illumos-zfs" || e.FS.Name == "solaris-zfs" {
+	if e.FS.Name == "illumos-zfs" {
 		_, _, _ = e.VM.Exec("zfs unmount -f /mnt 2>/dev/null; umount /mnt 2>/dev/null; true", time.Minute)
 		e.Mounted = false
 		return nil

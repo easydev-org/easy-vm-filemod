@@ -1,4 +1,4 @@
-// Package vm boots one of the seven FileOS appliance disks under QEMU (q35 + OVMF firmware),
+// Package vm boots one of the FileOS appliance disks under QEMU (q35 + OVMF firmware),
 // connects to its easy-hypervisor-agent over the reverse TCP channel, and hot-plugs target disks over QMP
 // as USB mass storage.
 package vm
@@ -39,11 +39,6 @@ var Profiles = map[string]Profile{
 	"freebsd":   {OS: "freebsd", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "virtio-net-pci"},
 	"dragonfly": {OS: "dragonfly", UsbCtrl: "usb-ehci", UsbBus: "ehci.0", NIC: "virtio-net-pci"},
 	"illumos":   {OS: "illumos", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "virtio-net-pci"},
-	// Solaris 11.4: vtionet does not attach to virtio-net-pci (no network -> agent never dials out)
-	// -> e1000. QEMU's xHCI does not enumerate a runtime-hotplugged usb-storage device on Solaris
-	// 11.4 (no PCI function appears at all), but EHCI (USB2) does: storage@1 -> scsa2usb ->
-	// /dev/rdsk/cXtYdZ after devfsadm. So Solaris uses usb-ehci.
-	"solaris": {OS: "solaris", UsbCtrl: "usb-ehci", UsbBus: "ehci.0", NIC: "e1000"},
 	// PureDarwin (Darwin/XNU) appliance: OVMF + virtio-blk, e1000 NIC (the PureDarwin minimal image
 	// has no virtio-net driver wired to configd). XNU's early AppleAPIC setup requires the
 	// GenuineIntel vendor string; the caller (filemod) pins the CPU model when OS == "darwin".
@@ -349,9 +344,9 @@ func (v *VM) Stop() {
 	if v.cmd != nil && v.cmd.Process != nil {
 		done := make(chan struct{})
 		go func() { _ = v.cmd.Wait(); close(done) }()
-		// Solaris/illumos clean shutdown takes 30-60s; give it time so the disk is not left dirty.
+		// illumos clean shutdown takes 30-60s; give it time so the disk is not left dirty.
 		waitShutdown := 20 * time.Second
-		if v.prof.OS == "solaris" || v.prof.OS == "illumos" {
+		if v.prof.OS == "illumos" {
 			waitShutdown = 90 * time.Second
 		}
 		select {

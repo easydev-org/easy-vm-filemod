@@ -196,7 +196,7 @@ def _elf_needed(path: pathlib.Path) -> tuple[int | None, list[str]]:
 def _prune_libraries(tree: pathlib.Path, tools: list[str], keep_extra: tuple[str, ...] = ()) -> None:
     """Remove libraries no boot-time tool (and its transitive DT_NEEDED closure) can load.
 
-    illumos/Solaris support bundles carry the full toolchain library set; only the native
+    The illumos support bundle carries the full toolchain library set; only the native
     tools our init drives (ipadm/dladm/dlmgmtd/dhcpagent/ifconfig/route/devfsadm/svc.configd)
     plus their shared-object closures are needed at boot.
     """
@@ -275,7 +275,7 @@ def _prune_libraries(tree: pathlib.Path, tools: list[str], keep_extra: tuple[str
 def _optimize_tree(tree: pathlib.Path, skip_strip: tuple[str, ...] = (), strip: bool = True) -> None:
     """Shrink the ISO tree before building it: strip ELF symbols and hardlink duplicate files.
 
-    The multipliers (illumos/Solaris bundles) ship the same library under /lib, /usr/lib and
+    The multipliers (illumos bundle) ship the same library under /lib, /usr/lib and
     the 64-bit/32-bit directories, and every applet is a full copy of the multicall binary.
     genisoimage emits duplicate extents for hardlinked files, and stripping symbol strings
     makes the whole image compress much better.

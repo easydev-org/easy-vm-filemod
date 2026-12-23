@@ -1,6 +1,6 @@
 name: publish-disks
 
-# Publish the 7 FileOS appliance disks (ghcr.io/easydev-org/easy-vm-filemod:disk-<os>)
+# Publish the FileOS appliance disks (ghcr.io/easydev-org/easy-vm-filemod:disk-<os>)
 # from the GitHub Release assets. Must run from Actions with GITHUB_TOKEN so the GHCR
 # package stays linked to this public repository and public (there is no API to change
 # visibility of an org package after creation).
@@ -12,7 +12,7 @@ on:
         required: false
         default: "disks-v1"
       only:
-        description: "single OS (empty = all seven)"
+        description: "single OS (empty = all)"
         required: false
         default: ""
 
@@ -58,7 +58,6 @@ jobs:
             [freebsd]=freebsd_rust.zst
             [dragonfly]=dragonfly_rust.zst
             [illumos]=illumos_rust.zst
-            [solaris]=solaris_final.zst
             [darwin]=darwin_rust.zst
           )
           declare -A TITLES=(
@@ -68,10 +67,9 @@ jobs:
             [freebsd]=FileOS-1.0-freebsd-amd64
             [dragonfly]=FileOS-1.0-dragonfly-amd64
             [illumos]=FileOS-1.0-illumos-amd64
-            [solaris]=FileOS-1.0-solaris-amd64
             [darwin]=FileOS-1.0-darwin-amd64
           )
-          for os in linux netbsd openbsd freebsd dragonfly illumos solaris darwin; do
+          for os in linux netbsd openbsd freebsd dragonfly illumos darwin; do
             if [ -n "$ONLY" ] && [ "$os" != "$ONLY" ]; then continue; fi
             echo "=== $os ==="
             python3 scripts/build-oci.py "assets/${FILES[$os]}" "${TITLES[$os]}" "/tmp/oci-$os"

@@ -1,6 +1,6 @@
 name: e2e
 
-# End-to-end validation of the 7 FileOS appliance disks published as
+# End-to-end validation of the FileOS appliance disks published as
 # ghcr.io/easydev-org/easy-vm-filemod:disk-<os>:
 #   boot the appliance under KVM (q35 + OVMF, 1C/2G), hot-plug a fresh target disk over QMP,
 #   mkfs + mount + write + read it with the appliance's own native tools.
@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: "single OS (empty = all seven)"
+        description: "single OS (empty = all)"
         required: false
         default: ""
       profile:
@@ -61,7 +61,6 @@ jobs:
               ("freebsd", ["ufs2"]),
               ("dragonfly", ["hammer2"]),
               ("illumos", ["illumos-ufs", "illumos-zfs"]),
-              ("solaris", ["solaris-ufs", "solaris-zfs"]),
               # PureDarwin appliance: APFS read/write via Apple's APFS kext in XNU.
               ("darwin", ["apfs"]),
           ]

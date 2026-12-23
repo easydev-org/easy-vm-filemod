@@ -137,7 +137,6 @@ Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:dis
 | freebsd | ufs, ufs2 |
 | dragonfly | hammer2, dragonfly-ufs |
 | illumos | illumos-ufs, illumos-zfs |
-| solaris | solaris-ufs, solaris-zfs |
 | darwin | apfs (read/write via PureDarwin; new containers created on host with `mkapfs`) |
 
 ## Usage

@@ -31,8 +31,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fs", required=True,
                     choices=["ext4", "xfs", "btrfs", "ufs", "ufs2", "zfs", "ffs", "ffs2",
                              "illumos-zfs", "illumos-ufs", "openbsd-ffs", "apfs",
-                             "dragonfly-hammer2", "dragonfly-ufs", "solaris-zfs", "solaris-ufs"],
-                    help="目标盘的文件系统，决定用哪个 appliance（debian/freebsd/netbsd/openbsd/dragonfly/omnios/solaris）")
+                             "dragonfly-hammer2", "dragonfly-ufs"],
+                    help="目标盘的文件系统，决定用哪个 appliance（debian/freebsd/netbsd/openbsd/dragonfly/omnios/darwin）")
     ap.add_argument("--source", required=True, help="要编辑的盘（qcow2/raw）")
     ap.add_argument("--source-format", default="qcow2", choices=["qcow2", "raw", "vmdk", "vdi"])
     ap.add_argument("--partition", default=None,

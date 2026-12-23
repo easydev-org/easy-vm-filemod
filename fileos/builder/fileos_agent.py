@@ -23,7 +23,6 @@ ASSETS = {
     "freebsd": "easy-hypervisor-agent-freebsd-amd64",
     "dragonfly": "easy-hypervisor-agent-dragonfly-amd64",
     "illumos": "easy-hypervisor-agent-illumos-amd64",
-    "solaris": "easy-hypervisor-agent-solaris-amd64",
     "libc++abi.so.9.0": "libc++abi.so.9.0",
     "libgcc_s.so.1": "libgcc_s.so.1",
 }

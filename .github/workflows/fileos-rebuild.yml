@@ -1,10 +1,10 @@
 name: fileos-rebuild
 
-# Rebuild the 7 FileOS appliance disks from scratch, on GitHub Actions:
+# Rebuild the FileOS appliance disks from scratch, on GitHub Actions:
 #
-#   kernels-v1 release (self-built kernels; Solaris uses the official image and skips the kernel)
+#   kernels-v1 release (self-built kernels)
 #     + old FileOS appliance disk (ghcr easy-vm-filemod:disk-<os>) as the native-tool builder
-#     -> fetch the mature distro rootfs -> slim -> 64 MiB ESP + 1 GiB empty disk (Solaris 3 GiB)
+#     -> fetch the mature distro rootfs -> slim -> 64 MiB ESP + 1 GiB empty disk
 #     -> import files, inject the NEW kernel + Rust easy-hypervisor-agent, install bootloader
 #     -> zstd -> ghcr easy-vm-filemod:disk-<os>
 #     -> e2e-fileos (qemu64 / Skylake-Client-v4 / EPYC-Rome-v3)
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: "single OS (empty = all seven)"
+        description: "single OS (empty = all)"
         required: false
         default: ""
       publish:
@@ -41,7 +41,7 @@ jobs:
           M=$(python3 - <<'PY'
           import json, os
           only = (os.environ.get("ONLY") or "").strip()
-          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos", "solaris"]
+          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos"]
           sel = [only] if only else all_os
           if only and only not in all_os:
               raise SystemExit("unknown os: %s" % only)
@@ -91,7 +91,6 @@ jobs:
             openbsd)   cp work/kernels/openbsd-bsd work/kernel ;;
             dragonfly) cp work/kernels/dragonfly-kernel work/kernel ;;
             illumos)   : ;;  # disk carries the self-built r151060 unix + matching modules
-            solaris)   : ;;  # official image, no kernel rebuild
           esac
           ls -la work/kernel* 2>/dev/null || true
 
@@ -156,8 +155,6 @@ jobs:
               # The old FileOS illumos disk already carries the self-built r151060 unix AND its
               # matching module set; replacing unix alone (without modules) breaks module loading.
               out = R.build_illumos(work, old, None)
-          elif osname == "solaris":
-              out = R.build_solaris(work, old, None)
           else:
               raise SystemExit("unknown os: %s" % osname)
           print("REBUILT:", out, out.stat().st_size)

@@ -45,9 +45,8 @@ class Appliance:
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         # nic: override the agent-facing NIC device model. Defaults to virtio-net-pci (q35) else
-        # virtio-net-device (microvm). Solaris 11.4 ships a `vtionet` driver that does NOT attach to
-        # qemu's virtio-net-pci (silently no network -> the reverse agent never dials out), so its
-        # appliance passes nic="e1000" and the guest gets a plain e1000gN that ipadm/NWAM DHCPs.
+        # virtio-net-device (microvm). PureDarwin/APFS passes nic="e1000" (its configd/agent only
+        # comes up on the e1000 driver).
         self.nic = nic
         # hotplug_usb: q35 + one USB controller, and the TARGET disk is NOT attached at boot — it is
         # hot-added later as `usb-storage` via QMP (see hotplug_disk). This is the "one VM, many disks"
@@ -63,7 +62,7 @@ class Appliance:
         # boot_mode:
         #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - FreeBSD, NetBSD.
         #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos,
-        #               DragonFly, Solaris, Alpine(Linux). In this mode `kernel` is unused; the
+        #               DragonFly, Darwin, Alpine(Linux). In this mode `kernel` is unused; the
         #               appliance disk must be bootable.
         self.boot_mode = boot_mode
         self.kernel = pathlib.Path(kernel) if kernel else None
@@ -79,7 +78,6 @@ class Appliance:
         self.agent_token = agent_token
         self.agent_port = agent_port
         self.extra = list(extra or ())
-        self.target_scsi = False
         self.ovmf_code = ovmf_code
         self.ovmf_vars = ovmf_vars
         self.console = self.work / "console.log"
@@ -229,16 +227,6 @@ class Appliance:
         if self.hotplug_usb:
             # one USB controller; the target is hot-added as usb-storage later (umass/ehci for DragonFly).
             extra += ["-device", "%s,id=%s" % (self.usb_ctrl, self._usb_bus.split(".")[0])]
-        elif getattr(self, "target_scsi", False):
-            # Solaris 11.4's virtio-blk driver does NOT enumerate a SECOND virtio-blk disk (only the
-            # boot one). A hot-added/second disk on virtio-scsi IS seen (measured: format shows cXtYd0).
-            # So a Solaris target (e.g. the blank disk we zpool-replace the root onto) goes on SCSI.
-            argv += [
-                "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
-                          % (self.target, self.target_format),
-                "-device", "virtio-scsi-pci,id=scsitgt",
-                "-device", "scsi-hd,drive=target,bus=scsitgt.0",
-            ]
         else:
             # the TARGET disk: attached storage to edit (index 1).
             argv += [

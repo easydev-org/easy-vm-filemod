@@ -10,14 +10,12 @@ name: fileos-kernels
 #   dragonfly  kernel                    (EASYFSMOD64, q35+OVMF)
 #   illumos    unix                      (i86pc, built in OmniOS r151060-build VM)
 #
-# Solaris has no public kernel source build; its disk reuses the official anyvm Solaris image.
-#
 # Triggers: manual, and push on builder changes (so the pipeline is kept green).
 on:
   workflow_dispatch:
     inputs:
       only:
-        description: "single OS (empty = all six)"
+        description: "single OS (empty = all)"
         required: false
         default: ""
   push:

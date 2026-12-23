@@ -1,6 +1,6 @@
 name: e2e-fileos
 
-# 端到端验证 FileOS 六 OS 完整自引导盘（q35+OVMF firmware，非 PVH/microvm）。
+# 端到端验证 FileOS 各 OS 完整自引导盘（q35+OVMF firmware，非 PVH/microvm）。
 # 从 ghcr 拉 disk-<os>（application/vnd.easydev.artifact，单层 = raw.zst），
 # 直接 qemu 启动整盘，验证：agent 连通 + chroot + 文件系统操作 + 动态热插。
 
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: "单个 OS（留空=全部七个）"
+        description: "单个 OS（留空=全部）"
         required: false
         default: ""
       profile:
@@ -64,10 +64,6 @@ jobs:
               ("freebsd", "disk-freebsd", "qemu-xhci"),
               ("dragonfly", "disk-dragonfly", "usb-ehci"),
               ("illumos", "disk-illumos", "qemu-xhci"),
-              # Solaris 11.4's xhci driver does not enumerate QEMU's emulated USB3 disk and the
-              # agent wedges after a usb-storage hotplug on qemu-xhci; EHCI (USB2) works for both
-              # boot and runtime hotplug (same choice as fileos/editor.py and e2e-scratch.yml).
-              ("solaris", "disk-solaris", "usb-ehci"),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -145,7 +141,7 @@ jobs:
           subprocess.run(["zstd","-d","-q","-f","--sparse",str(blob),"-o",str(raw)],check=True)
           blob.unlink(missing_ok=True)
           print("raw size:", raw.stat().st_size)
-          expect = 3221225472 if osname=="solaris" else 1073741824
+          expect = 1073741824
           assert raw.stat().st_size == expect, "size mismatch: %d (expect %d)" % (raw.stat().st_size, expect)
           PY
 
@@ -168,7 +164,7 @@ jobs:
           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-              nic="e1000" if osname=="solaris" else None,
+              nic=None,
               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
           def run(c,t=300):
               rc,o=a.agent().exec(c,timeout=t); print("[%d] %s"%(rc,(o or '').strip()[-300:])); return rc,o or ""
@@ -177,8 +173,6 @@ jobs:
               # amd=EPYC-Rome-v3。后两者均为 x86-64-v3 级别（无 AVX-512），用于验证现代
               # Intel/AMD CPU 上的兼容性；回归快路线只跑中立 qemu64。
               attempts = 1
-              # Solaris 的 virtio-net 驱动不认 qemu 的 virtio-net-pci（静默无网络 -> reverse agent
-              # 永远连不出来），必须用 e1000 走 e1000g 驱动（见下方 Appliance 的 nic 参数）。
               started=False
               for attempt in range(1, attempts+1):
                   try:
@@ -196,7 +190,7 @@ jobs:
                           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
                               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-                              nic="e1000" if osname=="solaris" else None,
+                              nic=None,
                               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
               if not started:
                   raise SystemExit("all %d attempts failed to boot"%attempts)
@@ -211,7 +205,6 @@ jobs:
                "openbsd":"rm -rf /c; mkdir -p /c/bin /c/lib /c/usr/lib; cp /bin/ksh /c/bin/sh 2>/dev/null||cp /bin/sh /c/bin/; ldd /bin/sh 2>/dev/null|awk '{print $7}'|grep '^/'|while read l; do d=/c$(dirname $l); mkdir -p $d; cp -L $l $d/ 2>/dev/null; done; chroot /c /bin/sh -c 'echo CHROOT_OK'",
                "freebsd":"rm -rf /c; mkdir -p /c/bin /c/lib /c/libexec; cp /bin/sh /c/bin/; for l in libedit.so.8 libc.so.7 libtinfow.so.9 libsys.so.7; do cp /lib/$l /c/lib/ 2>/dev/null; done; cp /libexec/ld-elf.so.1 /c/libexec/; chroot /c /bin/sh -c 'echo CHROOT_OK'",
                "dragonfly":"rm -rf /c; mkdir -p /c/bin /c/lib /c/libexec; cp /bin/sh /c/bin/; ldd /bin/sh 2>/dev/null|awk '/=>/{print $3}'|grep '^/'|while read l; do d=/c$(dirname $l); mkdir -p $d; cp -L $l $d/ 2>/dev/null; done; cp /libexec/ld-elf.so.2 /c/libexec/; chroot /c /bin/sh -c 'echo CHROOT_OK'",
-               "solaris":"rm -rf /c; mkdir -p /c/bin /c/lib/64; cp /sbin/sh /c/bin/sh; cp /lib/64/libc.so.1 /lib/64/libm.so.2 /lib/64/ld.so.1 /c/lib/64/; chroot /c /lib/64/ld.so.1 /bin/sh -c 'echo CHROOT_OK'",
                "illumos":"rm -rf /c; mkdir -p /c/bin /c/lib /c/usr/lib; cp /sbin/sh /c/bin/sh; for l in /lib/libc.so.1 /lib/libumem.so.1 /lib/ld.so.1 /lib/libm.so.2 /lib/libnsl.so.1 /lib/libsocket.so.1 /lib/libmp.so.2 /lib/libmd.so.1 /lib/libcmdutils.so.1 /lib/libgen.so.1 /lib/libnvpair.so.1 /lib/libuutil.so.1 /lib/libavl.so.1; do cp $l /c/lib/ 2>/dev/null; done; for l in /usr/lib/libshell.so.1 /usr/lib/libcmd.so.1 /usr/lib/libast.so.1 /usr/lib/libsum.so.1; do cp $l /c/usr/lib/ 2>/dev/null; done; chroot /c /bin/sh -c 'echo CHROOT_OK'",
               }
               rc,o=run(CH[osname])
@@ -224,7 +217,6 @@ jobs:
                "openbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vnconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vnconfig -u vnd0; rm -f /tmp/e.img",
                "freebsd":"dd if=/dev/zero of=/tmp/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /tmp/e.img >/dev/null 2>&1; newfs -U /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /tmp/e.img",
                "dragonfly":"dd if=/dev/zero of=/root/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /root/e.img >/dev/null 2>&1; newfs /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /root/e.img",
-               "solaris":"ramdiskadm -a rdtest 32m >/dev/null 2>&1; newfs /dev/ramdisk/rdtest >/dev/null 2>&1; mkdir -p /mnt/t; if mount -F ufs /dev/ramdisk/rdtest /mnt/t 2>/tmp/m.err; then echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; else echo MOUNT_FAIL $(cat /tmp/m.err); fi; ramdiskadm -d rdtest >/dev/null 2>&1",
                "illumos":"newfs /dev/rdsk/c1t0d0s8 2>&1|tail -2; mkdir -p /mnt/t; if mount /dev/dsk/c1t0d0s8 /mnt/t 2>/tmp/merr; then echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; else echo MOUNT_FAIL: $(cat /tmp/merr); fi",
               }
               rc,o=run(FS[osname],400)
@@ -235,7 +227,7 @@ jobs:
               import subprocess
               subprocess.run(["truncate","-s","256M",str(hp)],check=True)
               rid=a.hotplug_disk(str(hp),fmt="raw"); print("hotplug id:",rid); time.sleep(10)
-              devname={"linux":"sd","netbsd":"sd","openbsd":"sd","freebsd":"da","dragonfly":"da","illumos":"c","solaris":"c"}
+              devname={"linux":"sd","netbsd":"sd","openbsd":"sd","freebsd":"da","dragonfly":"da","illumos":"c"}
               rc,o=run("ls /dev/%s* /dev/vd* /dev/c*t*d* 2>/dev/null | head -6" % devname[osname])
               print("=== hotplug devices listed ===")
               print("ALL PASSED for %s" % osname)

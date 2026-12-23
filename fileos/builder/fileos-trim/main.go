@@ -1,4 +1,4 @@
-// fileos-trim — dependency-closure-aware rootfs trimmer for Solaris/illumos appliances.
+// fileos-trim — dependency-closure-aware rootfs trimmer for illumos appliances.
 // Static Go binary. Keeps: everything matched by -keep (exact path / glob) and -always (dlopen libs),
 // plus the transitive DT_NEEDED closure of all kept ELF files and symlink targets.
 // Everything else under -cand dirs (ELF binaries, libs, symlinks, scripts) is deleted.

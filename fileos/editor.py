@@ -67,12 +67,12 @@ class Editor:
         self._partition = partition
         self._resolved_device: str | None = None
         from .images import image_for
-        self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd / netbsd / openbsd / dragonfly / omnios / solaris
+        self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd / netbsd / openbsd / dragonfly / omnios / darwin
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         self._omnis_roots = None
         if kernel is None or appliance_disk is None or append is None:
-            # openbsd/illumos/omnios/dragonfly/solaris/debian pass no kernel (firmware-booted);
+            # openbsd/illumos/omnios/dragonfly/darwin/debian pass no kernel (firmware-booted);
             # appliance_paths returns (disk, None) for them, so auto-resolving gives the caller the disk.
             from .images import image_for, appliance_paths
             spec = image_for(fs)
@@ -141,12 +141,12 @@ class Editor:
         # illumos: the boot disks (c1t0d0 etc.) are present from boot; record them ONCE so a later
         # open() can tell the hot-plugged disk apart even when it REUSES a cXtYdZ name (illumos /dev
         # nodes do not disappear on unplug, so a before/after diff is empty on the 2nd disk).
-        if self._appliance_name in ("omnios", "solaris") and self._omnis_roots is None:
+        if self._appliance_name in ("omnios",) and self._omnis_roots is None:
             self._omnis_roots = set(before)
         self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
-        # illmouse/Solaris enumerate a new USB disk slowly (~10s) and need devfsadm to create /dev
+        # illumos enumerates a new USB disk slowly (~10s) and needs devfsadm to create /dev
         # nodes; give a head start, then devfsadm + probe each round until it appears.
-        if self._appliance_name in ("omnios", "solaris"):
+        if self._appliance_name in ("omnios",):
             __import__("time").sleep(10)
         # wait for a NEW disk name that was not present before (NOT "sorted last": the appliance's own
         # /dev/vda sorts after /dev/sda and would be picked by mistake).
@@ -154,8 +154,8 @@ class Editor:
         dev = None
         while __import__("time").time() < deadline:
             try:
-                if self._appliance_name in ("omnios", "solaris"):
-                    # illumos/Solaris need devfsadm to materialise /dev nodes for a newly enumerated
+                if self._appliance_name in ("omnios",):
+                    # illumos needs devfsadm to materialise /dev nodes for a newly enumerated
                     # USB disk. `-C` only CLEANS stale nodes; a bare `devfsadm` CREATES the new ones —
                     # run both, every round (idempotent) until the disk shows up.
                     self.run("/usr/sbin/devfsadm -C 2>/dev/null; /usr/sbin/devfsadm 2>/dev/null; true",
@@ -164,7 +164,7 @@ class Editor:
             except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
                 __import__("time").sleep(1)
                 continue
-            if self._appliance_name in ("omnios", "solaris"):
+            if self._appliance_name in ("omnios",):
                 # USB disks on illumos show up as /dev/dsk/cXtYdZsN whose SDEV is under a
                 # .../storage@N/... node. A stale devfs symlink for such a name can linger from a
                 # previous plug (or a stale /dev snapshot) so a plain before/after name diff misses
@@ -212,7 +212,7 @@ class Editor:
         # imported wedges the SCSI/ZFS stack and the agent stops answering — which broke the SECOND
         # open() (its probe loop raised every round). Export/destroy non-root pools FIRST so the disk
         # is quiescent before device_del. (`rpool` is the boot pool, never touch it.)
-        if self._appliance_name in ("omnios", "solaris"):
+        if self._appliance_name in ("omnios",):
             try:
                 self.run("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do "
                          "zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; "
@@ -220,7 +220,7 @@ class Editor:
             except Exception:  # noqa: BLE001
                 pass
         self.app.unplug_disk(self._hotplug_dev_id, node=self._hotplug_node or "hpx")
-        if self._appliance_name in ("omnios", "solaris"):
+        if self._appliance_name in ("omnios",):
             # Clear the now-dangling /dev/rdsk/cXtYdZ node (devfsadm -C removes nodes whose device
             # is gone); otherwise the SECOND open() would match this stale node before the new disk
             # is enumerated and mkfs/zpool would hit a dead device.
@@ -249,7 +249,7 @@ class Editor:
                 # illumos: /dev nodes do NOT disappear on unplug (that is exactly why attach uses the
                 # root set, not a before/after diff), so waiting for the name to vanish would just
                 # burn 40s. The zpool export above already quiesced the disk; skip the wait.
-                if self._appliance_name in ("omnios", "solaris"):
+                if self._appliance_name in ("omnios",):
                     break
                 # compare BARE names on both sides: FreeBSD's list holds `/dev/da0`, not `da0`.
                 if base not in {_bare(x) for x in self._guest_disk_list()}:
@@ -290,21 +290,6 @@ class Editor:
         elif app == "dragonfly":
             # DragonFly: USB disk shows as /dev/daN; plain `ls` (rescue env may lack grep).
             cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
-        elif app == "solaris":
-            # Solaris: USB disk dev nodes are /dev/rdsk/cXtYdZ{s0|p0|p1..}. Run RAW `ls` and parse here
-            # (Solaris/illumos sed -E and some grep variants are unreliable). Keep both cNdN (rpool boot
-            # disk, e.g. c4d0) and cNtNdN (SCSI/USB, e.g. c2t2d0) base names.
-            code, out = self.run("ls /dev/rdsk 2>/dev/null")
-            import re as _re
-            names = []
-            for line in (out or "").splitlines():
-                nm = line.strip()
-                if not nm:
-                    continue
-                nm = _re.sub(r"[sp][0-9]+$", "", nm)     # strip s0 / p0..p15 suffix
-                if _re.fullmatch(r"c[0-9]+(?:t[0-9]+)?d[0-9]+", nm):
-                    names.append(nm)
-            return sorted(set(names))
         elif app == "darwin":
             # PureDarwin: attached disk -> /dev/diskN (whole) and synthesized APFS volume
             # /dev/diskNsM. Return the volume nodes so hot-plug diffing sees the new one.
@@ -323,7 +308,7 @@ class Editor:
         return len(self._guest_disk_list())
 
     def _illumos_usb_disks(self) -> set[str]:
-        """illumos/Solaris: cXtYdZ names that currently resolve to a USB mass-storage device
+        """illumos: cXtYdZ names that currently resolve to a USB mass-storage device
         (.../storage@N/... in the /dev/dsk symlink) AND are openable as a real disk.
 
         A stale devfs symlink for such a name can survive an unplug or a /dev snapshot, so we
@@ -388,13 +373,13 @@ class Editor:
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
         if self.hotplug:
             # q35 + xHCI, no target at boot; disks come via hotplug_disk(). ALL 7 appliance disks are
-            # GPT + ESP + firmware-self-boot (debian/freebsd/netbsd/openbsd/dragonfly/omnios/solaris
+            # GPT + ESP + firmware-self-boot (debian/freebsd/netbsd/openbsd/dragonfly/omnios
             # each carry their own loader.efi / bootx64.efi). So hotplug always uses boot_mode=firmware
             # on q35 (the xHCI controller is a PCI device; microvm has no PCIe bus).
             machine = "q35,accel=kvm,vmport=off"
             boot_mode = "firmware"
         elif self._appliance_name in ("debian", "freebsd", "netbsd", "openbsd",
-                                      "illumos", "omnios", "dragonfly", "solaris", "darwin"):
+                                      "illumos", "omnios", "dragonfly", "darwin"):
             # every appliance is a firmware-self-booting GPT disk now (no -kernel / no PVH).
             boot_mode = "firmware"
             machine = "q35,accel=kvm,vmport=off"
@@ -410,20 +395,15 @@ class Editor:
                              accel=self._accel, cpu=cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
                              hotplug_usb=self.hotplug,
-                             # Solaris 11.4's vtionet does not attach to qemu virtio-net-pci; use e1000.
                              # PureDarwin uses e1000 for configd/agent too.
-                             nic=("e1000" if self._appliance_name in ("solaris", "darwin") else None),
-                             # DragonFly 6.4 and Solaris 11.4 ship xHCI drivers that do NOT enumerate
-                             # QEMU's emulated USB3 disk (measured; QEMU xhci also lacks the USBSTS PCD
-                             # bit). Both DO enumerate a USB2 (EHCI) disk fine, incl. runtime hotplug
-                             # (Solaris: devfsadm then rmformat shows it; DragonFly: umass -> da8).
-                             # So they default to usb-ehci (bus ehci.0); the modern-kernel OSes keep xhci.
+                             nic=("e1000" if self._appliance_name in ("darwin",) else None),
+                             # DragonFly 6.4's xHCI driver does NOT enumerate QEMU's emulated USB3 disk
+                             # (measured; QEMU xhci also lacks the USBSTS PCD bit). It DOES enumerate a
+                             # USB2 (EHCI) disk fine, incl. runtime hotplug (umass -> da8). So DragonFly
+                             # defaults to usb-ehci (bus ehci.0); the other kernels keep xhci.
                              usb_ctrl=(self._usb_ctrl or
-                                       ("usb-ehci" if self._appliance_name in ("dragonfly", "solaris")
+                                       ("usb-ehci" if self._appliance_name in ("dragonfly",)
                                         else "qemu-xhci")))
-        # Solaris 11.4 cannot enumerate a SECOND virtio-blk disk; its target must be on virtio-scsi.
-        if self._appliance_name == "solaris":
-            self.app.target_scsi = True
         self.app.start()
         self.agent = self.app.agent()
         return self
@@ -484,7 +464,7 @@ class Editor:
         Linux appliance 现在是一台完整 Debian（firmware 自引导，有 apt）。ext4/xfs/btrfs 的工具
         大多在构建期已装（debootstrap --include e2fsprogs/xfsprogs/btrfs-progs）；缺的在 guest 里
         apt 装一次（写进 appliance 盘 rw，幂等）。BSD（freebsd/netbsd/openbsd/dragonfly）与
-        Solaris/illumos 的 newfs/zpool/newfs_hammer2 在 base 里，不用装。
+        illumos 的 newfs/zpool/newfs_hammer2 在 base 里，不用装。
         """
         # fs -> 需要的 Debian 包（None 表示目标 OS 自带，无需 apt）。
         need = {"ext4": "e2fsprogs", "btrfs": "btrfs-progs", "xfs": "xfsprogs",
@@ -492,7 +472,7 @@ class Editor:
                 "ffs": None, "ffs2": None, "hammer2": None,
                 "illumos-zfs": None, "illumos-ufs": None, "openbsd-ffs": None,
                 "dragonfly-hammer2": None, "dragonfly-ufs": None,
-                "solaris-zfs": None, "solaris-ufs": None}.get(self.fs)
+                }.get(self.fs)
         if not need:
             return
         if self._appliance_name == "debian":
@@ -661,69 +641,6 @@ class Editor:
         print("easyfsmod: omnios 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
         return dev
 
-    def _resolve_solaris_device(self) -> str:
-        """Solaris: find the TARGET disk (not the rpool boot disk) -> /dev/rdsk/<name>.
-
-        Solaris disk names are either `cNtNdN` (SCSI/USB: c2t2d0) or `cNdN` (the rpool boot disk shows
-        as `c4d0` in `zpool status`). List base names from /dev/rdsk, exclude whatever backs rpool / `/`,
-        and pick the single remaining disk. Explicit device= skips this.
-        """
-        if self._device and self._device.startswith("/dev/rdsk/"):
-            # 显式 device= 已给出（/dev/rdsk/<name>），跳过探测。
-            print("easyfsmod: solaris 目标盘 = %s (显式指定)" % self._device, flush=True)
-            return self._device
-        st, out = self.run(
-            "ls /dev/rdsk 2>/dev/null; "
-            "echo '@@@'; zpool status rpool 2>/dev/null; echo '@@@'; df / 2>/dev/null; "
-            "echo '@@@'; iostat -En 2>/dev/null")
-        parts = out.split("@@@")
-        import re
-        # strip s0/pN from the raw ls, keep base names; accept cNdN and cNtNdN.
-        disks = []
-        for line in parts[0].splitlines():
-            nm = re.sub(r"[sp][0-9]+$", "", line.strip())
-            if re.fullmatch(r"c[0-9]+(?:t[0-9]+)?d[0-9]+", nm):
-                disks.append(nm)
-        disks = list(dict.fromkeys(disks))
-        # /dev/rdsk can carry STALE devfs symlinks for USB disks from earlier plugs (e.g. c1t2d0
-        # left over when the disk re-enumerated as c2t0d0). `iostat -En` lists only REAL, present
-        # disks, so intersect with it. Fall back to the raw list if iostat gave nothing.
-        iostat = parts[3] if len(parts) > 3 else ""
-        present = set()
-        for ln in iostat.splitlines():
-            toks = ln.split()
-            if toks:
-                nm = re.sub(r"[sp][0-9]+$", "", toks[0].strip())
-                if re.fullmatch(r"c[0-9]+(?:t[0-9]+)?d[0-9]+", nm):
-                    present.add(nm)
-        if present:
-            disks = [d for d in disks if d in present]
-        rootinfo = " ".join(parts[1:3])   # zpool status + df only (not iostat)
-        roots = set(re.findall(r"c[0-9]+(?:t[0-9]+)?d[0-9]+", rootinfo))
-        cand = [d for d in disks if d not in roots]
-        if len(cand) > 1:
-            # /dev/rdsk 有 USB 盘重复枚举留下的 STALE 节点（c1t2d0 vs c2t0d0）。iostat -En 在
-            # Solaris 11.4 上不可靠在（只列 boot 盘）。改用 prtvtoc：真实存在的热插盘有可读标签
-            # （sector 数 > 0）；stale 节点 prtvtoc 报错。取唯一能读且是最大非 root 的盘。
-            alive = []
-            for d in cand:
-                st2, o2 = self.run("prtvtoc /dev/rdsk/%ss2 2>/dev/null | awk '/sectors/{print $1; exit}'" % d, timeout=30)
-                if (o2 or "").strip().isdigit():
-                    alive.append((d, int(o2.strip())))
-            if len(alive) == 1:
-                cand = [alive[0][0]]
-            elif len(alive) > 1:
-                # 多个真实盘：选最大的（热插目标盘通常比残留大），但 root 已排除。
-                cand = [max(alive, key=lambda x: x[1])[0]]
-        if len(cand) != 1:
-            raise SystemExit(
-                "easyfsmod: Solaris 目标盘探测失败（disks=%r root=%r）。用 Editor(device=...) 显式指定。"
-                % (disks, sorted(roots)))
-        target = cand[0]
-        dev = "/dev/rdsk/%s" % target
-        print("easyfsmod: solaris 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
-        return dev
-
     def _resolve_apfs_device(self) -> str:
         """Darwin: the synthesized APFS volume node (/dev/diskNsM, N>=1) on the attached disk."""
         if self._device and self._device.startswith("/dev/disk"):
@@ -751,11 +668,6 @@ class Editor:
             # 取目标盘（/dev/rdsk/<name>）。显式 device 传入则跳过探测。
             if self._appliance_name == "omnios":
                 self._resolved_device = self._resolve_omnis_device()
-                return self._resolved_device
-            # Solaris: same cXtYdZ virtio-blk naming as illumos; reuse the SAME discovery (format +
-            # zpool status rpool to exclude the boot disk). Only used for solaris-zfs/solaris-ufs.
-            if self._appliance_name == "solaris":
-                self._resolved_device = self._resolve_solaris_device()
                 return self._resolved_device
             if self._appliance_name == "darwin":
                 self._resolved_device = self._resolve_apfs_device()

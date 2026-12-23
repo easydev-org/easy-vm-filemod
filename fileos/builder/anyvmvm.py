@@ -41,7 +41,7 @@ class SshVM:
         self.ssh_port = ssh_port
         # anyvm's builder profiles differ: OpenBSD uses virtio-blk, DragonFly boots from IDE.
         self.disk_if = disk_if
-        # OmniOS/Solaris: virtio-net-pci does not attach (vtionet) -> e1000.
+        # OmniOS: virtio-net-pci does not attach (vtionet) -> e1000.
         self.nic = nic
         # snapshot=True: throwaway overlay (pristine image). False: persist guest changes (e.g. a
         # one-time package install into the builder image).

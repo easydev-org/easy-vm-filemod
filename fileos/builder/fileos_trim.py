@@ -252,7 +252,7 @@ def trim_tree(root: pathlib.Path, osname: str, *, dry_run: bool = False) -> tupl
 # =====================================================================================
 # Closure-based trim for the offline-assembled distros (linux / netbsd / freebsd / openbsd)
 # =====================================================================================
-# Same idea as the in-guest Go trimmer used for Solaris/illumos: define the CORE userland we
+# Same idea as the in-guest Go trimmer used for illumos: define the CORE userland we
 # actually use (shell, file/fs tools, network bring-up, agent) plus the libraries loadable via
 # dlopen, then delete every ELF binary and every shared library that is NOT reachable from that
 # set.  Data trees that are never read at runtime (docs/locales/terminfo/dict/firmware/headers)

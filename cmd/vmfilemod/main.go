@@ -30,7 +30,7 @@ func envOr(k, d string) string {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `vmfilemod %s — edit a disk image's filesystem from the host via a tiny appliance VM
+	fmt.Fprintf(os.Stderr, `vmfilemod — edit a disk image's filesystem from the host via a tiny appliance VM
 
 Usage:
   vmfilemod pull <os>                      pull appliance disk from ghcr into cache
@@ -42,7 +42,7 @@ Common options:
   --work <dir>          work dir (qemu logs, OVMF vars)   [VMFILEMOD_WORK]
   --cache <dir>         appliance cache dir               [VMFILEMOD_CACHE=/var/cache/easy-vm-filemod]
   --appliance <path>    local appliance raw/.zst (else cache/ghcr)
-  --cpu <model>         QEMU CPU model (default %s, vendor-neutral)
+  --cpu <model>         QEMU CPU model (default qemu64; darwin/apfs pins GenuineIntel)
   --mem <MiB>           guest memory (default 2048)
   --smp <n>             vCPUs (default 1)
   --accel kvm|tcg       default kvm (TCG forbidden for CI but allowed for local debug)
@@ -51,7 +51,7 @@ Common options:
 
 edit options:
   --fs <name>           ext4|xfs|btrfs|vfat|ffs|ffs2|ufs|ufs2|hammer2|dragonfly-ufs|
-                        illumos-ufs|illumos-zfs|solaris-ufs|solaris-zfs
+                        illumos-ufs|illumos-zfs|redoxfs|bfs|apfs
   --source <file>       target disk (raw/qcow2/vmdk/vdi)
   --source-format <f>   default raw (or inferred from extension)
   --output <file>       copy edited source here (raw/qcow2) on close
@@ -69,7 +69,7 @@ edit options:
 
 script:
   vmfilemod script --fs ext4 --source disk.raw --script ops.json [--output out.raw]
-`, version, vm.DefaultCPU)
+`)
 }
 
 func inferFormat(path string) string {
@@ -283,7 +283,7 @@ func runEdit(args []string, scriptMode bool) {
 			fatal("mount: %v", err)
 		}
 	} else if needMount {
-		if fsInfo.Name == "illumos-zfs" || fsInfo.Name == "solaris-zfs" {
+		if fsInfo.Name == "illumos-zfs" {
 			// import/create and use dataset mount
 			if err := mountZFS(ed); err != nil {
 				fatal("mount zfs: %v", err)

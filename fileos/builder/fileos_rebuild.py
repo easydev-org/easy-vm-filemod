@@ -5,10 +5,10 @@ The whole pipeline, driven from the OLD FileOS appliance (the "builder" that alr
 the agent), exactly as validated interactively:
 
   1. fetch the mature distro rootfs (Alpine minirootfs, NetBSD sets, FreeBSD sets, OpenBSD base+bsd,
-     DragonFly image, OmniOS cloud image, Solaris official anyvm image)
+     DragonFly image, OmniOS cloud image)
   2. slim it (drop docs/locales/compilers/daemons/package manager, keep agent + fs tools)
   3. build a fresh disk image with the unified geometry:
-         GPT + 64 MiB ESP + 1 GiB root partition (Solaris: 3 GiB)
+         GPT + 64 MiB ESP + 1 GiB root partition
   4. inside the OLD FileOS appliance (firmware-booted, native tools), create the filesystem on the
      target, import the slimmed tree, write the boot config (fstab/loader.conf/boot.conf/SMF),
      install the NEW self-built kernel and the Rust easy-hypervisor-agent, install the bootloader
@@ -212,7 +212,7 @@ def _configure_bsd(root: pathlib.Path, kind: str) -> None:
 def _zst(raw: pathlib.Path) -> pathlib.Path:
     out = raw.with_name(raw.name.replace(".raw", "") + ".raw.zst")
     say("zstd %s" % raw.name)
-    # ultra-22 + 128 MiB window: ~10% smaller than -19 on the trimmed Solaris/illumos images and
+    # ultra-22 + 128 MiB window: ~10% smaller than -19 on the trimmed illumos images and
     # still decodable by stock `zstd -d` (default window limit is 128 MiB).
     r = subprocess.run(["zstd", "-T4", "--ultra", "-22", "--long=27", "-q", "-f", "--sparse",
                         "-o", str(out), str(raw)])
@@ -563,7 +563,7 @@ def build_freebsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
 
 
 # =====================================================================================
-# OpenBSD / DragonFly / illumos / Solaris: native tools inside the OLD FileOS appliance
+# OpenBSD / DragonFly / illumos: native tools inside the OLD FileOS appliance
 # =====================================================================================
 def _boot_old(work: pathlib.Path, old_disk: pathlib.Path, *, usb: str, nic: str | None = None, mem_mib: int = 2048):
     a = _appliance(work, old_disk, usb=usb, nic=nic, mem_mib=mem_mib)
@@ -803,10 +803,10 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
 
 
 # =====================================================================================
-# Solaris/illumos conservative trim + zero-fill (runs inside the rebuilt disk's guest)
+# illumos conservative trim + zero-fill (runs inside the rebuilt disk's guest)
 # =====================================================================================
-def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
-    """Boot the freshly copied Solaris/illumos disk and remove unused userland binaries.
+def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
+    """Boot the freshly copied illumos disk and remove unused userland binaries.
 
     Conservative mode: only usr/bin, usr/sbin and their amd64/i86 subdirs are candidates; every
     library, kernel module, /etc file and any binary reachable from kept executables (ELF
@@ -829,7 +829,7 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
     data = pathlib.Path(__file__).resolve().parent / "fileos_trimdata"
     a = Appliance(work / "vmtrim", kernel=None, appliance_disk=str(disk), target=None,
                   machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
-                  usb_ctrl="qemu-xhci", nic="e1000" if osname == "solaris" else None,
+                  usb_ctrl="qemu-xhci",
                   mem_mib=2048, smp=1,
                   accel=os.environ.get("EASYFSMOD_ACCEL", "kvm"),
                   cpu=os.environ.get("EASYFSMOD_CPU", "qemu64"),
@@ -839,17 +839,17 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
     try:
         ag = a.agent()
         ag.write("/tmp/fileos-trim", pathlib.Path(trim_bin).read_bytes())
-        for name in ("keep_solaris_illumos.txt", "always_solaris_illumos.txt", "junk_solaris_illumos.txt"):
+        for name in ("keep_illumos.txt", "always_illumos.txt", "junk_illumos.txt"):
             ag.write("/tmp/" + name, (data / name).read_bytes())
         rc, o = ag.exec(
             "chmod 755 /tmp/fileos-trim; /tmp/fileos-trim -root / "
-            "-keep /tmp/keep_solaris_illumos.txt -always /tmp/always_solaris_illumos.txt "
-            "-junk /tmp/junk_solaris_illumos.txt "
+            "-keep /tmp/keep_illumos.txt -always /tmp/always_illumos.txt "
+            "-junk /tmp/junk_illumos.txt "
             "-cand usr/bin,usr/sbin,usr/lib,lib,usr/libexec,usr/gcc "
             "-scan /lib/svc/method,/lib/svc/share,/etc,/opt/easyfsmod,/lib/svc/manifest "
             "-apply > /tmp/trim.log 2>&1; echo TRIM_RC=$?; /usr/bin/cat /tmp/trim.log; "
-            "/usr/bin/rm -f /tmp/trim.log /tmp/fileos-trim /tmp/keep_solaris_illumos.txt "
-            "/tmp/always_solaris_illumos.txt /tmp/junk_solaris_illumos.txt",
+            "/usr/bin/rm -f /tmp/trim.log /tmp/fileos-trim /tmp/keep_illumos.txt "
+            "/tmp/always_illumos.txt /tmp/junk_illumos.txt",
             timeout=1800)
         say("%s trim: %s" % (osname, ((o or "").strip().splitlines() or [""])[0][:200]))
         for line in (o or "").splitlines():
@@ -864,7 +864,7 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         # NOTE: only device drivers / filesystems are deleted.  Modules under sys/, strmod/, exec/,
         # sched/ are autoloaded on demand by syscalls (e.g. kaio is loaded by newfs/lockfs and is
         # NOT listed by modinfo at boot) - deleting them breaks newfs/mount.  ramdisk/lofi are also
-        # loadable on demand (Solaris e2e uses ramdiskadm), hence the safe list.
+        # loadable on demand, hence the safe list.
         _SAFE_MODS = ("scsa2usb usbms usbkb usbvc hubd ugen usbsacm usbser usbser_edge "
                       "usbsksp usbsprl usbftdi audio usba10 usba usb_ah usbkbm usbwcm xhci ehci "
                       "ohci uhci ahci sd e1000g vioblk vioif virtio vioscsi vmxnet3s vnic hidparser "
@@ -885,40 +885,28 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
             "else kept=$((kept+1)); fi; done; done; "
             "echo \"MODS kept=$kept del=$del\"; "
             "rm -f /tmp/loaded.txt /tmp/kept.txt; rm -f /etc/sysobj/*.bak* 2>/dev/null; true")
-        # Solaris checks /etc/sysobj/sysobj.db against the module set at boot; removing modules makes
-        # that check fail and triggers sysobjadm restore (which needs libtopo, absent in the slimmed
-        # Solaris seed) -> sysobj maintenance -> devfsadm offline -> /dev/ramdisk missing.  illumos
-        # has no sysobj and survived the module trim in e2e, so only trim modules there.
-        if osname == "illumos":
-            try:
-                rc, mo = ag.exec(mods_cmd, timeout=600)
-                say("%s mods: %s" % (osname, (mo or "").strip().splitlines()[-1][:120] if (mo or "").strip() else ""))
-            except Exception as e:
-                say("%s mods: skipped (%s)" % (osname, e))
-        if osname == "illumos":
-            # Rebuild the boot archive without the removed modules (bootadm keeps the archive in
-            # sync with the root filesystem), then restore the sha1 hash file and drop the cache.
-            try:
-                ag.exec("/sbin/bootadm update-archive > /tmp/ba.log 2>&1; true", timeout=900)
-                import gzip as _gz, hashlib as _hl
-                ba_dir = "/platform/i86pc/amd64"
-                raw = ag.read(ba_dir + "/boot_archive")
-                h = _hl.sha1(_gz.decompress(raw)).hexdigest()
-                ag.write(ba_dir + "/boot_archive.hash", (h + "\n").encode())
-                ag.exec("rm -rf " + ba_dir + "/archive_cache; sync", timeout=120)
-                say("%s boot_archive: %d bytes sha1=%s" % (osname, len(raw), h))
-            except Exception as e:
-                say("%s boot_archive rebuild skipped: %s" % (osname, e))
+        try:
+            rc, mo = ag.exec(mods_cmd, timeout=600)
+            say("%s mods: %s" % (osname, (mo or "").strip().splitlines()[-1][:120] if (mo or "").strip() else ""))
+        except Exception as e:
+            say("%s mods: skipped (%s)" % (osname, e))
+        # Rebuild the boot archive without the removed modules (bootadm keeps the archive in
+        # sync with the root filesystem), then restore the sha1 hash file and drop the cache.
+        try:
+            ag.exec("/sbin/bootadm update-archive > /tmp/ba.log 2>&1; true", timeout=900)
+            import gzip as _gz, hashlib as _hl
+            ba_dir = "/platform/i86pc/amd64"
+            raw = ag.read(ba_dir + "/boot_archive")
+            h = _hl.sha1(_gz.decompress(raw)).hexdigest()
+            ag.write(ba_dir + "/boot_archive.hash", (h + "\n").encode())
+            ag.exec("rm -rf " + ba_dir + "/archive_cache; sync", timeout=120)
+            say("%s boot_archive: %d bytes sha1=%s" % (osname, len(raw), h))
+        except Exception as e:
+            say("%s boot_archive rebuild skipped: %s" % (osname, e))
         # Verify the ZFS toolchain is still fully usable: zpool/zfs/fstyp load libzfs -> libcrypto
         # -> libcryptoutil/libucrypto, and libzstd; a trim that removes any of them leaves dangling
         # /usr/lib symlinks and the appliance can no longer import/mount ZFS pools.
         _need = ["/lib/amd64/libcryptoutil.so.1"]
-        if osname == "solaris":
-            _need += ["/lib/amd64/libucrypto.so.1", "/usr/lib/64/libucrypto.so.1",
-                      "/usr/lib/64/libzstd.so.1",
-                      "/usr/lib/64/libpython3.11.so.1.0", "/usr/lib/fm/amd64/libtopo.so.1",
-                      "/usr/lib/straddr.so.2", "/usr/lib/rad/rad",
-                      "/usr/sbin/bootadm", "/usr/sbin/sysobjadm"]
         rc, o = ag.exec(
             "miss=0; for f in " + " ".join(_need) + "; do "
             "[ -e \"$f\" ] || { echo MISSING $f; miss=1; }; done; "
@@ -932,7 +920,7 @@ def _trim_solaris_family(work: pathlib.Path, disk: pathlib.Path, osname: str) ->
         # noticeably faster than qemu, so nwamd can enumerate datalinks before the NIC driver
         # attaches and leave net0 disabled).  Wait for net0, then restart network/physical once
         # if needed.  This file is only rewritten when the image uses the /opt/easyfsmod layout.
-        if osname in ("solaris", "illumos"):
+        if osname == "illumos":
             try:
                 chk = ag.exec("test -f /opt/easyfsmod/bin/start-agent.sh && echo yes || echo no", timeout=30)
                 if "yes" in (chk[1] or ""):
@@ -985,7 +973,7 @@ def build_illumos(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
 
     The old FileOS illumos disk already is a slimmed OmniOS r151060 with the self-built unix and its
     matching module set + boot_archive. Re-assembling the root with cpio from a running system
-    produced a disk that hung in early boot, so — like Solaris — the root UFS (p2), the 64 MiB ESP
+    produced a disk that hung in early boot, so the root UFS (p2), the 64 MiB ESP
     (p1) and the 8 MiB boot partition (p9) are copied block-for-block into a fresh GPT disk with the
     same geometry, and the fresh Rust agent + libgcc + SMF method scripts are injected in-guest.
     """
@@ -1029,69 +1017,7 @@ def build_illumos(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     # The old FileOS illumos disk already carries the current Rust easy-hypervisor-agent
     # (621,936 bytes == agents-v1 illumos), libgcc_s.so.1 and the site/easyvm-agent SMF service;
     # the byte copy above preserves them. Then trim unused userland binaries + zero-fill free space.
-    _trim_solaris_family(work, disk, "illumos")
-    return _zst(disk)
-
-
-def build_solaris(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Path | None = None) -> pathlib.Path:
-    """Rebuild the Oracle Solaris 11.4 FileOS disk (3 GiB, 64 MiB ESP) from the old FileOS Solaris disk.
-
-    Solaris has no public kernel source (no kernel rebuild). The slimmed old Solaris appliance
-    cannot run `newfs` (its libzfs needs libcrypto's SHA2Init, removed by the slim), so the root
-    UFS filesystem is copied block-for-block from the old disk's p2 into the fresh 3 GiB disk's p2
-    (UFS superblock offsets are relative to the partition start, so the partition can move), and
-    the 64 MiB ESP is copied verbatim. The fresh Rust agent + libgcc + SMF method scripts are then
-    injected inside the booted new disk (it is the old Solaris system, so it boots and its SMF
-    repository already has site/easyvm-agent registered).
-    """
-    work = pathlib.Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    disk = work / "solaris.raw"
-    total = 3 * 1024 * 1024 * 1024 // 512
-    p1s, p1e = 256, 256 + 131072 - 1          # 64 MiB ESP
-    p2s = p1e + 1
-    p9e = total - 34
-    p9s = p9e - 16384 + 1
-    p2e = p9s - 1
-    if disk.exists():
-        disk.unlink()
-    subprocess.run(["truncate", "-s", "%d" % (3 * 1024 * 1024 * 1024), str(disk)], check=True)
-    subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
-    for c in (["--set-alignment=1", "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:loader"],
-              ["--set-alignment=1", "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:bf07", "-c", "2:root"],
-              ["--set-alignment=1", "-n", "9:%d:%d" % (p9s, p9e), "-t", "9:bf07", "-c", "9:boot"]):
-        subprocess.run(["sgdisk"] + c + [str(disk)], check=True, capture_output=True)
-    # copy the old disk's p1 (64 MiB ESP) and p2 (root UFS) into the new geometry, skipping zero
-    # blocks so the raw stays sparse.
-    import re as _re
-    pr = subprocess.run(["sgdisk", "-i", "1", str(old_disk)], capture_output=True, text=True).stdout
-    old_p1s = int(_re.search(r"First sector: (\d+)", pr).group(1))
-    old_p1n = int(_re.search(r"Partition size: (\d+) sectors", pr).group(1))
-    pr2 = subprocess.run(["sgdisk", "-i", "2", str(old_disk)], capture_output=True, text=True).stdout
-    old_p2s = int(_re.search(r"First sector: (\d+)", pr2).group(1))
-    old_p2n = int(_re.search(r"Partition size: (\d+) sectors", pr2).group(1))
-    pr9 = subprocess.run(["sgdisk", "-i", "9", str(old_disk)], capture_output=True, text=True).stdout
-    old_p9s = int(_re.search(r"First sector: (\d+)", pr9).group(1))
-    old_p9n = int(_re.search(r"Partition size: (\d+) sectors", pr9).group(1))
-    CH = 4 * 1024 * 1024
-    with open(old_disk, "rb") as o, open(disk, "r+b") as d:
-        for os_, os_n, ds_ in ((old_p1s, old_p1n, p1s), (old_p2s, old_p2n, p2s), (old_p9s, old_p9n, p9s)):
-            off = 0
-            total_b = os_n * 512
-            while off < total_b:
-                o.seek(os_ * 512 + off)
-                b = o.read(min(CH, total_b - off))
-                if not b:
-                    break
-                if b.count(0) != len(b):
-                    d.seek(ds_ * 512 + off)
-                    d.write(b)
-                off += len(b)
-    # The old FileOS Solaris disk already carries the current Rust easy-hypervisor-agent
-    # (626,520 bytes == agents-v1 solaris), libgcc_s.so.1 and the site/easyvm-agent SMF service
-    # (registered in its /etc/svc repository); the byte copy above preserves them, so the copy is
-    # packed as-is without booting it during the build (booting would risk dirtying sysobj/SMF).
-    _trim_solaris_family(work, disk, "solaris")
+    _trim_illumos(work, disk, "illumos")
     return _zst(disk)
 
 
@@ -1113,8 +1039,6 @@ def build_one(osname: str, work: pathlib.Path, old_disk: pathlib.Path,
         return build_dragonfly(work, old_disk, kernel)
     if osname == "illumos":
         return build_illumos(work, old_disk, kernel)
-    if osname == "solaris":
-        return build_solaris(work, old_disk, None)
     raise SystemExit("unknown os: %s" % osname)
 
 

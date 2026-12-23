@@ -2,7 +2,7 @@
 
 Unlike the old microvm+`-kernel` debian appliance (booted with `-kernel vmlinuz`), this builds a
 GPT disk that the UEFI firmware boots by itself — the SAME shape as the FreeBSD/NetBSD/OpenBSD/
-DragonFly/illumos/Solaris appliances:
+DragonFly/illumos appliances:
 
     GPT: p1 ESP (160 MiB, FAT32, GRUB BOOTX64.EFI) + p2 ext4 root (complete Debian trixie)
     GRUB (standalone, memdisk grub.cfg) -> linux /boot/vmlinuz-* root=/dev/vda2 rw -> initramfs

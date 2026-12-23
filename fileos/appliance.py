@@ -36,9 +36,6 @@ FAMILY = {
     # DragonFly BSD: HAMMER2 (native root) and UFS (its /boot lives on UFS). Native newfs_hammer2/newfs.
     "dragonfly-hammer2": "bsd",
     "dragonfly-ufs": "bsd",
-    # Solaris: its own zpool/zfs and newfs (ZFS rpool root / UFS).
-    "solaris-zfs": "bsd",
-    "solaris-ufs": "bsd",
     # APFS: PureDarwin (Darwin/XNU) appliance mounts it read-write; containers are created on the
     # host with mkapfs (apfsprogs), since Darwin has no mkfs_apfs.
     "apfs": "darwin",
@@ -114,24 +111,6 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
     if fs == "dragonfly-ufs":
         # DragonFly UFS (newfs -U; the whole disk). Typical for its /boot.
         return "newfs -U%s %s%s" % (lab, device, x)
-    if fs == "solaris-zfs":
-        # Solaris zpool. A USB-removable target has NO SMI label / slice table, so zpool must be
-        # given the BARE disk name (e.g. `c2t2d0`), NOT `/dev/rdsk/cXtYdZs2` (that errors "must be a
-        # block device"). Strip any /dev/rdsk/ or /dev/dsk/ prefix. MEASURED: `zpool create tank c1t0d0`
-        # on an ehci USB disk succeeds and persists across export/import.
-        dev = device
-        for pre in ("/dev/rdsk/", "/dev/dsk/"):
-            if dev.startswith(pre):
-                dev = dev[len(pre):]
-        return "zpool create -f%s tank %s%s" % (lab, dev, x)
-    if fs == "solaris-ufs":
-        # Solaris newfs over the whole disk (bare name, no SMI slice for a USB removable target).
-        # Strip /dev/rdsk|/dev/dsk prefix like solaris-zfs.
-        dev = device
-        for pre in ("/dev/rdsk/", "/dev/dsk/"):
-            if dev.startswith(pre):
-                dev = dev[len(pre):]
-        return "newfs%s %s%s" % (lab, dev, x)
     if fs == "apfs":
         # APFS containers are created on the host with mkapfs (apfsprogs); Editor.mkfs handles
         # this directly because Darwin ships no mkfs_apfs.
