@@ -32,7 +32,7 @@ ASSETS = {
 EVCORE_RELEASE = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
 EVCORE_BASE = ("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/" % EVCORE_RELEASE)
 EVCORE_ASSETS = {
-    "linux": "evcore-linux-amd64",
+    "linux": "evcore-linux-amd64.ko",
     "freebsd": "evcore-freebsd-amd64.ko",
     "netbsd": "evcore-netbsd-amd64.kmod",
 }

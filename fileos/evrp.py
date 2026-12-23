@@ -213,7 +213,7 @@ class EvrpClient:
 
     def stat(self, path: str) -> dict:
         b = self.call(FS_STAT, _blob(path.encode()))
-        rc, size, mode, mtime, is_dir, symlink = struct.unpack_from("<iIQIBB", b, 0)
+        rc, size, mode, mtime, is_dir, symlink = struct.unpack_from("<iQIQBB", b, 0)
         if rc < 0:
             raise EvrpError("evrp stat %s: status %d" % (path, rc))
         return {"size": size, "mode": mode, "mtime": mtime, "is_dir": bool(is_dir),

@@ -137,11 +137,11 @@ jobs:
           osname = os.environ["OSNAME"]
           disk = pathlib.Path("/tmp/cache/disk-%s.raw" % osname)
           if osname == "linux":
-              ev = pathlib.Path("/tmp/evcore/evcore-linux-amd64")
-              target = "/usr/local/bin/evcore"
-              setup = ("chmod 755 /usr/local/bin/evcore; "
-                       "grep -q 'evcore daemon' /etc/init.d/rcS || "
-                       "printf '\n/usr/local/bin/evcore daemon >/dev/null 2>&1 &\n' >> /etc/init.d/rcS; "
+              ev = pathlib.Path("/tmp/evcore/evcore-linux-amd64.ko")
+              target = "/usr/local/bin/evcore.ko"
+              setup = ("chmod 644 /usr/local/bin/evcore.ko; "
+                       "grep -q evcore.ko /etc/init.d/rcS || "
+                       "printf '\n/bin/busybox insmod /usr/local/bin/evcore.ko >/var/log/evcore.log 2>&1\n' >> /etc/init.d/rcS; "
                        "sync")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")

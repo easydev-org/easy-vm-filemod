@@ -148,6 +148,10 @@ REQUIRED = [
     # = PCIe/ACPI 热插拔（q35）：让 ACPI 报热插拔事件（USB 控制器在 PCI 上，q35 需要）。==
     "CONFIG_HOTPLUG_PCI=y",
     "CONFIG_HOTPLUG_PCI_ACPI=y",
+    # The evcore EVRP driver is a loadable kernel module (evcore.ko): modules must be enabled and
+    # the kernel's exported symbol table must NOT be trimmed (otherwise the module has no symbols
+    # to resolve against).
+    "CONFIG_MODULES=y",
 ]
 # 注意：基线是零模块（=m:0），initramfs 不参与挂根；这里不再强制 BLK_DEV_INITRD。
 
