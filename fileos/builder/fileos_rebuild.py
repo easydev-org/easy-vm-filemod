@@ -904,6 +904,10 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
         # storage/net drivers that can be loaded on hotplug).  The kernel modules are the biggest
         # remaining chunk in /kernel (~33 MiB on illumos); devices that are not present cannot be
         # used even if a module were present.
+        # NEVER delete the misc/ + dacf/ modules: they are STUB modules (consconfig, kcf, ...)
+        # pulled on demand by the kernel's stub table (mod_hold_stub) and may not show up in
+        # `modinfo` at the time we run - deleting them makes the next boot panic with
+        # "mod_hold_stub: Couldn't load stub module misc/consconfig".
         # NOTE: only device drivers / filesystems are deleted.  Modules under sys/, strmod/, exec/,
         # sched/ are autoloaded on demand by syscalls (e.g. kaio is loaded by newfs/lockfs and is
         # NOT listed by modinfo at boot) - deleting them breaks newfs/mount.  ramdisk/lofi are also
@@ -916,12 +920,11 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
             "modinfo 2>/dev/null | /usr/bin/awk '{print $6}' | sort -u > /tmp/loaded.txt; "
             "cp /tmp/loaded.txt /tmp/kept.txt; for x in " + _SAFE_MODS + "; do echo $x >> /tmp/kept.txt; done; "
             "kept=0; del=0; "
-            "for d in /kernel/drv/amd64 /kernel/misc/amd64 /kernel/fs/amd64 /kernel/crypto/amd64 "
+            "for d in /kernel/drv/amd64 /kernel/fs/amd64 /kernel/crypto/amd64 "
             "/kernel/mac/amd64 /kernel/socketmod/amd64 /kernel/cc/amd64 /kernel/overlay/amd64 "
             "/usr/kernel/drv/amd64 /usr/kernel/fs/amd64 /usr/kernel/socketmod/amd64 "
-            "/usr/kernel/kmdb/amd64 /platform/i86pc/kernel/drv/amd64 /platform/i86pc/kernel/misc/amd64 "
-            "/platform/i86pc/kernel/mach/amd64 /platform/i86pc/kernel/cpu/amd64 "
-            "/platform/i86pc/kernel/dacf/amd64; do "
+            "/usr/kernel/kmdb/amd64 /platform/i86pc/kernel/drv/amd64 "
+            "/platform/i86pc/kernel/mach/amd64 /platform/i86pc/kernel/cpu/amd64; do "
             "for f in \"$d\"/*; do [ -f \"$f\" ] || continue; b=\"${f##*/}\"; "
             "case \"$d\" in /kernel/crypto/amd64|/platform/i86pc/kernel/cpu/amd64) k=1;; *) k=0;; esac; "
             "if [ $k = 0 ] && ! egrep -s \"^$b$\" /tmp/kept.txt; then rm -f \"$f\"; del=$((del+1)); "
