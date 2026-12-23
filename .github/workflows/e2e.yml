@@ -173,15 +173,14 @@ jobs:
                        "sed -i '/evcore/d' /etc/driver_aliases; sed -i '/evcore/d' /etc/name_to_major; "
                        "rm -f /kernel/drv/evcore.conf /kernel/drv/amd64/evcore.conf; "
                        "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
-                       "if [ -f /opt/easyfsmod/bin/start-agent.sh ]; then "
-                       "printf '#!/bin/sh\\n"
-                       "/usr/bin/sed -i \\'/evcore/d\\' /etc/driver_aliases 2>/dev/null\\n"
-                       "/usr/bin/sed -i \\'/evcore/d\\' /etc/name_to_major 2>/dev/null\\n"
-                       "/usr/sbin/add_drv -i \\'\"pci1af4,1043\"\\' evcore > /var/log/evcore.log 2>&1\\n"
-                       "/usr/bin/pkill -f \\'easy-hypervisor-agent -connect\\' 2>/dev/null\\n"
-                       "/opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\\nexit 0\\n' "
-                       "> /opt/easyfsmod/bin/start-agent.sh; chmod 755 /opt/easyfsmod/bin/start-agent.sh; fi; "
-                       "sync")
+                       "sync; echo SETUP_OK")
+              _il_start = ("#!/bin/sh\n"
+                           "/usr/bin/sed -i '/evcore/d' /etc/driver_aliases 2>/dev/null\n"
+                           "/usr/bin/sed -i '/evcore/d' /etc/name_to_major 2>/dev/null\n"
+                           "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore > /var/log/evcore.log 2>&1\n"
+                           "/usr/bin/pkill -f 'easy-hypervisor-agent -connect' 2>/dev/null\n"
+                           "/opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
+                           "exit 0\n")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
               target = "/boot/modules/evcore.ko"
@@ -200,6 +199,11 @@ jobs:
           try:
               a.start(agent_timeout=300)
               a.agent().write(target, ev.read_bytes())
+              if osname == "illumos":
+                  try:
+                      a.agent().write("/opt/easyfsmod/bin/start-agent.sh", _il_start.encode())
+                  except Exception:
+                      pass
               rc, out = a.agent().exec(setup, timeout=60)
               assert rc == 0, out
           finally:
