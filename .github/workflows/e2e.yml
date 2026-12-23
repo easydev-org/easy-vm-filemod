@@ -92,6 +92,8 @@ jobs:
             fs: ext4
           - os: freebsd
             fs: ufs2
+          - os: netbsd
+            fs: ffs
     steps:
       - uses: actions/checkout@v4
 
@@ -142,6 +144,18 @@ jobs:
               setup = ("chmod 644 /usr/local/bin/evcore.ko; "
                        "grep -q evcore.ko /etc/init.d/rcS || "
                        "printf '\n/bin/busybox insmod /usr/local/bin/evcore.ko >/var/log/evcore.log 2>&1\n' >> /etc/init.d/rcS; "
+                       "sync")
+          elif osname == "netbsd":
+              ev = pathlib.Path("/tmp/evcore/evcore-netbsd-amd64.kmod")
+              target = "/usr/local/bin/evcore.kmod"
+              setup = ("chmod 644 /usr/local/bin/evcore.kmod; "
+                       "printf '#!/bin/sh\n#\n# PROVIDE: evcore\n# REQUIRE: NETWORKING\n#\n"
+                       ". /etc/rc.subr\nname=\"evcore\"\nrcvar=$name\n: ${evcore:=NO}\n"
+                       "start_cmd=\"evcore_start\"\nevcore_start()\n{\n"
+                       "    /sbin/modload /usr/local/bin/evcore.kmod > /var/log/evcore.log 2>&1\n}\n"
+                       "load_rc_config $name\nrun_rc_command \"$1\"\n' > /etc/rc.d/evcore; "
+                       "chmod 755 /etc/rc.d/evcore; "
+                       "grep -q '^evcore=YES' /etc/rc.conf || printf '\nevcore=YES\n' >> /etc/rc.conf; "
                        "sync")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")

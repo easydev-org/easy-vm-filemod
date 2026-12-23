@@ -422,13 +422,30 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
         ">/var/log/easyvm-agent.log 2>&1 &\n}\n"
         "load_rc_config $name\nrun_rc_command \"$1\"\n")
     rcd.chmod(0o755)
+    # easy-vm-virtio EVRP kmod: detaches the in-tree virtio_pci for the virtio-serial function
+    # and serves EVRP on the "fileos" port.
+    from .fileos_agent import fetch_evcore
+    evcore = fetch_evcore(work, "netbsd")
+    evdst = root / "usr/local/bin/evcore.kmod"
+    shutil.copy2(evcore, evdst)
+    evdst.chmod(0o644)
+    rcd_ev = root / "etc/rc.d/evcore"
+    rcd_ev.write_text(
+        "#!/bin/sh\n#\n# PROVIDE: evcore\n# REQUIRE: rtsold dhcpcd\n#\n"
+        ". /etc/rc.subr\nname=\"evcore\"\nrcvar=$name\n"
+        ": ${evcore:=NO}\n"
+        "start_cmd=\"evcore_start\"\n"
+        "evcore_start()\n{\n"
+        "    /sbin/modload /usr/local/bin/evcore.kmod > /var/log/evcore.log 2>&1\n}\n"
+        "load_rc_config $name\nrun_rc_command \"$1\"\n")
+    rcd_ev.chmod(0o755)
     rcc = root / "etc/rc.conf"
     t = rcc.read_text() if rcc.exists() else ""
     # replace existing keys (the etc set ships rc_configured=NO) instead of only appending missing ones
     want = {'hostname': 'hostname=FileOS', 'dhcpcd': 'dhcpcd=YES',
             'dhcpcd_flags': 'dhcpcd_flags="-qM vioif0"', 'auto_ifconfig': 'auto_ifconfig=YES',
             'sshd': 'sshd=NO', 'sendmail': 'sendmail=NO', 'rc_configured': 'rc_configured=YES',
-            'easyvm_agent': 'easyvm_agent=YES'}
+            'easyvm_agent': 'easyvm_agent=YES', 'evcore': 'evcore=YES'}
     out = []
     for l in t.splitlines():
         k = l.split("=")[0].strip() if "=" in l and not l.lstrip().startswith("#") else None
