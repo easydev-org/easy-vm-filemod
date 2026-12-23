@@ -96,6 +96,9 @@ class Editor:
             # OpenBSD/DragonFly: appliance 根 sd0/da0，目标第二块 virtio-blk = sd1/da1。
             "openbsd": "/dev/sd1",
             "dragonfly": "/dev/da1",
+            # Darwin: the APFS volume node (diskNsM) is synthesized after attach; discover in
+            # _resolve_apfs_device() / hotplug diff.
+            "darwin": "",
         }.get(self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
@@ -197,6 +200,14 @@ class Editor:
     def _hotplug_detach(self) -> None:
         if self.app is None or self._hotplug_dev_id is None:
             return
+        if self._appliance_name == "darwin":
+            # Release any auto-mount at /Volumes and our mount point so the USB backend can be
+            # detached (blockdev-del fails with "node in use" while the volume is mounted).
+            try:
+                self.run("sync; umount %s 2>/dev/null; for v in /Volumes/*; do [ -L \"$v\" ] && continue; "
+                         "umount \"$v\" 2>/dev/null || true; done; true", timeout=120)
+            except Exception:  # noqa: BLE001
+                pass
         # illumos: the target carries a ZFS pool (`tank`). Pulling the disk with the pool still
         # imported wedges the SCSI/ZFS stack and the agent stops answering — which broke the SECOND
         # open() (its probe loop raised every round). Export/destroy non-root pools FIRST so the disk
@@ -294,6 +305,13 @@ class Editor:
                 if _re.fullmatch(r"c[0-9]+(?:t[0-9]+)?d[0-9]+", nm):
                     names.append(nm)
             return sorted(set(names))
+        elif app == "darwin":
+            # PureDarwin: attached disk -> /dev/diskN (whole) and synthesized APFS volume
+            # /dev/diskNsM. Return the volume nodes so hot-plug diffing sees the new one.
+            code, out = self.run("ls /dev/disk*s* 2>/dev/null")
+            import re as _re
+            return sorted({x.strip() for x in out.split()
+                           if _re.fullmatch(r"/dev/disk[0-9]+s[0-9]+", x.strip())})
         else:  # linux / debian
             cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
         code, out = self.run(cmd)
@@ -376,20 +394,25 @@ class Editor:
             machine = "q35,accel=kvm,vmport=off"
             boot_mode = "firmware"
         elif self._appliance_name in ("debian", "freebsd", "netbsd", "openbsd",
-                                      "illumos", "omnios", "dragonfly", "solaris"):
+                                      "illumos", "omnios", "dragonfly", "solaris", "darwin"):
             # every appliance is a firmware-self-booting GPT disk now (no -kernel / no PVH).
             boot_mode = "firmware"
             machine = "q35,accel=kvm,vmport=off"
+        cpu = self._cpu
+        if self._appliance_name == "darwin" and (not cpu or "vendor=GenuineIntel" not in cpu):
+            # XNU keys early AppleAPIC setup off the GenuineIntel vendor string; qemu64/AMD panic.
+            cpu = "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc"
         self.app = Appliance(self.work,
                              kernel=self._kernel if boot_mode == "direct" else None,
                              appliance_disk=self._appliance_disk,
                              target=target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
-                             accel=self._accel, cpu=self._cpu, machine=machine,
+                             accel=self._accel, cpu=cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
                              hotplug_usb=self.hotplug,
                              # Solaris 11.4's vtionet does not attach to qemu virtio-net-pci; use e1000.
-                             nic=("e1000" if self._appliance_name == "solaris" else None),
+                             # PureDarwin uses e1000 for configd/agent too.
+                             nic=("e1000" if self._appliance_name in ("solaris", "darwin") else None),
                              # DragonFly 6.4 and Solaris 11.4 ship xHCI drivers that do NOT enumerate
                              # QEMU's emulated USB3 disk (measured; QEMU xhci also lacks the USBSTS PCD
                              # bit). Both DO enumerate a USB2 (EHCI) disk fine, incl. runtime hotplug
@@ -435,6 +458,18 @@ class Editor:
         # 不能用 _resolve_device()（它给的是挂载用的 /dev/sd1a）；netbsd 同理：mkfs_command 内部
         # 把 /dev/ldN 转成 /dev/rldN 再拼 'a'，若传进去的已是 /dev/ld1a 会变成 /dev/rld1aa（实测
         # `newfs /dev/rld1aad: No such file`）。所以 netbsd 也用整盘 self._device。
+        if self.fs == "apfs":
+            # Darwin has no mkfs_apfs: create the container on the host with mkapfs (apfsprogs)
+            # then re-attach so XNU re-probes the media and publishes the synthesized volume.
+            import shutil as _sh
+            mkapfs = _sh.which("mkapfs")
+            if not mkapfs:
+                raise SystemExit("easyfsmod: apfs mkfs needs mkapfs (apfsprogs) on the host")
+            subprocess.run([mkapfs, "-L", label or "FileOS", str(self.target)], check=True)
+            if self.hotplug:
+                self._hotplug_detach()
+                self._hotplug_attach()
+            return self
         if self._appliance_name in ("openbsd", "netbsd", "dragonfly"):
             dev = self._device
         else:
@@ -491,6 +526,14 @@ class Editor:
         ext4/xfs 直接挂。传 `subvol=` 可显式指定，跳过探测。
         """
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
+        if self.fs == "apfs":
+            # diskarbitrationd may have auto-mounted the volume at /Volumes/<label>; release it
+            # so our explicit mount owns the volume.
+            self.run("for v in /Volumes/*; do [ -L \"$v\" ] && continue; umount \"$v\" 2>/dev/null || true; done; true")
+            dev = self._resolve_apfs_device()
+            self._must("mount -t apfs %s %s" % (dev, self.mount_point), "mount " + dev)
+            self._mounted = True
+            return self
         dev = self._resolve_device()
         if self.fs == "btrfs":
             self._mount_btrfs(dev, subvol)
@@ -681,6 +724,23 @@ class Editor:
         print("easyfsmod: solaris 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
         return dev
 
+    def _resolve_apfs_device(self) -> str:
+        """Darwin: the synthesized APFS volume node (/dev/diskNsM, N>=1) on the attached disk."""
+        if self._device and self._device.startswith("/dev/disk"):
+            return self._device
+        import re as _re
+        deadline = __import__("time").time() + 60
+        while __import__("time").time() < deadline:
+            st, out = self.run("ls /dev/disk*s* 2>/dev/null")
+            for nm in out.split():
+                nm = nm.strip()
+                m = _re.fullmatch(r"/dev/disk([1-9][0-9]*)s[0-9]+", nm)
+                if m:
+                    self._device = nm
+                    return nm
+            __import__("time").sleep(1)
+        raise SystemExit("easyfsmod: apfs volume device never appeared on darwin")
+
     def _resolve_device(self) -> str:
         """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
         if self._resolved_device:
@@ -696,6 +756,9 @@ class Editor:
             # zpool status rpool to exclude the boot disk). Only used for solaris-zfs/solaris-ufs.
             if self._appliance_name == "solaris":
                 self._resolved_device = self._resolve_solaris_device()
+                return self._resolved_device
+            if self._appliance_name == "darwin":
+                self._resolved_device = self._resolve_apfs_device()
                 return self._resolved_device
             # NetBSD FFS lives on disklabel partition 'a' (we disklabel + newfs the raw 'a' in
             # appliance.mkfs_command), so the mountable device is /dev/ld1a, not the whole disk.

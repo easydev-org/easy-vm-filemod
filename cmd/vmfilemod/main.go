@@ -203,7 +203,7 @@ func runEdit(args []string, scriptMode bool) {
 	work := fs.String("work", envOr("VMFILEMOD_WORK", ""), "work dir")
 	cache := fs.String("cache", envOr("VMFILEMOD_CACHE", "/var/cache/easy-vm-filemod"), "appliance cache dir")
 	appliance := fs.String("appliance", "", "local appliance raw or .zst")
-	cpu := fs.String("cpu", envOr("VMFILEMOD_CPU", vm.DefaultCPU), "CPU model")
+	cpu := fs.String("cpu", envOr("VMFILEMOD_CPU", ""), "CPU model (default: qemu64; darwin/apfs: Skylake-Client-v4 with GenuineIntel)")
 	mem := fs.Int("mem", 2048, "memory MiB")
 	smp := fs.Int("smp", 1, "vCPUs")
 	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")

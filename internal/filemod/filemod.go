@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,8 +19,8 @@ import (
 
 // FS describes how a target filesystem is made and mounted by an appliance OS.
 type FS struct {
-	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, illumos-ufs, illumos-zfs, solaris-ufs, solaris-zfs
-	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, solaris
+	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, apfs, illumos-ufs, illumos-zfs, solaris-ufs, solaris-zfs
+	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, solaris, darwin
 	Partition bool   // mount a disklabel/partition 'a' node rather than the whole disk
 }
 
@@ -37,10 +38,14 @@ var Supported = map[string]FS{
 	"ufs2":          {Name: "ufs2", OS: "freebsd"},
 	"hammer2":       {Name: "hammer2", OS: "dragonfly"},
 	"dragonfly-ufs": {Name: "dragonfly-ufs", OS: "dragonfly"},
-	"illumos-ufs":   {Name: "illumos-ufs", OS: "illumos"},
-	"illumos-zfs":   {Name: "illumos-zfs", OS: "illumos"},
-	"solaris-ufs":   {Name: "solaris-ufs", OS: "solaris"},
-	"solaris-zfs":   {Name: "solaris-zfs", OS: "solaris"},
+	// APFS: mounted read-write by the PureDarwin (Darwin/XNU) appliance, which ships Apple's
+	// APFS filesystem kext. New containers are created on the host with mkapfs (apfsprogs)
+	// because Darwin has no mkfs_apfs; existing containers are mounted and modified in the guest.
+	"apfs":         {Name: "apfs", OS: "darwin"},
+	"illumos-ufs":  {Name: "illumos-ufs", OS: "illumos"},
+	"illumos-zfs":  {Name: "illumos-zfs", OS: "illumos"},
+	"solaris-ufs":  {Name: "solaris-ufs", OS: "solaris"},
+	"solaris-zfs":  {Name: "solaris-zfs", OS: "solaris"},
 }
 
 // Editor drives one appliance VM and an attached target disk.
@@ -128,6 +133,19 @@ func (e *Editor) Open(source, format string) error {
 			return err
 		}
 	}
+	if e.FS.Name == "apfs" {
+		// Darwin synthesizes an APFS container disk + volume disk (diskN -> diskN+1sM) from the
+		// attached raw disk, so there is no single stable block-device name to discover here.
+		// Mount() scans /dev/disk*s* for the APFS volume once the target is attached.
+		a, err := e.VM.Attach(source, format)
+		if err != nil {
+			return err
+		}
+		e.att = a
+		e.seq++
+		e.Device = ""
+		return nil
+	}
 	// Record the disk list BEFORE hot-plugging: the guest can enumerate the new device within
 	// milliseconds, so taking the baseline after Attach() races and hides the target.
 	baseline := e.diskSet()
@@ -155,6 +173,11 @@ func (e *Editor) Close() {
 	if e.att != nil {
 		if e.FS.OS == "illumos" || e.FS.OS == "solaris" {
 			_, _, _ = e.VM.Exec("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; done; true", 60*time.Second)
+		}
+		if e.FS.Name == "apfs" {
+			// diskarbitrationd may have auto-mounted the APFS volume under /Volumes; release
+			// every mount so QEMU can detach the USB block backend cleanly.
+			_, _, _ = e.VM.Exec("sync; umount /mnt 2>/dev/null; for v in /Volumes/*; do [ -L \"$v\" ] || umount \"$v\" 2>/dev/null || true; done; true", 60*time.Second)
 		}
 		_ = e.att.Detach()
 		e.att = nil
@@ -350,7 +373,7 @@ func shellQuote(s string) string {
 // Mkfs creates the filesystem on the target device using the appliance's native tool.
 func (e *Editor) Mkfs(label, extra string) error {
 	dev := e.Device
-	if dev == "" {
+	if dev == "" && e.FS.Name != "apfs" {
 		return fmt.Errorf("no disk attached (Open first)")
 	}
 	lab := ""
@@ -363,6 +386,35 @@ func (e *Editor) Mkfs(label, extra string) error {
 	}
 	var cmd string
 	switch e.FS.Name {
+	case "apfs":
+		// Darwin ships no mkfs_apfs. Create the APFS container on the host with mkapfs
+		// (apfsprogs), preserving the existing image size/contents, then re-attach so XNU
+		// re-probes the media and publishes the synthesized container/volume devices.
+		if label == "" {
+			label = "FileOS"
+		}
+		mkapfs, err := exec.LookPath("mkapfs")
+		if err != nil {
+			return fmt.Errorf("apfs mkfs needs mkapfs (apfsprogs) on the host: %w", err)
+		}
+		if e.att == nil || e.att.Path == "" {
+			return fmt.Errorf("apfs mkfs: no attached target image")
+		}
+		out, err := exec.Command(mkapfs, "-L", label, e.att.Path).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("mkapfs %s: %w: %s", e.att.Path, err, string(out))
+		}
+		path, format := e.att.Path, e.att.Format
+		_ = e.att.Detach()
+		e.att = nil
+		time.Sleep(2 * time.Second)
+		a, err := e.VM.Attach(path, format)
+		if err != nil {
+			return fmt.Errorf("apfs mkfs: re-attach after mkapfs: %w", err)
+		}
+		e.att = a
+		e.Device = ""
+		return nil
 	case "ext4":
 		cmd = fmt.Sprintf("mkfs.ext4 -F%s %s%s", lab, dev, x)
 	case "xfs":
@@ -412,6 +464,12 @@ func (e *Editor) Mount(partDevice, subvol string) error {
 	if partDevice != "" {
 		dev = partDevice
 	}
+	if e.FS.Name == "apfs" {
+		if e.Device == "" {
+			dev = ""
+		}
+		return e.mountAPFS(dev)
+	}
 	if e.FS.Name == "btrfs" {
 		return e.mountBtrfs(dev, subvol)
 	}
@@ -434,6 +492,44 @@ func (e *Editor) Mount(partDevice, subvol string) error {
 	}
 	e.Mounted = true
 	e.subvol = subvol
+	return nil
+}
+
+// mountAPFS finds the APFS volume on the hot-plugged disk and mounts it at MountPt.
+// Darwin's diskarbitrationd often auto-mounts the volume at /Volumes/<label>; we unmount that
+// first so our explicit mount owns the volume and Umount() can release it before detach.
+func (e *Editor) mountAPFS(dev string) error {
+	if dev == "" {
+		// Wait for the synthesized APFS volume node (diskNsM) to appear after attach. Skip disk0
+		// (the appliance root) and whole-disk nodes (disk1 / synthesized container disk2): only a
+		// slice/volume node can be handed to mount -t apfs.
+		volRe := regexp.MustCompile(`^/dev/disk[1-9][0-9]*s[0-9]+$`)
+		deadline := time.Now().Add(60 * time.Second)
+		for time.Now().Before(deadline) {
+			_, o, _ := e.VM.Exec("ls /dev/disk*s* 2>/dev/null", 30*time.Second)
+			for _, ln := range strings.Fields(o) {
+				if volRe.MatchString(ln) {
+					dev = ln
+					break
+				}
+			}
+			if dev != "" {
+				break
+			}
+			time.Sleep(1 * time.Second)
+		}
+		if dev == "" {
+			return fmt.Errorf("apfs: volume device never appeared")
+		}
+	}
+	// Release any auto-mount (diskarbitrationd) of this volume.
+	_, _ = e.Must("for v in /Volumes/*; do [ -L \"$v\" ] && continue; umount \"$v\" 2>/dev/null || true; done; true", time.Minute)
+	if _, err := e.Must(fmt.Sprintf("mount -t apfs %s %s", dev, e.MountPt), time.Minute); err != nil {
+		return err
+	}
+	e.Device = dev
+	e.Mounted = true
+	e.subvol = ""
 	return nil
 }
 

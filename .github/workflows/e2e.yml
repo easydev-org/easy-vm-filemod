@@ -62,6 +62,8 @@ jobs:
               ("dragonfly", ["hammer2"]),
               ("illumos", ["illumos-ufs", "illumos-zfs"]),
               ("solaris", ["solaris-ufs", "solaris-zfs"]),
+              # PureDarwin appliance: APFS read/write via Apple's APFS kext in XNU.
+              ("darwin", ["apfs"]),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -92,7 +94,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat apfsprogs
 
       - name: Require KVM
         run: |

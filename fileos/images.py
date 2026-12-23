@@ -53,6 +53,8 @@ IMAGES = {
     # 运行时 device_add 不被 devfsadm 感知（editor 默认 usb_ctrl=usb-ehci for solaris）。
     "solaris-zfs": ("solaris", "", ""),
     "solaris-ufs": ("solaris", "", ""),
+    # APFS: PureDarwin (Darwin/XNU) appliance, firmware self-booting; ships Apple's APFS kext.
+    "apfs": ("darwin", "", ""),
 }
 
 
@@ -78,7 +80,7 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
     raw_name = "easyfsmod-%s.raw" % appliance
     # firmware appliances (debian/openbsd/illumos/omnios/dragonfly/solaris) have NO kernel artifact:
     # the appliance disk carries its own bootloader (GRUB/loader/bootx64 etc.).
-    needs_kernel = appliance not in ("debian", "openbsd", "illumos", "omnios", "dragonfly", "solaris")
+    needs_kernel = appliance not in ("debian", "openbsd", "illumos", "omnios", "dragonfly", "solaris", "darwin")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)

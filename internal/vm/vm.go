@@ -44,6 +44,10 @@ var Profiles = map[string]Profile{
 	// 11.4 (no PCI function appears at all), but EHCI (USB2) does: storage@1 -> scsa2usb ->
 	// /dev/rdsk/cXtYdZ after devfsadm. So Solaris uses usb-ehci.
 	"solaris": {OS: "solaris", UsbCtrl: "usb-ehci", UsbBus: "ehci.0", NIC: "e1000"},
+	// PureDarwin (Darwin/XNU) appliance: OVMF + virtio-blk, e1000 NIC (the PureDarwin minimal image
+	// has no virtio-net driver wired to configd). XNU's early AppleAPIC setup requires the
+	// GenuineIntel vendor string; the caller (filemod) pins the CPU model when OS == "darwin".
+	"darwin": {OS: "darwin", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "e1000"},
 }
 
 // DefaultCPU is the vendor-neutral x86-64 baseline (QEMU's generic model, no Intel-only SEP/TSX).
@@ -110,7 +114,14 @@ func Start(cfg Config) (*VM, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown OS %q", cfg.OS)
 	}
-	if cfg.CPU == "" {
+	if cfg.OS == "darwin" {
+		// XNU keys early AppleAPIC setup off the GenuineIntel vendor string; the vendor-neutral
+		// qemu64 model (and AMD models) panic before launchd. Pin a modern Intel model with the
+		// GenuineIntel vendor (no AVX-512; matches the e2e-scratch Darwin VM).
+		if cfg.CPU == "" || !strings.Contains(cfg.CPU, "vendor=GenuineIntel") {
+			cfg.CPU = "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc"
+		}
+	} else if cfg.CPU == "" {
 		cfg.CPU = DefaultCPU
 	}
 	if cfg.MemMiB == 0 {

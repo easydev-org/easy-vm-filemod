@@ -39,6 +39,9 @@ FAMILY = {
     # Solaris: its own zpool/zfs and newfs (ZFS rpool root / UFS).
     "solaris-zfs": "bsd",
     "solaris-ufs": "bsd",
+    # APFS: PureDarwin (Darwin/XNU) appliance mounts it read-write; containers are created on the
+    # host with mkapfs (apfsprogs), since Darwin has no mkfs_apfs.
+    "apfs": "darwin",
 }
 
 
@@ -129,4 +132,8 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
             if dev.startswith(pre):
                 dev = dev[len(pre):]
         return "newfs%s %s%s" % (lab, dev, x)
+    if fs == "apfs":
+        # APFS containers are created on the host with mkapfs (apfsprogs); Editor.mkfs handles
+        # this directly because Darwin ships no mkfs_apfs.
+        raise SystemExit("easyfsmod: apfs mkfs is done on the host with mkapfs")
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)

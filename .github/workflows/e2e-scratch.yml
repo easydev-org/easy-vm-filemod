@@ -64,7 +64,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*prod*
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            gdisk makefs genisoimage grub-efi-amd64-bin grub-common
+            gdisk makefs genisoimage grub-efi-amd64-bin grub-common socat apfsprogs
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
@@ -465,6 +465,58 @@ jobs:
                       try: p.kill()
                       except Exception: pass
                   try: srv.close()
+                  except Exception: pass
+
+              # APFS target: the PureDarwin appliance ships Apple's APFS kext; create a fresh
+              # container with mkapfs (apfsprogs) and mount/write/read it through the Darwin VM.
+              img = work / "apfs-target.img"
+              subprocess.run(["truncate", "-s", "128M", str(img)], check=True)
+              subprocess.run(["mkapfs", "-L", "FILEOSAPFS", str(img)], check=True)
+              vars2 = work / "ovmf_vars_apfs.fd"
+              shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", vars2)
+              qmp2 = work / "darwin-apfs.qmp"
+              cmd2 = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                      "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc",
+                      "-smp", "2", "-m", "2048",
+                      "-display", "none", "-serial", "file:%s" % (work / "console-apfs.log"),
+                      "-qmp", "unix:%s,server=on,wait=off" % qmp2,
+                      "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                      "-drive", "if=pflash,format=raw,file=%s" % vars2,
+                      "-drive", "file=%s,if=none,format=raw,id=d" % disk,
+                      "-device", "virtio-blk-pci,drive=d,bootindex=0",
+                      "-drive", "file=%s,if=none,format=raw,id=t" % img,
+                      "-device", "virtio-blk-pci,drive=t,bootindex=1",
+                      "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+              srv2 = ReverseAgentServer(47590).start()
+              p2 = subprocess.Popen(cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  deadline = time.time() + 300
+                  while time.time() < deadline:
+                      if srv2.conn is not None and srv2.healthz():
+                          break
+                      time.sleep(2)
+                  else:
+                      raise SystemExit("darwin apfs: agent never answered on :47590")
+                  a2 = srv2.agent()
+                  def sh2(c, t=120):
+                      rc, o = a2.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  sh2("for v in /Volumes/*; do [ -L \"$v\" ] && continue; umount \"$v\" 2>/dev/null || true; done; mkdir -p /mnt")
+                  o = sh2("mount -t apfs /dev/disk2s1 /mnt 2>&1; echo mrc=$?; mount")
+                  assert "mrc=0" in o, "apfs mount failed: %s" % o
+                  sh2("echo apfs-persist > /mnt/marker.txt && sync && cat /mnt/marker.txt")
+                  sh2("sync; umount /mnt")
+                  o = sh2("mount -t apfs /dev/disk2s1 /mnt && cat /mnt/marker.txt")
+                  assert "apfs-persist" in o, "apfs persisted write failed: %s" % o
+                  print("ALL PASSED: apfs mount/write/read on PureDarwin")
+              finally:
+                  try: p2.terminate(); p2.wait(5)
+                  except Exception:
+                      try: p2.kill()
+                      except Exception: pass
+                  try: srv2.close()
                   except Exception: pass
               raise SystemExit(0)
           a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,

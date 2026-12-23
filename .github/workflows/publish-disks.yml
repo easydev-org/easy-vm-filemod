@@ -59,6 +59,7 @@ jobs:
             [dragonfly]=dragonfly_rust.zst
             [illumos]=illumos_rust.zst
             [solaris]=solaris_final.zst
+            [darwin]=darwin_rust.zst
           )
           declare -A TITLES=(
             [linux]=FileOS-1.0-linux-amd64
@@ -68,8 +69,9 @@ jobs:
             [dragonfly]=FileOS-1.0-dragonfly-amd64
             [illumos]=FileOS-1.0-illumos-amd64
             [solaris]=FileOS-1.0-solaris-amd64
+            [darwin]=FileOS-1.0-darwin-amd64
           )
-          for os in linux netbsd openbsd freebsd dragonfly illumos solaris; do
+          for os in linux netbsd openbsd freebsd dragonfly illumos solaris darwin; do
             if [ -n "$ONLY" ] && [ "$os" != "$ONLY" ]; then continue; fi
             echo "=== $os ==="
             python3 scripts/build-oci.py "assets/${FILES[$os]}" "${TITLES[$os]}" "/tmp/oci-$os"

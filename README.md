@@ -138,6 +138,7 @@ Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:dis
 | dragonfly | hammer2, dragonfly-ufs |
 | illumos | illumos-ufs, illumos-zfs |
 | solaris | solaris-ufs, solaris-zfs |
+| darwin | apfs (read/write via PureDarwin; new containers created on host with `mkapfs`) |
 
 ## Usage
 
@@ -145,8 +146,9 @@ Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:dis
 go build -o vmfilemod ./cmd/vmfilemod
 vmfilemod pull linux
 vmfilemod edit --fs ext4 --source disk.raw --mkfs --put ./hello.txt:/hello.txt --ls /
+vmfilemod edit --fs apfs --source apfs.img --appliance darwin-app.raw --mount --ls / --put ./hello.txt:/hello.txt
 vmfilemod script --fs ext4 --source disk.raw --script ops.json
 ```
 
-Requires `/dev/kvm`, `qemu-system-x86_64` (q35/OVMF), OVMF pflash (`OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`)
-and `zstd`.
+Requires `/dev/kvm`, `qemu-system-x86_64` (q35/OVMF), OVMF pflash (`OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`),
+`zstd`, `socat` (default unix agent mode), and `apfsprogs` (`mkapfs`) for `--fs apfs --mkfs`.
