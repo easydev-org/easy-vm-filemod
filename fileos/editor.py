@@ -31,6 +31,7 @@ import shlex
 import subprocess
 
 from .launch import Appliance
+from .images import image_for
 
 MOUNT_POINT = "/mnt"
 
@@ -72,7 +73,6 @@ class Editor:
         #   partition="auto"   扫分区：按 fstype==fs 匹配，优先能挂到根（含 etc/ 或 btrfs 的 @）的那个
         self._partition = partition
         self._resolved_device: str | None = None
-        from .images import image_for
         self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd / netbsd / openbsd / dragonfly / omnios / darwin
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
@@ -80,7 +80,7 @@ class Editor:
         if self._appliance_name != "host" and (kernel is None or appliance_disk is None or append is None):
             # openbsd/illumos/omnios/dragonfly/darwin/debian pass no kernel (firmware-booted);
             # appliance_paths returns (disk, None) for them, so auto-resolving gives the caller the disk.
-            from .images import image_for, appliance_paths
+            from .images import appliance_paths
             spec = image_for(fs)
             if appliance_disk is None:
                 raw, kpath = appliance_paths(spec["appliance"], self.work)
