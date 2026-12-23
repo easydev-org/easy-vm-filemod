@@ -129,10 +129,12 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
         shim_base = "https://raw.githubusercontent.com/%s/%s/" % (repo, ref)
         shim_dir = work / "shims"
         shim_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("evcore.c", "evcore_abi.h", "build-in-openbsd.sh"):
+        for name, rel in (("evcore.c", "shims/openbsd/evcore.c"),
+                          ("evcore_abi.h", "shims/common/evcore_abi.h"),
+                          ("build-in-openbsd.sh", "shims/openbsd/build-in-openbsd.sh")):
             dest = shim_dir / name
             if not dest.exists() or dest.stat().st_size == 0:
-                _fetch(shim_base + "shims/openbsd/" + name, dest)
+                _fetch(shim_base + rel, dest)
         core = shim_dir / "virtio_core_kmod.o"
         if not core.exists() or core.stat().st_size == 0:
             rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
