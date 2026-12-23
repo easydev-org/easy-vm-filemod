@@ -398,6 +398,7 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
     from .fileos_agent import fetch_evcore
     evcore = fetch_evcore(work, "netbsd")
     evdst = root / "usr/local/bin/evcore.kmod"
+    evdst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(evcore, evdst)
     evdst.chmod(0o644)
     rcd_ev = root / "etc/rc.d/evcore"
