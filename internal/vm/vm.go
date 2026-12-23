@@ -244,20 +244,30 @@ func Start(cfg Config) (*VM, error) {
 		// appliance raw, so several appliance instances can share one cached image concurrently.
 		"-drive", "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl,snapshot=on",
 		"-device", "virtio-blk-pci,drive=appl,bootindex=0",
-		"-device", prof.UsbCtrl + ",id=" + strings.TrimSuffix(prof.UsbBus, ".0"),
 	}
+	// Keep the NIC in the same PCI slot as before for the agent modes (illumos vioif is picky
+	// about the slot; changing device order broke its boot in e2e).
+	if !virtioSerial {
+		// hostfwd kept for legacy HTTP agents; the reverse agent dials 10.0.2.2:47590 directly.
+		args = append(args,
+			"-netdev", netdev+guestfwd,
+			"-device", prof.NIC+",netdev=agentnet",
+		)
+	} else if prof.OS == "illumos" {
+		// The illumos appliance still ships the Rust agent and its boot script waits for DHCP
+		// on vioif0; keep the NIC (no guestfwd) while EVRP is being rolled out there.
+		args = append(args,
+			"-netdev", "user,id=agentnet",
+			"-device", prof.NIC+",netdev=agentnet",
+		)
+	}
+	args = append(args, "-device", prof.UsbCtrl+",id="+strings.TrimSuffix(prof.UsbBus, ".0"))
 	if virtioSerial {
 		// QEMU dials our unix listener (server=off) and bridges the bytes to the guest port.
 		args = append(args,
 			"-chardev", "socket,id=evrp,path="+evSock+",server=off",
 			"-device", "virtio-serial-pci-non-transitional",
 			"-device", "virtserialport,chardev=evrp,name=fileos",
-		)
-	} else {
-		// hostfwd kept for legacy HTTP agents; the reverse agent dials 10.0.2.2:47590 directly.
-		args = append(args,
-			"-netdev", netdev+guestfwd,
-			"-device", prof.NIC+",netdev=agentnet",
 		)
 	}
 	v := &VM{cfg: cfg, prof: prof, work: cfg.WorkDir, rev: rev, console: console}
