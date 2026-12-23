@@ -287,11 +287,13 @@ func (e *Editor) diskSet() map[string]bool {
 	switch e.FS.OS {
 	case "linux":
 		cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
-	case "netbsd", "openbsd":
+	case "netbsd":
 		// /dev has STATIC sd0..7 / ld0..7 nodes created by MAKEDEV even when no disk is attached
 		// (NetBSD's slim appliance lacks sysctl), so a name-only list would mask the newly
 		// hot-plugged disk reusing the lowest name (sd0). Probe which nodes really open.
 		cmd = "for d in /dev/sd[0-9] /dev/ld[0-9]; do dd if=$d of=/dev/null bs=512 count=1 2>/dev/null && echo $d; done"
+	case "openbsd":
+		cmd = "sysctl -n hw.disknames 2>/dev/null"
 	case "freebsd":
 		cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
 	case "dragonfly":
