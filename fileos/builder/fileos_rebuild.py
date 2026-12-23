@@ -304,6 +304,16 @@ def build_linux(work: pathlib.Path, old_disk: pathlib.Path, kernel_vmlinux: path
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(agent, dst)
     dst.chmod(0o755)
+    # easy-vm-virtio EVRP daemon: drives the virtio-serial-pci-non-transitional function directly
+    # (unbinds the in-kernel virtio-pci driver) and serves EVRP on the "fileos" port.
+    from .fileos_agent import fetch_evcore
+    evcore = fetch_evcore(work, "linux")
+    evdst = tree / "usr/local/bin/evcore"
+    shutil.copy2(evcore, evdst)
+    evdst.chmod(0o755)
+    rcs = tree / "etc/init.d/rcS"
+    if rcs.exists() and "evcore daemon" not in rcs.read_text():
+        rcs.write_text(rcs.read_text() + "/usr/local/bin/evcore daemon >/dev/null 2>&1 &\n")
     # slim + purge package manager
     slim_and_report(tree, "linux")
     for rel in ("sbin/apk", "usr/bin/ssl_client", "bin/kmod", "usr/sbin/kmod", "lib/apk", "etc/apk",
@@ -505,8 +515,17 @@ def build_freebsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     dst.chmod(0o755)
     (root / "usr/local/bin/easyvm-agent").unlink(missing_ok=True)
     (root / "etc/rc.local").write_text(
-        "#!/bin/sh\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n")
+        "#!/bin/sh\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
+        "kldload /boot/modules/evcore.ko 2>/dev/null\n")
     (root / "etc/rc.local").chmod(0o755)
+    # easy-vm-virtio EVRP driver (kmod): detaches the in-tree virtio_pci for the virtio-serial
+    # function and serves EVRP on the "fileos" port.
+    from .fileos_agent import fetch_evcore
+    evcore = fetch_evcore(work, "freebsd")
+    (root / "boot/modules").mkdir(parents=True, exist_ok=True)
+    evdst = root / "boot/modules/evcore.ko"
+    shutil.copy2(evcore, evdst)
+    evdst.chmod(0o755)
     rcc = root / "etc/rc.conf"
     t = rcc.read_text() if rcc.exists() else ""
     for line in ('hostname="FileOS"', 'ifconfig_vtnet0="DHCP"', 'sshd_enable="NO"',

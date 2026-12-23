@@ -45,7 +45,8 @@ class Editor:
                  partition: int | str | None = None,
                  device: str | None = None,
                  hotplug: bool = False,
-                 usb_ctrl: str | None = None):
+                 usb_ctrl: str | None = None,
+                 evrp: bool = False):
         self.work = pathlib.Path(work)
         # hotplug: ONE long-lived VM for many disks. Instead of boot-per-disk (microvm ~1s but still a
         # full stop/start), the VM boots ONCE under q35 + an xHCI controller, and each `open(source)` /
@@ -54,6 +55,9 @@ class Editor:
         # da, NetBSD: sd, illumos: scsa2usb disk). See Appliance.hotplug_disk.
         self.hotplug = hotplug
         self._usb_ctrl = usb_ctrl
+        # evrp: drive the guest through the virtio-serial EVRP channel (evcore) instead of the
+        # easy-hypervisor-agent reverse channel (no guest agent, no network).
+        self.evrp = evrp
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
@@ -372,6 +376,9 @@ class Editor:
             return self
         if target == "auto":
             target = self.target
+        if target is None and self.hotplug:
+            # hotplug: boot with NO target disk; disks are attached later via open()/hotplug_disk.
+            target = None
         if target is None and not self.hotplug:
             raise SystemExit("easyfsmod: call open(<disk>) before start()")
         import os
@@ -410,7 +417,8 @@ class Editor:
                              # defaults to usb-ehci (bus ehci.0); the other kernels keep xhci.
                              usb_ctrl=(self._usb_ctrl or
                                        ("usb-ehci" if self._appliance_name in ("dragonfly",)
-                                        else "qemu-xhci")))
+                                        else "qemu-xhci")),
+                             evrp=self.evrp)
         self.app.start()
         self.agent = self.app.agent()
         return self

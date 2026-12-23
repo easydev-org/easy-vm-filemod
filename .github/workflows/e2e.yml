@@ -79,6 +79,111 @@ jobs:
           echo "matrix=$M" >> "$GITHUB_OUTPUT"
           echo "matrix: $M"
 
+  evrp:
+    needs: plan
+    if: ${{ github.event_name != 'pull_request' || inputs.profile == 'quick' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            fs: ext4
+          - os: freebsd
+            fs: ufs2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat
+          python3 -m pip install --quiet -e .
+
+      - name: Require KVM
+        run: |
+          set -eu
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+
+      - name: Build vmfilemod
+        run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
+
+      - name: Pull ${{ matrix.os }} appliance + evcore driver
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          mkdir -p /tmp/cache /tmp/evcore
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
+          gh release download evcore-v1 -R "${{ github.repository }}" -D /tmp/evcore --clobber
+          ls -la /tmp/cache /tmp/evcore
+
+      - name: Bootstrap evcore into the appliance and edit a target over EVRP
+        env:
+          OSNAME: ${{ matrix.os }}
+          FS: ${{ matrix.fs }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, shutil
+          from fileos.launch import Appliance
+          osname = os.environ["OSNAME"]
+          disk = pathlib.Path("/tmp/cache/disk-%s.raw" % osname)
+          if osname == "linux":
+              ev = pathlib.Path("/tmp/evcore/evcore-linux-amd64")
+              target = "/usr/local/bin/evcore"
+              setup = ("chmod 755 /usr/local/bin/evcore; "
+                       "grep -q 'evcore daemon' /etc/init.d/rcS || "
+                       "printf '\n/usr/local/bin/evcore daemon >/dev/null 2>&1 &\n' >> /etc/init.d/rcS; "
+                       "sync")
+          else:
+              ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
+              target = "/boot/modules/evcore.ko"
+              setup = ("chmod 755 /boot/modules/evcore.ko; "
+                       "grep -q evcore.ko /etc/rc.local || "
+                       "printf '\nkldload /boot/modules/evcore.ko 2>/dev/null\n' >> /etc/rc.local; "
+                       "sync")
+          work = pathlib.Path("/tmp/evrp-bootstrap") / osname
+          shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
+          a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
+                        machine="q35,accel=kvm,vmport=off", boot_mode="firmware",
+                        hotplug_usb=True, usb_ctrl="qemu-xhci", mem_mib=1024, smp=1, accel="kvm",
+                        cpu="Skylake-Client-v4",
+                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd",
+                        ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
+          try:
+              a.start(agent_timeout=300)
+              a.agent().write(target, ev.read_bytes())
+              rc, out = a.agent().exec(setup, timeout=60)
+              assert rc == 0, out
+          finally:
+              a.stop()
+          PY
+          echo "=== $OSNAME / $FS via EVRP ==="
+          rm -rf /tmp/we-$FS /tmp/t-$FS.raw /tmp/in-$FS /tmp/out-$FS
+          truncate -s 512M /tmp/t-$FS.raw
+          echo "e2e-evrp-$OSNAME-$FS-$(date +%s%N)" > /tmp/in-$FS
+          /tmp/vmfilemod edit \
+            --fs "$FS" \
+            --source /tmp/t-$FS.raw --source-format raw \
+            --appliance "/tmp/cache/disk-$OSNAME.raw" \
+            --work /tmp/we-$FS \
+            --cpu Skylake-Client-v4 \
+            --agent-mode evrp \
+            --mkfs --mount \
+            --put /tmp/in-$FS:/who \
+            --get /who:/tmp/out-$FS \
+            --ls /
+          test "$(cat /tmp/out-$FS)" = "$(cat /tmp/in-$FS)" || { echo "::error::evrp mismatch"; exit 1; }
+          echo "PASS $OSNAME/$FS (evrp)"
+
   hostfs:
     needs: plan
     runs-on: ubuntu-26.04
@@ -206,3 +311,4 @@ jobs:
             test "$got" = "$want" || { echo "::error::mismatch: got '$got' want '$want'"; exit 1; }
             echo "PASS $OSNAME/$fs"
           done
+

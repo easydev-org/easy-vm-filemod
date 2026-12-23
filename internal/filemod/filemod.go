@@ -657,6 +657,9 @@ func (e *Editor) Ls(path string) ([]string, error) {
 	if IsHostFS(e.FS.Name) {
 		return e.host.ls(path)
 	}
+	if e.VM.IsEVRP() {
+		return e.VM.EVRP().List(e.targetPath(path))
+	}
 	return e.agent().List(e.targetPath(path))
 }
 
@@ -664,6 +667,9 @@ func (e *Editor) Ls(path string) ([]string, error) {
 func (e *Editor) Read(path string) ([]byte, error) {
 	if IsHostFS(e.FS.Name) {
 		return e.host.read(path)
+	}
+	if e.VM.IsEVRP() {
+		return e.VM.EVRP().ReadFile(e.targetPath(path))
 	}
 	return e.agent().ReadFile(e.targetPath(path))
 }
@@ -677,6 +683,18 @@ func (e *Editor) Write(path string, data []byte, mode uint32) error {
 	parent := filepath.Dir(full)
 	if _, err := e.Must("mkdir -p "+shellQuote(parent), time.Minute); err != nil {
 		return err
+	}
+	if e.VM.IsEVRP() {
+		// EVRP FS_WRITE has no mode argument; write then chmod through EXEC.
+		if err := e.VM.EVRP().WriteFile(full, data); err != nil {
+			return err
+		}
+		if mode != 0 {
+			if _, err := e.Must(fmt.Sprintf("chmod %o %s", mode, shellQuote(full)), time.Minute); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if err := e.agent().WriteFile(full, data, mode); err != nil {
 		return err

@@ -41,7 +41,8 @@ class Appliance:
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
                  hotplug_usb: bool = False,
                  nic: str | None = None,
-                 usb_ctrl: str = "qemu-xhci"):
+                 usb_ctrl: str = "qemu-xhci",
+                 evrp: bool = False):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         # nic: override the agent-facing NIC device model. Defaults to virtio-net-pci (q35) else
@@ -77,6 +78,10 @@ class Appliance:
         self.machine = machine or MACHINE
         self.agent_token = agent_token
         self.agent_port = agent_port
+        # evrp: use the virtio-serial EVRP RPC channel (easy-vm-virtio evcore in the guest) instead
+        # of the easy-hypervisor-agent reverse channel. No NIC, no fixed port: qemu's chardev unix
+        # socket connects to the guest port named "fileos" and we speak EVRP frames over it.
+        self.evrp = evrp
         self.extra = list(extra or ())
         self.ovmf_code = ovmf_code
         self.ovmf_vars = ovmf_vars
@@ -88,6 +93,10 @@ class Appliance:
         self._reverse = None
         self._probe = None
         self._agent_kind = None
+        self._evrp_sock: str | None = None
+        self._evrp_srv = None
+        self._evrp_conn = None
+        self._evrp_client = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm")
@@ -159,12 +168,13 @@ class Appliance:
             # /dev/vda - the appliance
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "%s,drive=appl" % blk,
-            # the TARGET disk. In USB-hotplug mode the target is hot-added later, so it is NOT attached
-            # at boot (self.target may be empty); otherwise it is the second block device (/dev/vdb).
-            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
-            "-device", "%s,netdev=agentnet" % net,
-            "-kernel", str(self.kernel),
         ]
+        if not self.evrp:
+            argv += [
+                "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
+                "-device", "%s,netdev=agentnet" % net,
+            ]
+        argv += ["-kernel", str(self.kernel)]
         if not (q35 and self.hotplug_usb):
             argv += [
                 "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
@@ -234,26 +244,79 @@ class Appliance:
                           % (self.target, self.target_format),
                 "-device", "virtio-blk-pci,drive=target,bootindex=1",
             ]
+        if self.evrp:
+            extra += self._evrp_qemu_args()
         return argv + extra
+
+    def _evrp_qemu_args(self) -> list[str]:
+        """Create the EVRP chardev unix listener and return QEMU args for the virtio-serial device."""
+        import socket as _socket
+        sock = str(self.work / "evrp.sock")
+        try:
+            os.unlink(sock)
+        except FileNotFoundError:
+            pass
+        srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        srv.bind(sock)
+        srv.listen(1)
+        self._evrp_sock = sock
+        self._evrp_srv = srv
+        # server=off: QEMU dials our listener; the port name matches the guest evcore shim.
+        return ["-chardev", "socket,id=evrp,path=%s,server=off" % sock,
+                "-device", "virtio-serial-pci-non-transitional",
+                "-device", "virtserialport,chardev=evrp,name=fileos"]
 
     def start(self, *, agent_timeout: float | None = None, wait_agent: bool = True) -> "Appliance":
         if agent_timeout is None:
             agent_timeout = float(os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "360"))
         from .agent import Agent, HttpAgent, ReverseAgentServer
-        # Start BOTH transports so one build drives either agent version:
-        #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
-        #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
-        self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
+        if self.evrp:
+            from .evrp import EvrpClient
+            self._agent_kind = "evrp"
 
-        def _probe():
-            if self._reverse is not None and self._reverse.healthz():
-                self._agent_kind = "v2"
-                return True
-            if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
-                self._agent_kind = "http"
-                return True
-            return False
-        self._probe = _probe
+            def _probe_evrp() -> bool:
+                if self._evrp_client is not None:
+                    return True
+                if self._evrp_srv is None:
+                    return False
+                if getattr(self, "_evrp_conn", None) is None:
+                    self._evrp_srv.settimeout(0.2)
+                    try:
+                        conn, _ = self._evrp_srv.accept()
+                        self._evrp_conn = conn
+                    except Exception:  # noqa: BLE001
+                        return False
+                # QEMU connects to the chardev at startup, before the guest driver is ready:
+                # keep the connection and poll PING until evcore attaches.
+                if getattr(self, "_evrp_client", None) is None:
+                    c = EvrpClient(self._evrp_conn)
+                    try:
+                        if not c.ping():
+                            return False
+                    except Exception:  # noqa: BLE001
+                        return False
+                    self._evrp_client = c
+                try:
+                    return self._evrp_client.ping()
+                except Exception:  # noqa: BLE001
+                    return False
+
+            self._probe = _probe_evrp
+        else:
+            # Start BOTH transports so one build drives either agent version:
+            #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
+            #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
+            self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
+
+            def _probe():
+                if self._reverse is not None and self._reverse.healthz():
+                    self._agent_kind = "v2"
+                    return True
+                if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
+                    self._agent_kind = "http"
+                    return True
+                return False
+            self._probe = _probe
         cmd = self.argv()
         # A STALE console makes a wait pass instantly on a machine that has not booted.
         try:
@@ -396,6 +459,10 @@ class Appliance:
 
     def agent(self):
         from .agent import HttpAgent
+        if getattr(self, "_agent_kind", None) == "evrp":
+            if self._evrp_client is None:
+                raise SystemExit("easyfsmod: EVRP guest never answered")
+            return self._evrp_client
         if getattr(self, "_agent_kind", None) == "http":
             return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
         if getattr(self, "_reverse", None) is None:
@@ -409,6 +476,18 @@ class Appliance:
             self.agent().shutdown()
         except Exception:  # noqa: BLE001
             pass
+        if self._evrp_client is not None:
+            try:
+                self._evrp_client.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._evrp_client = None
+        if self._evrp_srv is not None:
+            try:
+                self._evrp_srv.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._evrp_srv = None
         try:
             self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:

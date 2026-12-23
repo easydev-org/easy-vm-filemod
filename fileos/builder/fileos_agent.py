@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import time
 import urllib.request
 
@@ -25,6 +26,15 @@ ASSETS = {
     "illumos": "easy-hypervisor-agent-illumos-amd64",
     "libc++abi.so.9.0": "libc++abi.so.9.0",
     "libgcc_s.so.1": "libgcc_s.so.1",
+}
+
+# easy-vm-virtio EVRP drivers (separate release tag).
+EVCORE_RELEASE = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
+EVCORE_BASE = ("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/" % EVCORE_RELEASE)
+EVCORE_ASSETS = {
+    "linux": "evcore-linux-amd64",
+    "freebsd": "evcore-freebsd-amd64.ko",
+    "netbsd": "evcore-netbsd-amd64.kmod",
 }
 
 
@@ -55,3 +65,25 @@ def fetch(work: pathlib.Path, name: str) -> pathlib.Path:
             time.sleep(3)
     dest.unlink(missing_ok=True)
     raise SystemExit("fileos_agent: could not fetch %s: %s" % (url, last))
+
+
+def fetch_evcore(work: pathlib.Path, osname: str) -> pathlib.Path:
+    """Download the evcore EVRP driver for `osname` into <work>, cached."""
+    asset = EVCORE_ASSETS.get(osname)
+    if asset is None:
+        raise SystemExit("fileos_agent: no evcore driver for %s" % osname)
+    dest = work / asset
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    work.mkdir(parents=True, exist_ok=True)
+    url = EVCORE_BASE + asset
+    print("fileos_agent: fetch %s" % url, flush=True)
+    for attempt in range(1, 8):
+        try:
+            with urllib.request.urlopen(url, timeout=180) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return dest
+        except Exception as e:  # noqa: BLE001
+            print("fileos_agent: evcore retry %d: %s" % (attempt, e), flush=True)
+            time.sleep(min(30, 3 * attempt))
+    raise SystemExit("fileos_agent: could not fetch %s" % url)

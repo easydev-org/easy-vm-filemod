@@ -211,7 +211,7 @@ func runEdit(args []string, scriptMode bool) {
 	mem := fs.Int("mem", 2048, "memory MiB")
 	smp := fs.Int("smp", 1, "vCPUs")
 	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")
-	agentMode := fs.String("agent-mode", envOr("VMFILEMOD_AGENT_MODE", "unix"), "unix (per-instance socket + guestfwd) | tcp (127.0.0.1:47590)")
+	agentMode := fs.String("agent-mode", envOr("VMFILEMOD_AGENT_MODE", "unix"), "unix (per-instance socket + guestfwd) | tcp (127.0.0.1:47590) | evrp (virtio-serial EVRP, no agent/network)")
 	ovmfCode := fs.String("ovmf-code", os.Getenv("VMFILEMOD_OVMF_CODE"), "OVMF code pflash")
 	ovmfVars := fs.String("ovmf-vars", os.Getenv("VMFILEMOD_OVMF_VARS"), "OVMF vars pflash")
 	timeout := fs.Int("timeout", 600, "agent boot timeout seconds")
