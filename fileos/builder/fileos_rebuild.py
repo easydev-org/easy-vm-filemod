@@ -11,7 +11,7 @@ the agent), exactly as validated interactively:
          GPT + 64 MiB ESP + 1 GiB root partition
   4. inside the OLD FileOS appliance (firmware-booted, native tools), create the filesystem on the
      target, import the slimmed tree, write the boot config (fstab/loader.conf/boot.conf/SMF),
-     install the NEW self-built kernel and the Rust easy-hypervisor-agent, install the bootloader
+     install the NEW self-built kernel and the evcore EVRP driver, install the bootloader
      (GRUB / loader.efi / bootx64.efi / installboot / bootadm update-archive)
   5. zstd -19 -> `fileos-<os>.raw.zst`
 
@@ -296,14 +296,7 @@ def build_linux(work: pathlib.Path, old_disk: pathlib.Path, kernel_vmlinux: path
          "  $BB ip -4 addr show \"$IF\" 2>/dev/null | $BB grep -q inet || {\n"
          "    $BB ip addr add 10.0.2.15/24 dev \"$IF\" 2>/dev/null\n"
          "    $BB ip route add default via 10.0.2.2 2>/dev/null\n  }\nfi\n"
-         "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
          "$BB echo \"FileOS 1.0 booted (kernel $($BB uname -r)) net=$IF\" > /dev/console\n", 0o755)
-    # Rust agent (new, replaces old Go one)
-    agent = fetch_agent(work, "linux")
-    dst = tree / "usr/local/bin/easy-hypervisor-agent"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, dst)
-    dst.chmod(0o755)
     # easy-vm-virtio EVRP kernel module: takes the virtio-serial-pci-non-transitional function
     # from the in-tree virtio-pci driver and serves EVRP on the "fileos" port.
     from .fileos_agent import fetch_evcore
@@ -400,28 +393,6 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
             if r.returncode != 0:
                 raise SystemExit("untar %s: %s" % (name, r.stderr[-400:]))
     _configure_bsd(root, "netbsd")
-    # Rust agent + rc.d
-    agent = fetch_agent(work, "netbsd")
-    dst = root / "usr/local/bin/easy-hypervisor-agent"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, dst)
-    dst.chmod(0o755)
-    (root / "usr/local/bin/easyvm-agent").unlink(missing_ok=True)
-    # rc.d script pointing at the Rust agent (reverse channel)
-    rcd = root / "etc/rc.d/easyvm_agent"
-    rcd.parent.mkdir(parents=True, exist_ok=True)
-    rcd.write_text(
-        "#!/bin/sh\n#\n# PROVIDE: easyvm_agent\n# REQUIRE: NETWORKING dhcpcd\n#\n"
-        ". /etc/rc.subr\nname=\"easyvm_agent\"\nrcvar=$name\n"
-        ": ${easyvm_agent:=NO}\n: ${easyvm_agent_connect:=\"10.0.2.2:47590\"}\n"
-        "command=\"/usr/local/bin/easy-hypervisor-agent\"\n"
-        "start_cmd=\"easyvm_agent_start\"\n"
-        "easyvm_agent_start()\n{\n"
-        "    echo \"easy-hypervisor-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
-        "    /usr/local/bin/easy-hypervisor-agent -connect ${easyvm_agent_connect} "
-        ">/var/log/easyvm-agent.log 2>&1 &\n}\n"
-        "load_rc_config $name\nrun_rc_command \"$1\"\n")
-    rcd.chmod(0o755)
     # easy-vm-virtio EVRP kmod: detaches the in-tree virtio_pci for the virtio-serial function
     # and serves EVRP on the "fileos" port.
     from .fileos_agent import fetch_evcore
@@ -445,7 +416,7 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
     want = {'hostname': 'hostname=FileOS', 'dhcpcd': 'dhcpcd=YES',
             'dhcpcd_flags': 'dhcpcd_flags="-qM vioif0"', 'auto_ifconfig': 'auto_ifconfig=YES',
             'sshd': 'sshd=NO', 'sendmail': 'sendmail=NO', 'rc_configured': 'rc_configured=YES',
-            'easyvm_agent': 'easyvm_agent=YES', 'evcore': 'evcore=YES'}
+            'evcore': 'evcore=YES'}
     out = []
     for l in t.splitlines():
         k = l.split("=")[0].strip() if "=" in l and not l.lstrip().startswith("#") else None
@@ -524,16 +495,8 @@ def build_freebsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
         if r.returncode != 0:
             raise SystemExit("untar base.txz: %s" % r.stderr[-400:])
     _configure_bsd(root, "freebsd")
-    # Rust agent
-    agent = fetch_agent(work, "freebsd")
-    dst = root / "usr/local/bin/easy-hypervisor-agent"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, dst)
-    dst.chmod(0o755)
-    (root / "usr/local/bin/easyvm-agent").unlink(missing_ok=True)
     (root / "etc/rc.local").write_text(
-        "#!/bin/sh\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
-        "kldload /boot/modules/evcore.ko 2>/dev/null\n")
+        "#!/bin/sh\nkldload /boot/modules/evcore.ko 2>/dev/null\n")
     (root / "etc/rc.local").chmod(0o755)
     # easy-vm-virtio EVRP driver (kmod): detaches the in-tree virtio_pci for the virtio-serial
     # function and serves EVRP on the "fileos" port.
@@ -546,7 +509,7 @@ def build_freebsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     rcc = root / "etc/rc.conf"
     t = rcc.read_text() if rcc.exists() else ""
     for line in ('hostname="FileOS"', 'ifconfig_vtnet0="DHCP"', 'sshd_enable="NO"',
-                 'sendmail_enable="NONE"', 'dumpdev="NO"', 'easyvm_agent_enable="YES"'):
+                 'sendmail_enable="NONE"', 'dumpdev="NO"'):
         k = line.split("=")[0]
         if k not in t:
             t += line + "\n"
@@ -639,8 +602,7 @@ def build_openbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     # overlay FileOS config + agent + kernel
     (tree / "etc").mkdir(exist_ok=True)
     (tree / "etc/rc.conf.local").write_text("sshd_flags=NO\n")
-    (tree / "etc/rc.local").write_text(
-        "#!/bin/sh\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n")
+    (tree / "etc/rc.local").write_text("#!/bin/sh\nexit 0\n")
     (tree / "etc/rc.local").chmod(0o755)
     (tree / "etc/myname").write_text("FileOS\n")
     (tree / "etc/boot.conf").write_text("stty com0 9600\nset tty com0\n")
@@ -650,11 +612,6 @@ def build_openbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     (tree / "etc/motd").write_text("\nFileOS 1.0 (OpenBSD VM Appliance)\n\n")
     shutil.copy2(kernel, tree / "bsd")
     (tree / "bsd").chmod(0o755)
-    agent = fetch_agent(work, "openbsd")
-    dst = tree / "usr/local/bin/easy-hypervisor-agent"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, dst)
-    dst.chmod(0o755)
     # rc_configured=YES + hostname in rc.conf
     rcc = tree / "etc/rc.conf"
     t = rcc.read_text() if rcc.exists() else ""
@@ -717,7 +674,7 @@ def build_openbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
                 "echo SEEDED", timeout=300)
         for rel, text in (
             ("etc/rc.conf.local", "sshd_flags=NO\n"),
-            ("etc/rc.local", "#!/bin/sh\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"),
+            ("etc/rc.local", "#!/bin/sh\nexit 0\n"),
             ("etc/myname", "FileOS\n"),
             ("etc/boot.conf", "stty com0 9600\nset tty com0\n"),
             ("etc/fstab", "/dev/sd0a / ffs rw,wxallowed 1 1\n/dev/sd0b none swap sw\n"),
@@ -728,7 +685,7 @@ def build_openbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
                 "/mnt/nb/etc/boot.conf /mnt/nb/etc/fstab /mnt/nb/etc/rc.conf.local; "
                 "grep -q '^rc_configured=YES' /mnt/nb/etc/rc.conf || echo rc_configured=YES >> /mnt/nb/etc/rc.conf; "
                 "ls -la /mnt/nb/etc/passwd /mnt/nb/etc/master.passwd /mnt/nb/etc/group /mnt/nb/etc/pwd.db; "
-                "ls /mnt/nb/sbin/init /mnt/nb/bsd /mnt/nb/usr/local/bin/easy-hypervisor-agent; "
+                "ls /mnt/nb/sbin/init /mnt/nb/bsd; "
                 "umount /mnt/feed; sync", timeout=120)
         # base80.tgz ships an empty /dev (MAKEDEV creates the nodes); init needs /dev/console.
         rc, o = ag.exec("cd /mnt/nb/dev && sh MAKEDEV all 2>&1 | tail -1; ls -l /mnt/nb/dev/console; echo MAKEDEV_DONE",
@@ -808,12 +765,6 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
            "printf 'NAME=\"FileOS\"\\nID=fileos\\nPRETTY_NAME=\"FileOS 1.0 (DragonFly VM Appliance)\"\\nVERSION_ID=1.0\\n' > /new/etc/os-release; "
            "printf '/dev/vbd0s1 / ufs rw 1 1\\ntmpfs /tmp tmpfs rw 0 0\\nproc /proc procfs rw 0 0\\n' > /new/etc/fstab",
            300, "cfg")
-        # Rust agent
-        agent = fetch_agent(work, "dragonfly")
-        ag.write("/tmp/agent.new", agent.read_bytes())
-        sh("mkdir -p /new/usr/local/bin; cp /tmp/agent.new /new/usr/local/bin/easy-hypervisor-agent; "
-           "chmod 755 /new/usr/local/bin/easy-hypervisor-agent; rm -f /tmp/agent.new; "
-           "rm -f /new/usr/local/bin/easyvm-agent", 300, "agent")
         # easy-vm-virtio EVRP kmod (kldload at boot; takes the virtio-serial function)
         from .fileos_agent import fetch_evcore as _fetch_evcore
         evcore = _fetch_evcore(work, "dragonfly")
@@ -826,12 +777,8 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
            "rm -f /tmp/kernel.new", 300, "kernel")
         sh("printf 'vfs.root.mountfrom=\"ufs:vbd0s1\"\\nconsole=\"comconsole\"\\n' > /new/boot/loader.conf",
            120, "loader.conf")
-        # rc.local brings up the first ether iface with DHCP first (the rc.d agent service runs
-        # after rc.local in the old image; without DHCP the agent cannot dial out).
-        sh("grep -q easyvm_agent_enable /new/etc/rc.conf || echo 'easyvm_agent_enable=\"YES\"' >> /new/etc/rc.conf; "
-           "printf '#!/bin/sh\\nIF=\"\"\\nfor i in `ifconfig -l`; do case \"$i\" in lo*) ;; *) if ifconfig \"$i\" 2>/dev/null | grep -q ether; then IF=\"$i\"; break; fi ;; esac; done\\n"
-           "[ -n \"$IF\" ] && dhclient \"$IF\"\\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\\n"
-           "kldload /boot/modules/evcore.ko 2>/dev/null\\n' > /new/etc/rc.local; "
+        # rc.local loads the EVRP driver (no agent, no network needed)
+        sh("printf '#!/bin/sh\\nkldload /boot/modules/evcore.ko 2>/dev/null\\n' > /new/etc/rc.local; "
            "chmod 755 /new/etc/rc.local", 120, "rc")
         sh("sync; umount /new; echo UMOUNT", 300, "umount")
         # ESP: FAT32 + BOOTX64.EFI copied from the old appliance's ESP (vbd0s0)
@@ -1003,9 +950,6 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
                         "    /usr/bin/sleep 1; i=$((i+1))\n"
                         "  done\n"
                         "fi\n"
-                        "A=/opt/easyfsmod/bin/easyvm-agent; [ -x /opt/easyfsmod/bin/easy-hypervisor-agent ] && A=/opt/easyfsmod/bin/easy-hypervisor-agent\n"
-                        "/usr/bin/pkill -f 'agent -connect' 2>/dev/null\n"
-                        "\"$A\" -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
                         "exit 0\n"
                         "EOS\n"
                         "chmod 755 /opt/easyfsmod/bin/start-agent.sh; sync; sync",

@@ -187,8 +187,6 @@ jobs:
                            "/usr/bin/sed -i '/evcore/d' /etc/driver_aliases 2>/dev/null\n"
                            "/usr/bin/sed -i '/evcore/d' /etc/name_to_major 2>/dev/null\n"
                            "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore > /var/log/evcore.log 2>&1\n"
-                           "/usr/bin/pkill -f 'easy-hypervisor-agent -connect' 2>/dev/null\n"
-                           "/opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\n"
                            "exit 0\n")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
