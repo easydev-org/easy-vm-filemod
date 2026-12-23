@@ -860,17 +860,21 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
         # sched/ are autoloaded on demand by syscalls (e.g. kaio is loaded by newfs/lockfs and is
         # NOT listed by modinfo at boot) - deleting them breaks newfs/mount.  ramdisk/lofi are also
         # loadable on demand, hence the safe list.
+        # ufs/zfs are mountroot filesystem modules: they may not show up in `modinfo` at the time
+        # we run (root is already mounted by the kernel before the module list is printed) and
+        # deleting them makes the next boot panic "vfs_mountroot: cannot mount root".
+        # All filesystem modules (/kernel/fs, /usr/kernel/fs) are kept unconditionally below.
         _SAFE_MODS = ("scsa2usb usbms usbkb usbvc hubd ugen usbsacm usbser usbser_edge "
                       "usbsksp usbsprl usbftdi audio usba10 usba usb_ah usbkbm usbwcm xhci ehci "
                       "ohci uhci ahci sd e1000g vioblk vioif virtio vioscsi vmxnet3s vnic hidparser "
-                      "ramdisk lofi kaio aio tl")
+                      "ramdisk lofi kaio aio tl ufs zfs")
         mods_cmd = (
             "modinfo 2>/dev/null | /usr/bin/awk '{print $6}' | sort -u > /tmp/loaded.txt; "
             "cp /tmp/loaded.txt /tmp/kept.txt; for x in " + _SAFE_MODS + "; do echo $x >> /tmp/kept.txt; done; "
             "kept=0; del=0; "
-            "for d in /kernel/drv/amd64 /kernel/fs/amd64 /kernel/crypto/amd64 "
+            "for d in /kernel/drv/amd64 /kernel/crypto/amd64 "
             "/kernel/mac/amd64 /kernel/socketmod/amd64 /kernel/cc/amd64 /kernel/overlay/amd64 "
-            "/usr/kernel/drv/amd64 /usr/kernel/fs/amd64 /usr/kernel/socketmod/amd64 "
+            "/usr/kernel/drv/amd64 /usr/kernel/socketmod/amd64 "
             "/usr/kernel/kmdb/amd64 /platform/i86pc/kernel/drv/amd64 "
             "/platform/i86pc/kernel/mach/amd64 /platform/i86pc/kernel/cpu/amd64; do "
             "for f in \"$d\"/*; do [ -f \"$f\" ] || continue; b=\"${f##*/}\"; "
