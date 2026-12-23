@@ -157,8 +157,11 @@ go build -o vmfilemod ./cmd/vmfilemod
 vmfilemod pull linux
 vmfilemod edit --fs ext4 --source disk.raw --mkfs --put ./hello.txt:/hello.txt --ls /
 vmfilemod edit --fs apfs --source apfs.img --appliance darwin-app.raw --mount --ls / --put ./hello.txt:/hello.txt
+vmfilemod edit --fs bfs --source haiku.img --mkfs --mount --ls / --put ./hello.txt:/hello.txt
+vmfilemod edit --fs redoxfs --source redox.img --mkfs --mount --ls / --put ./hello.txt:/hello.txt
 vmfilemod script --fs ext4 --source disk.raw --script ops.json
 ```
 
 Requires `/dev/kvm`, `qemu-system-x86_64` (q35/OVMF), OVMF pflash (`OVMF_CODE_4M.fd`/`OVMF_VARS_4M.fd`),
 `zstd`, `socat` (default unix agent mode), and `apfsprogs` (`mkapfs`) for `--fs apfs --mkfs`.
+Host-edited filesystems (`bfs`, `redoxfs`) need only the tools in `tools/hostfs/` and no VM.
