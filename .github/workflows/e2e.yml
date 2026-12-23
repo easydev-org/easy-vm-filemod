@@ -96,6 +96,8 @@ jobs:
             fs: ffs
           - os: dragonfly
             fs: hammer2
+          - os: openbsd
+            fs: ffs2
           - os: illumos
             fs: illumos-ufs
     steps:
@@ -168,6 +170,11 @@ jobs:
                        "grep -q evcore.ko /etc/rc.local || "
                        "printf '\nkldload /boot/modules/evcore.ko 2>/dev/null\n' >> /etc/rc.local; "
                        "sync")
+          elif osname == "openbsd":
+              # OpenBSD has no kernel modules: evcore is linked into the kernels-v1 `bsd`.
+              ev = pathlib.Path("/tmp/evcore/evcore-openbsd-virtio_core_kmod.o")
+              target = "/tmp/evcore-openbsd.o"
+              setup = "uname -a | grep -q EASYFSMOD_MP && echo KERNEL_EVCORE"
           elif osname == "illumos":
               ev = pathlib.Path("/tmp/evcore/evcore-illumos-amd64")
               target = "/kernel/drv/amd64/evcore"
@@ -200,7 +207,8 @@ jobs:
                         ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
           try:
               a.start(agent_timeout=300)
-              a.agent().write(target, ev.read_bytes())
+              if osname != "openbsd":
+                  a.agent().write(target, ev.read_bytes())
               if osname == "illumos":
                   try:
                       a.agent().write("/opt/easyfsmod/bin/start-agent.sh", _il_start.encode())
