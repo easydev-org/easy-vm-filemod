@@ -59,7 +59,7 @@ class Editor:
         # easy-hypervisor-agent reverse channel (no guest agent, no network).  None = auto:
         # EVRP on the appliances whose disks ship evcore; the PureDarwin appliance still boots
         # the Rust agent (its evcore.kext is not injected into the disk yet).
-        self.evrp = evrp if evrp is not None else (self._appliance_name != "darwin")
+        self.evrp = evrp if evrp is not None else (image_for(fs)["appliance"] != "darwin")
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
