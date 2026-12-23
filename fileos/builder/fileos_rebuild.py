@@ -986,7 +986,7 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
                     ag.exec(
                         "cat > /opt/easyfsmod/bin/start-agent.sh <<'EOS'\n"
                         "#!/bin/sh\n"
-                        "# evcore EVRP driver: re-add at every boot (module is on the root fs)\\n"
+                        "# evcore EVRP driver: re-add at every boot (module is on the root fs)\n"
                         "/usr/bin/sed -i '/evcore/d' /etc/driver_aliases 2>/dev/null\n"
                         "/usr/bin/sed -i '/evcore/d' /etc/name_to_major 2>/dev/null\n"
                         "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore > /var/log/evcore.log 2>&1\n"
