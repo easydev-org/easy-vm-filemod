@@ -969,9 +969,10 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
                 evcore = _fetch_evcore(work, "illumos")
                 ag.write("/kernel/drv/amd64/evcore", evcore.read_bytes())
                 ag.exec("chmod 755 /kernel/drv/amd64/evcore; "
-                        "printf 'name=\"evcore\" parent=\"pci\" class=\"sysbus\"\\n' > /kernel/drv/amd64/evcore.conf; "
-                        "add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
-                        "update_drv evcore 2>&1 || true; sync", timeout=120)
+                        "sed -i '/evcore/d' /etc/driver_aliases; sed -i '/evcore/d' /etc/name_to_major; "
+                        "rm -f /kernel/drv/evcore.conf /kernel/drv/amd64/evcore.conf; "
+                        "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
+                        "sync; echo EVOK", timeout=120)
                 say("%s: evcore driver installed + add_drv" % osname)
             except Exception as e:
                 say("%s: evcore install failed: %s" % (osname, e))
@@ -982,6 +983,10 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
                     ag.exec(
                         "cat > /opt/easyfsmod/bin/start-agent.sh <<'EOS'\n"
                         "#!/bin/sh\n"
+                        "# evcore EVRP driver: re-add at every boot (module is on the root fs)\\n"
+                        "/usr/bin/sed -i '/evcore/d' /etc/driver_aliases 2>/dev/null\n"
+                        "/usr/bin/sed -i '/evcore/d' /etc/name_to_major 2>/dev/null\n"
+                        "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore > /var/log/evcore.log 2>&1\n"
                         "i=0\n"
                         "while [ $i -lt 20 ]; do\n"
                         "  /usr/sbin/ipadm show-if -p -o ifname,state 2>/dev/null | /usr/bin/grep -q '^net0:ok' && break\n"

@@ -170,9 +170,18 @@ jobs:
               ev = pathlib.Path("/tmp/evcore/evcore-illumos-amd64")
               target = "/kernel/drv/amd64/evcore"
               setup = ("chmod 755 /kernel/drv/amd64/evcore; "
-                       "printf 'name=\"evcore\" parent=\"pci\" class=\"sysbus\"\n' > /kernel/drv/amd64/evcore.conf; "
-                       "add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
-                       "update_drv evcore 2>&1 || true; sync")
+                       "sed -i '/evcore/d' /etc/driver_aliases; sed -i '/evcore/d' /etc/name_to_major; "
+                       "rm -f /kernel/drv/evcore.conf /kernel/drv/amd64/evcore.conf; "
+                       "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
+                       "if [ -f /opt/easyfsmod/bin/start-agent.sh ]; then "
+                       "printf '#!/bin/sh\\n"
+                       "/usr/bin/sed -i \\'/evcore/d\\' /etc/driver_aliases 2>/dev/null\\n"
+                       "/usr/bin/sed -i \\'/evcore/d\\' /etc/name_to_major 2>/dev/null\\n"
+                       "/usr/sbin/add_drv -i \\'\"pci1af4,1043\"\\' evcore > /var/log/evcore.log 2>&1\\n"
+                       "/usr/bin/pkill -f \\'easy-hypervisor-agent -connect\\' 2>/dev/null\\n"
+                       "/opt/easyfsmod/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\\nexit 0\\n' "
+                       "> /opt/easyfsmod/bin/start-agent.sh; chmod 755 /opt/easyfsmod/bin/start-agent.sh; fi; "
+                       "sync")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
               target = "/boot/modules/evcore.ko"
