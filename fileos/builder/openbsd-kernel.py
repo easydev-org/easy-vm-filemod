@@ -120,19 +120,41 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
         if rc != 0:
             raise SystemExit("unpack sys.tar.gz failed: %s" % o[-500:])
 
-        # Full kernel: upstream GENERIC (the default compile configuration, unmodified).
-        rc, o = sh("cd /usr/src/sys/arch/amd64/conf && config GENERIC 2>&1 | tail -4", 120, "config")
-        if rc != 0:
-            raise SystemExit("GENERIC config failed: %s" % o[-400:])
+        # EASYFSMOD_MP: upstream GENERIC + the easy-vm-virtio Rust core (virtio-serial EVRP
+        # driver `evcore` linked in; OpenBSD has no loadable kernel modules).  The shim sources
+        # come from easy-vm-virtio (fetched from GitHub, cached in work) and the prebuilt
+        # target-spec Rust core object from the evcore-v1 release.
+        repo = os.environ.get("EASYFSMOD_VIRTIO_REPO", "easydev-org/easy-vm-virtio")
+        ref = os.environ.get("EASYFSMOD_VIRTIO_REF", "main")
+        shim_base = "https://raw.githubusercontent.com/%s/%s/" % (repo, ref)
+        shim_dir = work / "shims"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("evcore.c", "build-in-openbsd.sh"):
+            dest = shim_dir / name
+            if not dest.exists() or dest.stat().st_size == 0:
+                _fetch(shim_base + "shims/openbsd/" + name, dest)
+        core = shim_dir / "virtio_core_kmod.o"
+        if not core.exists() or core.stat().st_size == 0:
+            rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
+            _fetch("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/evcore-openbsd-virtio_core_kmod.o" % rel, core)
+        for src, dst in ((shim_dir / "evcore.c", "/tmp/evcore.c"),
+                         (core, "/tmp/virtio_core_kmod.o"),
+                         (shim_dir / "build-in-openbsd.sh", "/tmp/build-in-openbsd.sh")):
+            r = subprocess.run(["scp", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                                "-o", "LogLevel=ERROR", "-P", str(vm.ssh_port), "-i", str(key),
+                                str(src), "root@127.0.0.1:" + dst],
+                               capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                raise SystemExit("scp %s failed: %s" % (dst, (r.stderr or "")[-300:]))
 
-        objdir = "/usr/obj/sys/arch/amd64/compile/GENERIC"
-        say("building GENERIC with %d jobs (this takes a few minutes)" % jobs)
-        rc, o = sh("cd /usr/src/sys/arch/amd64/compile/GENERIC && make -j%d 2>&1 | tail -25" % jobs,
+        objdir = "/usr/obj/sys/arch/amd64/compile/EASYFSMOD_MP"
+        say("building EASYFSMOD_MP (evcore linked in) with %d jobs" % jobs)
+        rc, o = sh("sh /tmp/build-in-openbsd.sh /tmp/virtio_core_kmod.o /tmp/evcore.c 2>&1 | tail -30",
                    timeout_s, "make")
         rc2, o2 = vm.run("test -f %s/bsd && echo BSD_YES || echo BSD_NO" % objdir, timeout=60)
         say("result: %s" % (o2 or "").strip()[-100:])
         if "BSD_YES" not in (o2 or ""):
-            raise SystemExit("GENERIC kernel build failed:\n%s" % (o or "")[-2000:])
+            raise SystemExit("EASYFSMOD_MP kernel build failed:\n%s" % (o or "")[-2000:])
 
         out = work / "bsd"
         vm.read(objdir + "/bsd", out)
