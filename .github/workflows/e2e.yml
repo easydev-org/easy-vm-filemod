@@ -94,6 +94,8 @@ jobs:
             fs: ufs2
           - os: netbsd
             fs: ffs
+          - os: dragonfly
+            fs: hammer2
           - os: illumos
             fs: illumos-ufs
     steps:
