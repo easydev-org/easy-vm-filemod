@@ -466,6 +466,7 @@ jobs:
                       except Exception: pass
                   try: srv.close()
                   except Exception: pass
+              time.sleep(3)  # let the reverse-channel port 47590 be released
 
               # APFS target: the PureDarwin appliance ships Apple's APFS kext; create a fresh
               # container with mkapfs (apfsprogs) and mount/write/read it through the Darwin VM.
