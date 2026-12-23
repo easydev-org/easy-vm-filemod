@@ -428,7 +428,18 @@ func (c *Client) Exec(line string, timeout time.Duration) (int, string, error) {
 }
 
 // ExecArgs runs either argv (when non-empty) or a shell line (via /bin/sh -c).
+// defaultEnv is sent when the caller passes no environment: the guest shells (NetBSD sh,
+// busybox ash without a login profile) default to a PATH without /sbin:/usr/sbin, which hides
+// newfs/mount.
+var defaultEnv = []string{
+	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	"HOME=/root",
+}
+
 func (c *Client) ExecArgs(argv []string, shell, cwd string, env []string, timeout time.Duration) (int, string, error) {
+	if len(env) == 0 {
+		env = defaultEnv
+	}
 	secs := uint32(0)
 	if timeout > 0 {
 		secs = uint32(timeout / time.Second)

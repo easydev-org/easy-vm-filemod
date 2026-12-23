@@ -130,6 +130,8 @@ class EvrpClient:
         return self.exec_args([], shell=line, cwd="", env=[], timeout=timeout)
 
     def exec_args(self, argv, *, shell="", cwd="", env=(), timeout=3600) -> tuple[int, str]:
+        if not env:
+            env = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"]
         req = _blob(shell.encode())
         req += struct.pack("<I", len(argv))
         for a in argv:

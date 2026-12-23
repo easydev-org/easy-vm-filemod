@@ -288,7 +288,10 @@ func (e *Editor) diskSet() map[string]bool {
 	case "linux":
 		cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
 	case "netbsd", "openbsd":
-		cmd = "sysctl -n hw.disknames 2>/dev/null"
+		// /dev has STATIC sd0..7 / ld0..7 nodes created by MAKEDEV even when no disk is attached
+		// (NetBSD's slim appliance lacks sysctl), so a name-only list would mask the newly
+		// hot-plugged disk reusing the lowest name (sd0). Probe which nodes really open.
+		cmd = "for d in /dev/sd[0-9] /dev/ld[0-9]; do dd if=$d of=/dev/null bs=512 count=1 2>/dev/null && echo $d; done"
 	case "freebsd":
 		cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
 	case "dragonfly":
@@ -310,7 +313,7 @@ func (e *Editor) diskSet() map[string]bool {
 	switch e.FS.OS {
 	case "netbsd", "openbsd":
 		for _, part := range regexp.MustCompile(`[,\s]+`).Split(o, -1) {
-			nm := strings.Split(part, ":")[0]
+			nm := strings.TrimPrefix(strings.Split(part, ":")[0], "/dev/")
 			if (strings.HasPrefix(nm, "sd") || strings.HasPrefix(nm, "ld")) && len(nm) > 2 {
 				out[nm] = true
 			}
