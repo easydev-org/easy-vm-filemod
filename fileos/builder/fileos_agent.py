@@ -35,6 +35,8 @@ EVCORE_ASSETS = {
     "linux": "evcore-linux-amd64.ko",
     "freebsd": "evcore-freebsd-amd64.ko",
     "netbsd": "evcore-netbsd-amd64.kmod",
+    "dragonfly": "evcore-dragonfly-amd64.ko",
+    "illumos": "evcore-illumos-amd64",
 }
 
 

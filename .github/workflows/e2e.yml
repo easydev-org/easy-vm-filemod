@@ -94,6 +94,10 @@ jobs:
             fs: ufs2
           - os: netbsd
             fs: ffs
+          - os: dragonfly
+            fs: hammer2
+          - os: illumos
+            fs: illumos-ufs
     steps:
       - uses: actions/checkout@v4
 
@@ -157,6 +161,20 @@ jobs:
                        "chmod 755 /etc/rc.d/evcore; "
                        "grep -q '^evcore=YES' /etc/rc.conf || printf '\nevcore=YES\n' >> /etc/rc.conf; "
                        "sync")
+          elif osname == "dragonfly":
+              ev = pathlib.Path("/tmp/evcore/evcore-dragonfly-amd64.ko")
+              target = "/boot/modules/evcore.ko"
+              setup = ("mkdir -p /boot/modules; chmod 755 /boot/modules/evcore.ko; "
+                       "grep -q evcore.ko /etc/rc.local || "
+                       "printf '\nkldload /boot/modules/evcore.ko 2>/dev/null\n' >> /etc/rc.local; "
+                       "sync")
+          elif osname == "illumos":
+              ev = pathlib.Path("/tmp/evcore/evcore-illumos-amd64")
+              target = "/kernel/drv/amd64/evcore"
+              setup = ("chmod 755 /kernel/drv/amd64/evcore; "
+                       "printf 'name=\"evcore\" parent=\"pci\" class=\"sysbus\"\n' > /kernel/drv/amd64/evcore.conf; "
+                       "add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
+                       "update_drv evcore 2>&1 || true; sync")
           else:
               ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
               target = "/boot/modules/evcore.ko"

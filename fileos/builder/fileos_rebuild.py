@@ -814,6 +814,12 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
         sh("mkdir -p /new/usr/local/bin; cp /tmp/agent.new /new/usr/local/bin/easy-hypervisor-agent; "
            "chmod 755 /new/usr/local/bin/easy-hypervisor-agent; rm -f /tmp/agent.new; "
            "rm -f /new/usr/local/bin/easyvm-agent", 300, "agent")
+        # easy-vm-virtio EVRP kmod (kldload at boot; takes the virtio-serial function)
+        from .fileos_agent import fetch_evcore as _fetch_evcore
+        evcore = _fetch_evcore(work, "dragonfly")
+        ag.write("/tmp/evcore.new", evcore.read_bytes())
+        sh("mkdir -p /new/boot/modules; cp /tmp/evcore.new /new/boot/modules/evcore.ko; "
+           "chmod 755 /new/boot/modules/evcore.ko; rm -f /tmp/evcore.new", 300, "evcore")
         # new kernel
         ag.write("/tmp/kernel.new", pathlib.Path(kernel).read_bytes())
         sh("mkdir -p /new/boot/kernel; cp /tmp/kernel.new /new/boot/kernel/kernel; chmod 755 /new/boot/kernel/kernel; "
@@ -824,7 +830,8 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
         # after rc.local in the old image; without DHCP the agent cannot dial out).
         sh("grep -q easyvm_agent_enable /new/etc/rc.conf || echo 'easyvm_agent_enable=\"YES\"' >> /new/etc/rc.conf; "
            "printf '#!/bin/sh\\nIF=\"\"\\nfor i in `ifconfig -l`; do case \"$i\" in lo*) ;; *) if ifconfig \"$i\" 2>/dev/null | grep -q ether; then IF=\"$i\"; break; fi ;; esac; done\\n"
-           "[ -n \"$IF\" ] && dhclient \"$IF\"\\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\\n' > /new/etc/rc.local; "
+           "[ -n \"$IF\" ] && dhclient \"$IF\"\\n/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/easyvm-agent.log 2>&1 &\\n"
+           "kldload /boot/modules/evcore.ko 2>/dev/null\\n' > /new/etc/rc.local; "
            "chmod 755 /new/etc/rc.local", 120, "rc")
         sh("sync; umount /new; echo UMOUNT", 300, "umount")
         # ESP: FAT32 + BOOTX64.EFI copied from the old appliance's ESP (vbd0s0)
@@ -956,6 +963,18 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
         # noticeably faster than qemu, so nwamd can enumerate datalinks before the NIC driver
         # attaches and leave net0 disabled).  Wait for net0, then restart network/physical once
         # if needed.  This file is only rewritten when the image uses the /opt/easyfsmod layout.
+        if osname == "illumos":
+            try:
+                from .fileos_agent import fetch_evcore as _fetch_evcore
+                evcore = _fetch_evcore(work, "illumos")
+                ag.write("/kernel/drv/amd64/evcore", evcore.read_bytes())
+                ag.exec("chmod 755 /kernel/drv/amd64/evcore; "
+                        "printf 'name=\"evcore\" parent=\"pci\" class=\"sysbus\"\\n' > /kernel/drv/amd64/evcore.conf; "
+                        "add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
+                        "update_drv evcore 2>&1 || true; sync", timeout=120)
+                say("%s: evcore driver installed + add_drv" % osname)
+            except Exception as e:
+                say("%s: evcore install failed: %s" % (osname, e))
         if osname == "illumos":
             try:
                 chk = ag.exec("test -f /opt/easyfsmod/bin/start-agent.sh && echo yes || echo no", timeout=30)
