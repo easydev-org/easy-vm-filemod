@@ -12,7 +12,7 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 - `internal/oci` — pull appliance disks (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
 - `fileos/` — FileOS disk/kernel builders: 9 OS native-userland from-scratch builders, rootfs import, closure trimming, ESP/root disks,
   kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
-- `.github/workflows/` — `e2e.yml`, `e2e-userland.yml`, `e2e-fileos.yml`, `e2e-scratch.yml`,
+- `.github/workflows/` — `e2e.yml`, `e2e-fileos.yml`, `e2e-scratch.yml`,
   `fileos-rebuild.yml`, `fileos-kernels.yml`, `publish-disks.yml`.
 
 ## From-scratch FileOS (9 OS)
