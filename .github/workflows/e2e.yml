@@ -119,19 +119,18 @@ jobs:
       - name: Build vmfilemod
         run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
 
-      - name: Pull ${{ matrix.os }} appliance + evcore driver
+      - name: Pull ${{ matrix.os }} appliance
         env:
           GITHUB_TOKEN: ${{ github.token }}
           HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
           HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
         run: |
           set -eu
-          mkdir -p /tmp/cache /tmp/evcore
+          mkdir -p /tmp/cache
           VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
-          gh release download evcore-v1 -R "${{ github.repository }}" -D /tmp/evcore --clobber
-          ls -la /tmp/cache /tmp/evcore
+          ls -la /tmp/cache
 
-      - name: Bootstrap evcore into the appliance and edit a target over EVRP
+      - name: Edit a target over EVRP (appliances ship evcore; no bootstrap needed)
         env:
           OSNAME: ${{ matrix.os }}
           FS: ${{ matrix.fs }}
@@ -139,84 +138,6 @@ jobs:
           HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
         run: |
           set -eu
-          python3 - <<'PY'
-          import os, pathlib, shutil
-          from fileos.launch import Appliance
-          osname = os.environ["OSNAME"]
-          disk = pathlib.Path("/tmp/cache/disk-%s.raw" % osname)
-          if osname == "linux":
-              ev = pathlib.Path("/tmp/evcore/evcore-linux-amd64.ko")
-              target = "/usr/local/bin/evcore.ko"
-              setup = ("chmod 644 /usr/local/bin/evcore.ko; "
-                       "grep -q evcore.ko /etc/init.d/rcS || "
-                       "printf '\n/bin/busybox insmod /usr/local/bin/evcore.ko >/var/log/evcore.log 2>&1\n' >> /etc/init.d/rcS; "
-                       "sync")
-          elif osname == "netbsd":
-              ev = pathlib.Path("/tmp/evcore/evcore-netbsd-amd64.kmod")
-              target = "/usr/local/bin/evcore.kmod"
-              setup = ("chmod 644 /usr/local/bin/evcore.kmod; "
-                       "printf '#!/bin/sh\n#\n# PROVIDE: evcore\n# REQUIRE: NETWORKING\n#\n"
-                       ". /etc/rc.subr\nname=\"evcore\"\nrcvar=$name\n: ${evcore:=NO}\n"
-                       "start_cmd=\"evcore_start\"\nevcore_start()\n{\n"
-                       "    /sbin/modload /usr/local/bin/evcore.kmod > /var/log/evcore.log 2>&1\n}\n"
-                       "load_rc_config $name\nrun_rc_command \"$1\"\n' > /etc/rc.d/evcore; "
-                       "chmod 755 /etc/rc.d/evcore; "
-                       "grep -q '^evcore=YES' /etc/rc.conf || printf '\nevcore=YES\n' >> /etc/rc.conf; "
-                       "sync")
-          elif osname == "dragonfly":
-              ev = pathlib.Path("/tmp/evcore/evcore-dragonfly-amd64.ko")
-              target = "/boot/modules/evcore.ko"
-              setup = ("mkdir -p /boot/modules; chmod 755 /boot/modules/evcore.ko; "
-                       "grep -q evcore.ko /etc/rc.local || "
-                       "printf '\nkldload /boot/modules/evcore.ko 2>/dev/null\n' >> /etc/rc.local; "
-                       "sync")
-          elif osname == "openbsd":
-              # OpenBSD has no kernel modules: evcore is linked into the kernels-v1 `bsd`.
-              ev = pathlib.Path("/tmp/evcore/evcore-openbsd-virtio_core_kmod.o")
-              target = "/tmp/evcore-openbsd.o"
-              setup = "uname -a | grep -q EASYFSMOD_MP && echo KERNEL_EVCORE"
-          elif osname == "illumos":
-              ev = pathlib.Path("/tmp/evcore/evcore-illumos-amd64")
-              target = "/kernel/drv/amd64/evcore"
-              setup = ("chmod 755 /kernel/drv/amd64/evcore; "
-                       "sed -i '/evcore/d' /etc/driver_aliases; sed -i '/evcore/d' /etc/name_to_major; "
-                       "rm -f /kernel/drv/evcore.conf /kernel/drv/amd64/evcore.conf; "
-                       "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore 2>&1 || true; "
-                       "sync; echo SETUP_OK")
-              _il_start = ("#!/bin/sh\n"
-                           "/usr/bin/sed -i '/evcore/d' /etc/driver_aliases 2>/dev/null\n"
-                           "/usr/bin/sed -i '/evcore/d' /etc/name_to_major 2>/dev/null\n"
-                           "/usr/sbin/add_drv -i '\"pci1af4,1043\"' evcore > /var/log/evcore.log 2>&1\n"
-                           "exit 0\n")
-          else:
-              ev = pathlib.Path("/tmp/evcore/evcore-freebsd-amd64.ko")
-              target = "/boot/modules/evcore.ko"
-              setup = ("chmod 755 /boot/modules/evcore.ko; "
-                       "grep -q evcore.ko /etc/rc.local || "
-                       "printf '\nkldload /boot/modules/evcore.ko 2>/dev/null\n' >> /etc/rc.local; "
-                       "sync")
-          work = pathlib.Path("/tmp/evrp-bootstrap") / osname
-          shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
-          a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
-                        machine="q35,accel=kvm,vmport=off", boot_mode="firmware",
-                        hotplug_usb=True, usb_ctrl="qemu-xhci", mem_mib=1024, smp=1, accel="kvm",
-                        cpu="Skylake-Client-v4",
-                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd",
-                        ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
-          try:
-              a.start(agent_timeout=300)
-              if osname != "openbsd":
-                  a.agent().write(target, ev.read_bytes())
-              if osname == "illumos":
-                  try:
-                      a.agent().write("/opt/easyfsmod/bin/start-agent.sh", _il_start.encode())
-                  except Exception:
-                      pass
-              rc, out = a.agent().exec(setup, timeout=60)
-              assert rc == 0, out
-          finally:
-              a.stop()
-          PY
           echo "=== $OSNAME / $FS via EVRP ==="
           rm -rf /tmp/we-$FS /tmp/t-$FS.raw /tmp/in-$FS /tmp/out-$FS
           truncate -s 512M /tmp/t-$FS.raw
