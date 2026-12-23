@@ -66,12 +66,13 @@ type Config struct {
 	BootTimeout time.Duration
 	Quiet       bool
 	// Mode selects the guest control channel:
-	//   "unix" (default): the easy-hypervisor-agent reverse channel on a per-instance Unix socket;
-	//           QEMU's user-net guestfwd at 10.0.2.2:47590 connects to it. Requires `socat`.
-	//   "tcp":  the agent reverse channel on 127.0.0.1:47590 (one appliance per host).
+	//   "auto" (default): "evrp" when the appliance carries the evcore driver, else "unix".
 	//   "evrp": the virtio-serial EVRP RPC channel (easy-vm-virtio evcore in the guest; no guest
 	//           agent, no network, no fixed port). QEMU connects a chardev unix socket to the
 	//           virtio-serial port named "fileos" and we speak EVRP frames over it.
+	//   "unix": the easy-hypervisor-agent reverse channel on a per-instance Unix socket;
+	//           QEMU's user-net guestfwd at 10.0.2.2:47590 connects to it. Requires `socat`.
+	//   "tcp":  the agent reverse channel on 127.0.0.1:47590 (one appliance per host).
 	AgentMode string
 	// EvpioSocket: override the EVRP chardev socket path (default <WorkDir>/evrp.sock).
 	EvrpSocket string
@@ -177,8 +178,16 @@ func Start(cfg Config) (*VM, error) {
 	_ = os.Remove(console)
 
 	mode := cfg.AgentMode
-	if mode == "" {
-		mode = "unix"
+	if mode == "" || mode == "auto" {
+		// EVRP over virtio-serial is the default control channel on the appliances whose disks
+		// ship the evcore driver (easy-vm-virtio): no guest agent, no NIC, no fixed port.
+		// Darwin's PureDarwin appliance still boots the Rust agent (its evcore.kext is not
+		// injected into the disk yet), so it stays on the unix reverse channel.
+		if prof.OS == "darwin" {
+			mode = "unix"
+		} else {
+			mode = "evrp"
+		}
 	}
 	var rev *agent.Server
 	var guestfwd string

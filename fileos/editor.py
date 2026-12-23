@@ -46,7 +46,7 @@ class Editor:
                  device: str | None = None,
                  hotplug: bool = False,
                  usb_ctrl: str | None = None,
-                 evrp: bool = False):
+                 evrp: bool | None = None):
         self.work = pathlib.Path(work)
         # hotplug: ONE long-lived VM for many disks. Instead of boot-per-disk (microvm ~1s but still a
         # full stop/start), the VM boots ONCE under q35 + an xHCI controller, and each `open(source)` /
@@ -56,8 +56,10 @@ class Editor:
         self.hotplug = hotplug
         self._usb_ctrl = usb_ctrl
         # evrp: drive the guest through the virtio-serial EVRP channel (evcore) instead of the
-        # easy-hypervisor-agent reverse channel (no guest agent, no network).
-        self.evrp = evrp
+        # easy-hypervisor-agent reverse channel (no guest agent, no network).  None = auto:
+        # EVRP on the appliances whose disks ship evcore; the PureDarwin appliance still boots
+        # the Rust agent (its evcore.kext is not injected into the disk yet).
+        self.evrp = evrp if evrp is not None else (self._appliance_name != "darwin")
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
