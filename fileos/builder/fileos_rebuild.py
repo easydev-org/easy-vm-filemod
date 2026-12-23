@@ -68,6 +68,9 @@ def _appliance(work: pathlib.Path, old_disk: pathlib.Path, *, usb: str = "qemu-x
     if not scratch.exists():
         subprocess.run(["cp", "--sparse=always", str(old_disk), str(scratch)], check=True)
     kw = {"nic": nic} if nic else {}
+    # The old disk used as builder ships the evcore EVRP driver (and no Rust agent since the
+    # EVRP migration), so drive it over virtio-serial EVRP.
+    kw.setdefault("evrp", True)
     return Appliance(work / "vm", kernel=None, appliance_disk=str(scratch), target=None,
                      machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                      usb_ctrl=usb, mem_mib=mem_mib, smp=1,
@@ -724,7 +727,8 @@ def build_dragonfly(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.
                   accel=os.environ.get("EASYFSMOD_ACCEL", "kvm"),
                   cpu=os.environ.get("EASYFSMOD_CPU", "qemu64"),
                   ovmf_code=os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"),
-                  ovmf_vars=os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd"))
+                  ovmf_vars=os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+                  evrp=True)
     a.start(agent_timeout=300)
     try:
         ag = a.agent()
@@ -825,7 +829,8 @@ def _trim_illumos(work: pathlib.Path, disk: pathlib.Path, osname: str) -> None:
                   accel=os.environ.get("EASYFSMOD_ACCEL", "kvm"),
                   cpu=os.environ.get("EASYFSMOD_CPU", "qemu64"),
                   ovmf_code=os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"),
-                  ovmf_vars=os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd"))
+                  ovmf_vars=os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+                  evrp=True)
     a.start(agent_timeout=600)
     try:
         ag = a.agent()
