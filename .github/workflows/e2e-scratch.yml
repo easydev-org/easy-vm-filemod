@@ -504,13 +504,46 @@ jobs:
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
                       assert rc == 0, (c, o)
                       return o or ""
-                  sh2("for v in /Volumes/*; do [ -L \"$v\" ] && continue; umount \"$v\" 2>/dev/null || true; done; mkdir -p /mnt")
-                  o = sh2("mount -t apfs /dev/disk2s1 /mnt 2>&1; echo mrc=$?; mount")
-                  assert "mrc=0" in o, "apfs mount failed: %s" % o
+                  sh2("mkdir -p /mnt")
+                  # Wait for XNU to publish the synthesized APFS volume (diskNsM) and diskarbitrationd
+                  # to settle: the agent can connect before the second virtio-blk disk is probed.
+                  o = ""
+                  vol = ""
+                  for _ in range(40):
+                      o = sh2("ls -la /dev/disk* /dev/disk*s* 2>&1")
+                      # The volume is a diskNsM (N>0, M>0) node; skip disk0 (the appliance root).
+                      cands = []
+                      for tok in (o or "").split():
+                          tail = tok.rsplit("/", 1)[-1]
+                          if tail.startswith("disk") and "s" in tail and not tail.startswith("disk0"):
+                              cands.append("/dev/" + tail)
+                      if cands:
+                          vol = cands[0]
+                          break
+                      time.sleep(2)
+                  if not vol:
+                      raise SystemExit("apfs: no /dev/diskNsM volume node appeared: %s" % o)
+                  print("apfs volume device:", vol, flush=True)
+                  ok = False
+                  for i in range(30):
+                      sh2("for v in /Volumes/*; do [ -L \"$v\" ] && continue; umount \"$v\" 2>/dev/null || true; done; true")
+                      o = sh2("mount -t apfs %s /mnt 2>&1; echo mrc=$?; mount" % vol)
+                      if "mrc=0" in o:
+                          ok = True
+                          break
+                      time.sleep(2)
+                  assert ok, "apfs mount failed: %s" % o
                   sh2("echo apfs-persist > /mnt/marker.txt && sync && cat /mnt/marker.txt")
                   sh2("sync; umount /mnt")
-                  o = sh2("mount -t apfs /dev/disk2s1 /mnt && cat /mnt/marker.txt")
-                  assert "apfs-persist" in o, "apfs persisted write failed: %s" % o
+                  ok = False
+                  for i in range(20):
+                      o = sh2("mount -t apfs %s /mnt 2>&1; echo mrc=$?; cat /mnt/marker.txt 2>/dev/null" % vol)
+                      if "apfs-persist" in o:
+                          ok = True
+                          break
+                      time.sleep(2)
+                  assert ok, "apfs persisted write failed: %s" % o
+                  sh2("sync; umount /mnt 2>/dev/null || true")
                   print("ALL PASSED: apfs mount/write/read on PureDarwin")
               finally:
                   try: p2.terminate(); p2.wait(5)
