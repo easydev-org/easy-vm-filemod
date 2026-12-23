@@ -4,6 +4,7 @@ name: e2e
 # ghcr.io/easydev-org/easy-vm-filemod:disk-<os>:
 #   boot the appliance under KVM (q35 + OVMF, 1C/2G), hot-plug a fresh target disk over QMP,
 #   mkfs + mount + write + read it with the appliance's own native tools.
+# Host-edited filesystems (bfs, redoxfs) run in a separate job using the host tools.
 #
 # CPU profiles (all <= x86-64-v3, no AVX-512):
 #   quick = vendor-neutral qemu64 (regression default on workflow_dispatch)
@@ -77,6 +78,62 @@ jobs:
           )
           echo "matrix=$M" >> "$GITHUB_OUTPUT"
           echo "matrix: $M"
+
+  hostfs:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build vmfilemod
+        run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
+
+      - name: Host-edited filesystems (bfs, redoxfs) — Go vmfilemod
+        run: |
+          set -eu
+          for fs in bfs redoxfs; do
+            echo "=== $fs (host tool, Go) ==="
+            rm -rf /tmp/w-$fs /tmp/t-$fs.raw /tmp/in-$fs /tmp/out-$fs
+            truncate -s 32M /tmp/t-$fs.raw
+            echo "e2e-host-$fs-$(date +%s%N)" > /tmp/in-$fs
+            /tmp/vmfilemod edit \
+              --fs "$fs" \
+              --source /tmp/t-$fs.raw --source-format raw \
+              --work /tmp/w-$fs \
+              --mkfs --label E2E$fs --mount \
+              --put /tmp/in-$fs:/who \
+              --put /tmp/in-$fs:/dir/sub/nested \
+              --get /who:/tmp/out-$fs \
+              --ls /dir/sub
+            got=$(cat /tmp/out-$fs); want=$(cat /tmp/in-$fs)
+            test "$got" = "$want" || { echo "::error::mismatch: got '$got' want '$want'"; exit 1; }
+            echo "PASS $fs (go)"
+          done
+
+      - name: Host-edited filesystems (bfs, redoxfs) — Python fileos.Editor
+        run: |
+          set -eu
+          python3 -m pip install --quiet -e .
+          python3 - <<'PY'
+          import pathlib, tempfile
+          from fileos import Editor
+          for fs in ("bfs", "redoxfs"):
+              d = pathlib.Path(tempfile.mkdtemp())
+              img = d / "disk.raw"
+              img.write_bytes(b"\0" * (32 * 1024 * 1024))
+              with Editor(d / "work", fs=fs) as ed:
+                  ed.open(img, format="raw")
+                  ed.mkfs(label="PY" + fs.upper())
+                  ed.mount()
+                  ed.write("/hello.txt", "hello-" + fs + "\n")
+                  ed.write("/sub/n.txt", "nested\n")
+                  assert ed.ls("/sub") == ["n.txt"], ed.ls("/sub")
+                  assert ed.read("/hello.txt") == ("hello-" + fs + "\n").encode()
+                  ed.close(d / "out.raw", format="raw")
+              assert (d / "out.raw").exists()
+              print("PASS", fs, "(python)")
+          PY
 
   e2e:
     needs: plan

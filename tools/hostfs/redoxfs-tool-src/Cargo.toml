@@ -1,0 +1,13 @@
+[package]
+name = "redoxfs-tool"
+version = "0.1.0"
+edition = "2021"
+
+# Built against redoxfs 0.6.11 (RedoxFS VERSION 6, the format Redox OS 0.9 uses).
+# See ../README.md for the two small patches needed to build redoxfs 0.6.11
+# without FUSE on Linux.
+[dependencies]
+redoxfs = { path = "../redoxfs-v6", default-features = false, features = ["std", "log"] }
+pollster = "1.0.3"
+redox_syscall = { version = "0.5", features = ["std"] }
+uuid = "1.4"

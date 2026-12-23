@@ -227,6 +227,17 @@ class Agent:
 
     # ------------------------------------------------------------------ power
 
+    def close(self) -> None:
+        """Release the buffered reader and socket (both hold a dup of the same fd)."""
+        try:
+            self._rf.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def shutdown(self) -> None:
         try:
             self._roundtrip(proto2.REQ_SHUTDOWN, proto2.req_shutdown(0), 10)
@@ -282,11 +293,19 @@ class ReverseAgentServer:
             except OSError:
                 return
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Drop the previous connection properly: a lingering Agent's makefile() holds a
+            # dup'd fd, so closing only the socket would keep the port bound / the old channel alive.
+            old = self._agent
             self.conn = conn
             # ONE Agent (one buffered reader) per connection. Creating a fresh Agent per call makes a
             # second makefile("rb") that does not see bytes the first one already buffered -> frame
             # desync (protobuf "wire type" errors). Reuse this single agent for healthz AND exec.
             self._agent = Agent(conn, self.token)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def healthz(self) -> bool:
         if self.conn is None or self._agent is None:
@@ -303,11 +322,19 @@ class ReverseAgentServer:
 
     def close(self) -> None:
         self._stop.set()
+        ag = self._agent
+        self._agent = None
+        if ag is not None:
+            try:
+                ag.close()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if self.conn is not None:
                 self.conn.close()
         except OSError:
             pass
+        self.conn = None
         try:
             if self._sock is not None:
                 self._sock.close()

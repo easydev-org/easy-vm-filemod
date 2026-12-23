@@ -71,7 +71,7 @@ class Editor:
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         self._omnis_roots = None
-        if kernel is None or appliance_disk is None or append is None:
+        if self._appliance_name != "host" and (kernel is None or appliance_disk is None or append is None):
             # openbsd/illumos/omnios/dragonfly/darwin/debian pass no kernel (firmware-booted);
             # appliance_paths returns (disk, None) for them, so auto-resolving gives the caller the disk.
             from .images import image_for, appliance_paths
@@ -106,6 +106,7 @@ class Editor:
         self.agent = None
         self._mounted = False
         self._in_context = False
+        self._host = None
 
     # ------------------------------------------------------------------ open / start
 
@@ -117,6 +118,10 @@ class Editor:
         self.target_fmt = format
         if not self.target.exists():
             raise SystemExit("easyfsmod: no source disk at %s" % self.target)
+        if self._appliance_name == "host":
+            from .hostfs import open_hostfs
+            self._host = open_hostfs(self.fs, self.target, partition=self._partition)
+            return self
         if self.hotplug:
             if self.app is None:
                 self.start(target=None)
@@ -363,6 +368,8 @@ class Editor:
         return dev
 
     def start(self, *, target: pathlib.Path | str | None = "auto") -> "Editor":
+        if self._appliance_name == "host":
+            return self
         if target == "auto":
             target = self.target
         if target is None and not self.hotplug:
@@ -432,6 +439,11 @@ class Editor:
         ext4 的 mkfs.ext4 来自 base 的 e2fsprogs。第一次用某 fs 时在 guest 里 apt 装上（镜像有
         user-net 即可），幂等：已存在就跳过。
         """
+        if self._appliance_name == "host":
+            if self._host is None:
+                self.open(self.target, format=self.target_fmt)
+            self._host.mkfs(label or "FileOS")
+            return self
         self._ensure_mkfs_tool()
         from .appliance import mkfs_command
         # omnios 探测目标盘 cXtYd0；openbsd 的 mkfs 要用「整盘」/dev/sd1（mkfs_command 内部转 rsd+加a），
@@ -472,6 +484,7 @@ class Editor:
                 "ffs": None, "ffs2": None, "hammer2": None,
                 "illumos-zfs": None, "illumos-ufs": None, "openbsd-ffs": None,
                 "dragonfly-hammer2": None, "dragonfly-ufs": None,
+                "bfs": None, "redoxfs": None,
                 }.get(self.fs)
         if not need:
             return
@@ -505,6 +518,9 @@ class Editor:
         找不到系统文件。所以 btrfs 必须先挂顶层 → 找根子卷 → 用 `-o subvol=<name>` 重挂。
         ext4/xfs 直接挂。传 `subvol=` 可显式指定，跳过探测。
         """
+        if self._appliance_name == "host":
+            self._mounted = True
+            return self
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
         if self.fs == "apfs":
             # diskarbitrationd may have auto-mounted the volume at /Volumes/<label>; release it
@@ -766,6 +782,9 @@ class Editor:
             raise
 
     def umount(self) -> "Editor":
+        if self._appliance_name == "host":
+            self._mounted = False
+            return self
         if self._mounted:
             self._must("sync; umount %s" % self.mount_point, "umount")
         self._mounted = False
@@ -775,10 +794,16 @@ class Editor:
 
     def ls(self, path: str = "/") -> list[str]:
         """List a directory of the TARGET. `path` is relative to the target root."""
+        if self._appliance_name == "host":
+            return self._host.ls(path)
         return self.agent.ls(self._target_path(path))
 
     def write(self, path: str, data: "str | bytes", *, mode: int | None = None) -> "Editor":
         """Write a file into the TARGET (through the appliance's agent, into the mounted fs)."""
+        if self._appliance_name == "host":
+            raw = data.encode() if isinstance(data, str) else data
+            self._host.write(path, raw)
+            return self
         full = self._target_path(path)
         parent = os.path.dirname(full) or "/"
         self._must("mkdir -p %s" % shlex.quote(parent), "mkdir %s" % parent)
@@ -790,6 +815,8 @@ class Editor:
 
     def read(self, path: str) -> bytes:
         """Read a file from the TARGET."""
+        if self._appliance_name == "host":
+            return self._host.read(path)
         return self.agent.read(self._target_path(path))
 
     def copy_in(self, local: pathlib.Path | str, dest: str) -> "Editor":
@@ -806,6 +833,8 @@ class Editor:
 
     def chroot(self, command: str, *, timeout: float = 60 * 60) -> "tuple[int, str]":
         """Run a command with the TARGET as root (`chroot /mnt sh -c '<command>'`)."""
+        if self._appliance_name == "host":
+            raise SystemExit("easyfsmod: chroot is not supported for host-edited fs %r" % self.fs)
         full = "chroot %s sh -c %s" % (self.mount_point, shlex.quote(command))
         return self.run(full, timeout=timeout)
 
@@ -822,7 +851,10 @@ class Editor:
         try:
             self.umount()
         finally:
-            if self.hotplug and self.app is not None:
+            if self._appliance_name == "host":
+                if self._host is not None:
+                    self._host.close()
+            elif self.hotplug and self.app is not None:
                 # hotplug: detach just this disk, keep the VM running for the next open().
                 try:
                     self._hotplug_detach()
@@ -873,6 +905,11 @@ class Editor:
 
     def __enter__(self) -> "Editor":
         self._in_context = True
+        if self._appliance_name == "host":
+            if self._host is None and self.target is not None:
+                from .hostfs import open_hostfs
+                self._host = open_hostfs(self.fs, self.target, partition=self._partition)
+            return self
         if self.hotplug:
             # hotplug mode: boot the appliance ONCE with no target; disks are attached per open().
             if self.app is None:
@@ -882,6 +919,10 @@ class Editor:
         return self
 
     def __exit__(self, *exc) -> None:
+        if self._appliance_name == "host":
+            if self._host is not None:
+                self._host.close()
+            return
         if self.app is not None:
             try:
                 self.umount()

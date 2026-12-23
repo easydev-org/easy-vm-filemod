@@ -179,7 +179,11 @@ func info(cmd, fsName string, fl *flag.FlagSet) {
 	}
 	prof := vm.Profiles[fs.OS]
 	repo := envOr("VMFILEMOD_REPO", defaultRepo)
-	out, _ := json.MarshalIndent(OsInfo{OS: fs.OS, Tag: applianceTag(fs.OS), Image: repo + ":" + applianceTag(fs.OS), NIC: prof.NIC, UsbCtrl: prof.UsbCtrl}, "", "  ")
+	info := OsInfo{OS: fs.OS, Tag: applianceTag(fs.OS), Image: repo + ":" + applianceTag(fs.OS), NIC: prof.NIC, UsbCtrl: prof.UsbCtrl}
+	if filemod.IsHostFS(fs.Name) {
+		info.Tag, info.Image, info.NIC, info.UsbCtrl = "", "host:"+fs.Name, "", ""
+	}
+	out, _ := json.MarshalIndent(info, "", "  ")
 	fmt.Println(string(out))
 }
 
@@ -237,9 +241,14 @@ func runEdit(args []string, scriptMode bool) {
 		}
 		workDir = d
 	}
-	rawAppliance, err := ensureAppliance(*cache, fsInfo.OS, *appliance)
-	if err != nil {
-		fatal("%v", err)
+	rawAppliance := *appliance
+	hostFS := filemod.IsHostFS(fsInfo.Name)
+	if !hostFS {
+		var err error
+		rawAppliance, err = ensureAppliance(*cache, fsInfo.OS, *appliance)
+		if err != nil {
+			fatal("%v", err)
+		}
 	}
 	format := *sourceFormat
 	if format == "" {
@@ -261,6 +270,9 @@ func runEdit(args []string, scriptMode bool) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	if hostFS {
+		ed.Partition = *partition
+	}
 	// For ZFS targets, "mount" means importing the pool and setting mountpoint.
 	if err := ed.Open(*source, format); err != nil {
 		fatal("open: %v", err)
@@ -278,7 +290,9 @@ func runEdit(args []string, scriptMode bool) {
 		}
 	}
 	needMount := *mount || *lsPath != "" || len(get) > 0 || len(put) > 0 || *chroot != "" || *script != ""
-	if needMount && *partition != "" {
+	if hostFS && *partition != "" {
+		// Host-edited filesystems already resolved the partition in Editor.Open (ed.Partition).
+	} else if needMount && *partition != "" {
 		if err := mountWithPartition(ed, *partition, *label); err != nil {
 			fatal("mount: %v", err)
 		}
@@ -447,7 +461,6 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 // helper indirection so main.go doesn't import os/exec directly at top (keeps imports tidy)
 
 func execCommand(name string, args ...string) *exec.Cmd { return exec.Command(name, args...) }
-
 
 func runEval(args []string) {
 	fs := flag.NewFlagSet("eval", flag.ExitOnError)

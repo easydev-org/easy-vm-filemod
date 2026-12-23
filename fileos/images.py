@@ -48,6 +48,10 @@ IMAGES = {
     "dragonfly-ufs":     ("dragonfly", "", ""),
     # APFS: PureDarwin (Darwin/XNU) appliance, firmware self-booting; ships Apple's APFS kext.
     "apfs": ("darwin", "", ""),
+    # BFS (Haiku) and RedoxFS v6 (Redox OS 0.9) are edited ON THE HOST by small upstream tools
+    # (bfs_shell / redoxfs-tool), not by an appliance VM; see fileos.hostfs.
+    "bfs": ("host", "", ""),
+    "redoxfs": ("host", "", ""),
 }
 
 

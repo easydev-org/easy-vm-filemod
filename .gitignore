@@ -4,3 +4,7 @@
 *.zst
 __pycache__/
 *.pyc
+tools/hostfs/redoxfs-v6/
+tools/hostfs/redoxfs-tool/target/
+tools/hostfs/redoxfs-v6/
+tools/hostfs/redoxfs-tool-src/target/

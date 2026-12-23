@@ -41,9 +41,18 @@ var Supported = map[string]FS{
 	// APFS: mounted read-write by the PureDarwin (Darwin/XNU) appliance, which ships Apple's
 	// APFS filesystem kext. New containers are created on the host with mkapfs (apfsprogs)
 	// because Darwin has no mkfs_apfs; existing containers are mounted and modified in the guest.
-	"apfs":         {Name: "apfs", OS: "darwin"},
-	"illumos-ufs":  {Name: "illumos-ufs", OS: "illumos"},
-	"illumos-zfs":  {Name: "illumos-zfs", OS: "illumos"},
+	"apfs":        {Name: "apfs", OS: "darwin"},
+	"illumos-ufs": {Name: "illumos-ufs", OS: "illumos"},
+	"illumos-zfs": {Name: "illumos-zfs", OS: "illumos"},
+	// Host-edited filesystems: Haiku's BFS and RedoxFS v6 are edited by small host tools
+	// (bfs_shell / redoxfs-tool), not an appliance VM (see hostfs.go).
+	"bfs":     {Name: "bfs", OS: "haiku"},
+	"redoxfs": {Name: "redoxfs", OS: "redox"},
+}
+
+// IsHostFS reports whether a filesystem is edited on the host (no appliance VM).
+func IsHostFS(name string) bool {
+	return name == "bfs" || name == "redoxfs"
 }
 
 // Editor drives one appliance VM and an attached target disk.
@@ -57,6 +66,9 @@ type Editor struct {
 	subvol  string
 	att     *vm.Attached
 	seq     int
+	host    *hostFS
+	// Partition is the host-edit partition selector: "", "auto" or "N".
+	Partition string
 }
 
 // New constructs an Editor for a filesystem name (see Supported).
@@ -73,7 +85,7 @@ func New(fsName string, cfg vm.Config) (*Editor, error) {
 		}
 		cfg.WorkDir = d
 	}
-	if cfg.Appliance == "" {
+	if !IsHostFS(fs.Name) && cfg.Appliance == "" {
 		// default cache location: $VMFILEMOD_CACHE or /var/cache/easy-vm-filemod
 		cache := os.Getenv("VMFILEMOD_CACHE")
 		if cache == "" {
@@ -92,8 +104,21 @@ func knownFS() string {
 	return strings.Join(names, ", ")
 }
 
-// Start boots the appliance VM (no target attached yet).
+// Start boots the appliance VM (no target attached yet). Host-edited filesystems need no VM.
 func (e *Editor) Start() error {
+	if IsHostFS(e.FS.Name) {
+		if e.host == nil {
+			e.host = &hostFS{kind: e.FS.Name}
+			if e.FS.Name == "bfs" {
+				d, err := os.MkdirTemp("", "filemod-bfs-")
+				if err != nil {
+					return err
+				}
+				e.host.attrs = d
+			}
+		}
+		return nil
+	}
 	v, err := vm.Start(e.Config)
 	if err != nil {
 		return err
@@ -104,6 +129,13 @@ func (e *Editor) Start() error {
 
 // Stop powers the VM off.
 func (e *Editor) Stop() {
+	if e.host != nil {
+		if e.host.attrs != "" {
+			_ = os.RemoveAll(e.host.attrs)
+			e.host.attrs = ""
+		}
+		return
+	}
 	if e.VM != nil {
 		e.VM.Stop()
 		e.VM = nil
@@ -125,7 +157,20 @@ func (e *Editor) SetFS(fsName string) error {
 }
 
 // Open hot-plugs the target disk image into the running VM and discovers its guest device path.
+// Host-edited filesystems just record the image path (and partition offset, if any).
 func (e *Editor) Open(source, format string) error {
+	if IsHostFS(e.FS.Name) {
+		if e.host == nil {
+			if err := e.Start(); err != nil {
+				return err
+			}
+		}
+		e.host.image = source
+		off, size := hostPartition(e.FS.Name, source, e.Partition)
+		e.host.offset = off
+		e.host.size = size
+		return nil
+	}
 	if e.VM == nil {
 		if err := e.Start(); err != nil {
 			return err
@@ -167,6 +212,13 @@ func (e *Editor) Open(source, format string) error {
 func (e *Editor) Close() {
 	if e.Mounted {
 		_ = e.Umount()
+	}
+	if IsHostFS(e.FS.Name) {
+		if e.host != nil && e.host.attrs != "" {
+			_ = os.RemoveAll(e.host.attrs)
+			e.host.attrs = ""
+		}
+		return
 	}
 	if e.att != nil {
 		if e.FS.OS == "illumos" {
@@ -370,6 +422,12 @@ func shellQuote(s string) string {
 
 // Mkfs creates the filesystem on the target device using the appliance's native tool.
 func (e *Editor) Mkfs(label, extra string) error {
+	if IsHostFS(e.FS.Name) {
+		if e.host == nil || e.host.image == "" {
+			return fmt.Errorf("no disk attached (Open first)")
+		}
+		return e.host.mkfs(label)
+	}
 	dev := e.Device
 	if dev == "" && e.FS.Name != "apfs" {
 		return fmt.Errorf("no disk attached (Open first)")
@@ -455,6 +513,10 @@ func (e *Editor) Mkfs(label, extra string) error {
 
 // Mount mounts the target filesystem at /mnt (or a given partition device / subvol).
 func (e *Editor) Mount(partDevice, subvol string) error {
+	if IsHostFS(e.FS.Name) {
+		e.Mounted = true
+		return nil
+	}
 	if _, err := e.Must("mkdir -p "+e.MountPt, time.Minute); err != nil {
 		return err
 	}
@@ -567,6 +629,10 @@ func (e *Editor) Umount() error {
 	if !e.Mounted {
 		return nil
 	}
+	if IsHostFS(e.FS.Name) {
+		e.Mounted = false
+		return nil
+	}
 	// ZFS datasets are unmounted/exported by pool, not by mountpoint; a plain umount of /mnt fails
 	// with "not in mnttab" when the pool was only imported without mounting (or already exported).
 	if e.FS.Name == "illumos-zfs" {
@@ -588,16 +654,25 @@ func (e *Editor) targetPath(p string) string {
 
 // Ls lists a directory inside the mounted target.
 func (e *Editor) Ls(path string) ([]string, error) {
+	if IsHostFS(e.FS.Name) {
+		return e.host.ls(path)
+	}
 	return e.agent().List(e.targetPath(path))
 }
 
 // Read reads a file from the mounted target.
 func (e *Editor) Read(path string) ([]byte, error) {
+	if IsHostFS(e.FS.Name) {
+		return e.host.read(path)
+	}
 	return e.agent().ReadFile(e.targetPath(path))
 }
 
 // Write writes a file into the mounted target (creating parent dirs).
 func (e *Editor) Write(path string, data []byte, mode uint32) error {
+	if IsHostFS(e.FS.Name) {
+		return e.host.write(path, data)
+	}
 	full := e.targetPath(path)
 	parent := filepath.Dir(full)
 	if _, err := e.Must("mkdir -p "+shellQuote(parent), time.Minute); err != nil {
@@ -614,6 +689,9 @@ func (e *Editor) Write(path string, data []byte, mode uint32) error {
 
 // Chroot runs a shell command with the mounted target as root.
 func (e *Editor) Chroot(command string, timeout time.Duration) (int, string, error) {
+	if IsHostFS(e.FS.Name) {
+		return -1, "", fmt.Errorf("chroot is not supported for host-edited filesystem %s", e.FS.Name)
+	}
 	return e.Run("chroot "+e.MountPt+" sh -c "+shellQuote(command), timeout)
 }
 
@@ -688,9 +766,15 @@ func (e *Editor) Apply(script []byte) ([]any, error) {
 			}
 			results = append(results, map[string]any{"verb": "chroot", "code": code, "output": out})
 		case "delete":
-			_, err := e.Must("rm -rf "+shellQuote(e.targetPath(op.Path)), time.Minute)
-			if err != nil {
-				return results, err
+			if IsHostFS(e.FS.Name) {
+				if err := e.host.remove(op.Path); err != nil {
+					return results, err
+				}
+			} else {
+				_, err := e.Must("rm -rf "+shellQuote(e.targetPath(op.Path)), time.Minute)
+				if err != nil {
+					return results, err
+				}
 			}
 			results = append(results, map[string]any{"verb": "delete", "path": op.Path})
 		default:

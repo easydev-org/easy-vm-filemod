@@ -139,6 +139,17 @@ Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:dis
 | illumos | illumos-ufs, illumos-zfs |
 | darwin | apfs (read/write via PureDarwin; new containers created on host with `mkapfs`) |
 
+Host-edited filesystems (no appliance VM; small upstream tools in `tools/hostfs/`):
+
+| filesystem | tool | source |
+|---|---|---|
+| bfs | `bfs_shell` (+ `libroot_build.so`) | Haiku host `bfs_shell`; mounts the BFS root at `/myfs` |
+| redoxfs | `redoxfs-tool` | built from the redoxfs 0.6.11 crate (RedoxFS v6, the Redox OS 0.9 format) |
+
+Both auto-detect the filesystem partition from an MBR/GPT table (RedoxFS: first sector `RedoxFS\0`;
+BFS: the non-EFI partition) and fall back to the whole image for a bare volume. Rebuild with
+`tools/hostfs/build.sh`; see `tools/hostfs/README.md`.
+
 ## Usage
 
 ```sh

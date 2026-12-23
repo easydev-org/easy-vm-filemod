@@ -39,6 +39,9 @@ FAMILY = {
     # APFS: PureDarwin (Darwin/XNU) appliance mounts it read-write; containers are created on the
     # host with mkapfs (apfsprogs), since Darwin has no mkfs_apfs.
     "apfs": "darwin",
+    # BFS (Haiku) / RedoxFS v6 (Redox OS 0.9): edited on the host by bfs_shell / redoxfs-tool.
+    "bfs": "host",
+    "redoxfs": "host",
 }
 
 
@@ -115,4 +118,7 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # APFS containers are created on the host with mkapfs (apfsprogs); Editor.mkfs handles
         # this directly because Darwin ships no mkfs_apfs.
         raise SystemExit("easyfsmod: apfs mkfs is done on the host with mkapfs")
+    if fs in ("bfs", "redoxfs"):
+        # Host-edited filesystems (see fileos.hostfs); Editor.mkfs handles them directly.
+        raise SystemExit("easyfsmod: %s is created on the host by the %s tool" % (fs, "bfs_shell" if fs == "bfs" else "redoxfs-tool"))
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)
