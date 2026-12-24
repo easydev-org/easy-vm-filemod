@@ -198,7 +198,7 @@ jobs:
         run: |
           set -eu
           python3 - <<'PY2'
-          import os, pathlib, shutil, socket, subprocess, sys, time
+          import os, pathlib, re, shutil, socket, subprocess, sys, time
           sys.path.insert(0, ".")
           from fileos.evrp import EvrpClient
           from fileos.launch import Appliance
@@ -494,7 +494,9 @@ jobs:
                       cands = []
                       for tok in (o or "").split():
                           tail = tok.rsplit("/", 1)[-1]
-                          if tail.startswith("disk") and "s" in tail and not tail.startswith("disk0"):
+                          # Only real slice nodes (diskNsM), not the whole-disk node diskN
+                          # ("disk" itself contains an 's'!).
+                          if re.match(r"disk[1-9]\d*s\d+$", tail):
                               cands.append("/dev/" + tail)
                       if cands:
                           vol = cands[0]
