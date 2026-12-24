@@ -2,7 +2,7 @@ name: e2e-fileos
 
 # 端到端验证 FileOS 各 OS 完整自引导盘（q35+OVMF firmware，非 PVH/microvm）。
 # 从 ghcr 拉 disk-<os>（application/vnd.easydev.artifact，单层 = raw.zst），
-# 直接 qemu 启动整盘，验证：agent 连通 + chroot + 文件系统操作 + 动态热插。
+# 直接 qemu 启动整盘，验证：EVRP 连通 + chroot + 文件系统操作 + 动态热插。
 
 on:
   push:
@@ -164,7 +164,7 @@ jobs:
           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-              nic=None,
+              nic=None, evrp=True,
               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
           def run(c,t=300):
               rc,o=a.agent().exec(c,timeout=t); print("[%d] %s"%(rc,(o or '').strip()[-300:])); return rc,o or ""
@@ -190,11 +190,11 @@ jobs:
                           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
                               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-                              nic=None,
+                              nic=None, evrp=True,
                               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
               if not started:
                   raise SystemExit("all %d attempts failed to boot"%attempts)
-              print("=== agent OK (profile=%s cpu=%s) ===" % (os.environ.get("PROFILE"), os.environ.get("CPU")))
+              print("=== EVRP OK (profile=%s cpu=%s) ===" % (os.environ.get("PROFILE"), os.environ.get("CPU")))
               run("uname -a; hostname")
               # 记录 guest 看到的 CPU 型号/特性（不同 runner 宿主机 CPU 不同，跨厂商模拟会 SIGILL）
               run("dmesg 2>/dev/null | grep -iE 'cpu0:|AuthenticAMD|GenuineIntel' | head -4; prtconf 2>/dev/null | grep -i 'Model Name' || true")
