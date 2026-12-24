@@ -227,8 +227,20 @@ def _zst(raw: pathlib.Path) -> pathlib.Path:
 # =====================================================================================
 def build_linux(work: pathlib.Path, old_disk: pathlib.Path, kernel_vmlinux: pathlib.Path | None = None,
                 kernel_bzimage: pathlib.Path | None = None) -> pathlib.Path:
-    from .appliance_alpine import ALPINE_VER, ALPINE_MIRROR, MINIROOTFS, PACKAGES, _put
     from ..slim import slim_and_report
+
+    ALPINE_VER = os.environ.get("ALPINE_VERSION", "3.25")
+    ALPINE_MIRROR = os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine")
+    MINIROOTFS = "alpine-minirootfs-%s.0-x86_64.tar.gz" % ALPINE_VER
+    PACKAGES = ["alpine-base", "e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools",
+                "util-linux", "kmod", "ifupdown-ng"]
+
+    def _put(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        path.write_text(text)
+        path.chmod(mode)
 
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -588,7 +600,24 @@ def build_openbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pa
     # SLIM the tree host-side using the same curated removal lists as openbsd.py (drops the 378 MiB
     # kernel relink cache, clang/LLVM, perl module tree, man/dict/locale/zoneinfo and the network
     # daemons; keeps sh/ksh/tar/newfs/mount/disklabel/fsck_ffs/ifconfig/route/MAKEDEV + agent).
-    from .openbsd import _SLIM_DIRS, _SLIM_FILES
+    _SLIM_DIRS = [
+        "usr/share/relink", "usr/libdata/perl5", "usr/share/man", "usr/share/dict",
+        "usr/share/locale", "usr/share/zoneinfo", "usr/lib/clang", "usr/libexec/cc1",
+    ]
+    _SLIM_FILES = [
+        "usr/lib/libLLVM.so.9.0", "usr/lib/libc++.so.12.0", "usr/lib/libc++abi.so.9.0",
+        "usr/lib/libcompiler_rt.a", "usr/bin/c++", "usr/bin/cc", "usr/bin/clang",
+        "usr/bin/clang++", "usr/bin/clang-cpp", "usr/libexec/cpp", "usr/bin/ld",
+        "usr/bin/ld.lld", "usr/bin/objcopy", "usr/bin/strip", "usr/bin/strings",
+        "usr/sbin/nsd", "usr/sbin/nsd-checkzone", "usr/sbin/nsd-checkconf", "usr/sbin/nsd-control",
+        "usr/sbin/unbound", "usr/sbin/unbound-checkconf", "usr/sbin/unbound-control",
+        "usr/sbin/unbound-anchor", "usr/sbin/unbound-host", "sbin/unwind", "usr/sbin/httpd",
+        "usr/sbin/named", "usr/sbin/dhcpd", "usr/sbin/dhcrelay", "usr/sbin/relayd",
+        "usr/sbin/smtpd", "usr/sbin/snmpd", "usr/sbin/iked", "usr/sbin/ospfd", "usr/sbin/bgpctl",
+        "usr/sbin/bgpd", "usr/sbin/dvmrpd", "usr/sbin/eigrpd", "usr/sbin/ldapd", "usr/sbin/ldapctl",
+        "usr/sbin/ldpctl", "usr/sbin/ldpd", "usr/sbin/ripd", "usr/sbin/ntpd", "usr/sbin/ypbind",
+        "usr/sbin/ypserv", "usr/sbin/ypldap",
+    ]
     for d in _SLIM_DIRS:
         p = tree / d
         if p.is_dir():
