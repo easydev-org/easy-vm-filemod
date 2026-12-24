@@ -134,6 +134,11 @@ func Start(cfg Config) (*VM, error) {
 	if cfg.SMP == 0 {
 		cfg.SMP = 1
 	}
+	if cfg.OS == "darwin" && cfg.SMP < 4 {
+		// PureDarwin's boot races at 1 vCPU: the root device stays "Still waiting for root
+		// device" when evcore attaches (measured 1/1 at 4 vCPUs, 0/2 at 1 vCPU).
+		cfg.SMP = 4
+	}
 	if cfg.Accel == "" {
 		cfg.Accel = "kvm"
 	}
@@ -179,15 +184,9 @@ func Start(cfg Config) (*VM, error) {
 
 	mode := cfg.AgentMode
 	if mode == "" || mode == "auto" {
-		// EVRP over virtio-serial is the default control channel on the appliances whose disks
-		// ship the evcore driver (easy-vm-virtio): no guest agent, no NIC, no fixed port.
-		// Darwin's PureDarwin appliance still boots the Rust agent (its evcore.kext is not
-		// injected into the disk yet), so it stays on the unix reverse channel.
-		if prof.OS == "darwin" {
-			mode = "unix"
-		} else {
-			mode = "evrp"
-		}
+		// EVRP over virtio-serial is the default control channel: every appliance disk ships
+		// the evcore driver (easy-vm-virtio): no guest agent, no NIC, no fixed port.
+		mode = "evrp"
 	}
 	var rev *agent.Server
 	var guestfwd string
@@ -262,9 +261,9 @@ func Start(cfg Config) (*VM, error) {
 			"-netdev", netdev+guestfwd,
 			"-device", prof.NIC+",netdev=agentnet",
 		)
-	} else if prof.OS == "illumos" {
-		// The illumos appliance still ships the Rust agent and its boot script waits for DHCP
-		// on vioif0; keep the NIC (no guestfwd) while EVRP is being rolled out there.
+	} else if prof.OS == "illumos" || prof.OS == "darwin" {
+		// illumos's net0 waits for DHCP and PureDarwin's boot waits for its e1000 network to come
+		// up (configd) before IOKit quiesces; keep the NIC (no guestfwd) in EVRP mode there.
 		args = append(args,
 			"-netdev", "user,id=agentnet",
 			"-device", prof.NIC+",netdev=agentnet",

@@ -57,10 +57,9 @@ class Editor:
         self.hotplug = hotplug
         self._usb_ctrl = usb_ctrl
         # evrp: drive the guest through the virtio-serial EVRP channel (evcore) instead of the
-        # easy-hypervisor-agent reverse channel (no guest agent, no network).  None = auto:
-        # EVRP on the appliances whose disks ship evcore; the PureDarwin appliance still boots
-        # the Rust agent (its evcore.kext is not injected into the disk yet).
-        self.evrp = evrp if evrp is not None else (image_for(fs)["appliance"] != "darwin")
+        # easy-hypervisor-agent reverse channel (no guest agent, no network).  Default (None):
+        # every appliance disk ships evcore (including the PureDarwin evcore.kext), so EVRP.
+        self.evrp = True if evrp is None else evrp
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
