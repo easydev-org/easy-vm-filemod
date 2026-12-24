@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/easydev-org/easy-vm-filemod/internal/agent"
 	"github.com/easydev-org/easy-vm-filemod/internal/vm"
 )
 
@@ -233,17 +232,6 @@ func (e *Editor) Close() {
 		e.att = nil
 		e.Device = ""
 	}
-}
-
-// agent returns the appliance's current agent client (the guest agent reconnects after a link
-// bounce, so always use the server's latest connection).
-func (e *Editor) agent() *agent.Client {
-	if e.VM != nil {
-		if cl := e.VM.Agent(); cl != nil {
-			return cl
-		}
-	}
-	return nil
 }
 
 // Run executes a shell line in the appliance.
@@ -665,7 +653,7 @@ func (e *Editor) Ls(path string) ([]string, error) {
 	if e.VM.IsEVRP() {
 		return e.VM.EVRP().List(e.targetPath(path))
 	}
-	return e.agent().List(e.targetPath(path))
+	return e.VM.EVRP().List(e.targetPath(path))
 }
 
 // Read reads a file from the mounted target.
@@ -673,10 +661,7 @@ func (e *Editor) Read(path string) ([]byte, error) {
 	if IsHostFS(e.FS.Name) {
 		return e.host.read(path)
 	}
-	if e.VM.IsEVRP() {
-		return e.VM.EVRP().ReadFile(e.targetPath(path))
-	}
-	return e.agent().ReadFile(e.targetPath(path))
+	return e.VM.EVRP().ReadFile(e.targetPath(path))
 }
 
 // Write writes a file into the mounted target (creating parent dirs).
@@ -689,23 +674,14 @@ func (e *Editor) Write(path string, data []byte, mode uint32) error {
 	if _, err := e.Must("mkdir -p "+shellQuote(parent), time.Minute); err != nil {
 		return err
 	}
-	if e.VM.IsEVRP() {
-		// EVRP FS_WRITE has no mode argument; write then chmod through EXEC.
-		if err := e.VM.EVRP().WriteFile(full, data); err != nil {
-			return err
-		}
-		if mode != 0 {
-			if _, err := e.Must(fmt.Sprintf("chmod %o %s", mode, shellQuote(full)), time.Minute); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := e.agent().WriteFile(full, data, mode); err != nil {
+	// EVRP FS_WRITE has no mode argument; write then chmod through EXEC.
+	if err := e.VM.EVRP().WriteFile(full, data); err != nil {
 		return err
 	}
 	if mode != 0 {
-		_, _ = e.Must(fmt.Sprintf("chmod %o %s", mode, shellQuote(full)), time.Minute)
+		if _, err := e.Must(fmt.Sprintf("chmod %o %s", mode, shellQuote(full)), time.Minute); err != nil {
+			return err
+		}
 	}
 	return nil
 }

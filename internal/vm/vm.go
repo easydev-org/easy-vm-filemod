@@ -1,6 +1,6 @@
 // Package vm boots one of the FileOS appliance disks under QEMU (q35 + OVMF firmware),
-// connects to its easy-hypervisor-agent over the reverse TCP channel, and hot-plugs target disks over QMP
-// as USB mass storage.
+// connects to its EVRP guest channel over virtio-serial (easy-vm-virtio evcore), and hot-plugs
+// target disks over QMP as USB mass storage.
 package vm
 
 import (
@@ -13,16 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/easydev-org/easy-vm-filemod/internal/agent"
 	"github.com/easydev-org/easy-vm-filemod/internal/evrp"
 	"github.com/easydev-org/easy-vm-filemod/internal/qmp"
-)
-
-const (
-	// GuestAgentPort is baked into the appliance images (`easy-hypervisor-agent -connect 10.0.2.2:47590`).
-	// QEMU user-net maps 10.0.2.2 to host loopback at the SAME port, so the reverse listener must
-	// bind 127.0.0.1:47590. Only one appliance per host at a time.
-	GuestAgentPort = 47590
 )
 
 // Profile describes how an appliance OS must be launched.
@@ -62,18 +54,8 @@ type Config struct {
 	Accel       string
 	OVMFCode    string
 	OVMFVars    string
-	AgentPort   int
 	BootTimeout time.Duration
 	Quiet       bool
-	// Mode selects the guest control channel:
-	//   "auto" (default): "evrp" when the appliance carries the evcore driver, else "unix".
-	//   "evrp": the virtio-serial EVRP RPC channel (easy-vm-virtio evcore in the guest; no guest
-	//           agent, no network, no fixed port). QEMU connects a chardev unix socket to the
-	//           virtio-serial port named "fileos" and we speak EVRP frames over it.
-	//   "unix": the easy-hypervisor-agent reverse channel on a per-instance Unix socket;
-	//           QEMU's user-net guestfwd at 10.0.2.2:47590 connects to it. Requires `socat`.
-	//   "tcp":  the agent reverse channel on 127.0.0.1:47590 (one appliance per host).
-	AgentMode string
 	// EvpioSocket: override the EVRP chardev socket path (default <WorkDir>/evrp.sock).
 	EvrpSocket string
 }
@@ -85,8 +67,6 @@ type VM struct {
 	work         string
 	cmd          *exec.Cmd
 	qmp          *qmp.Client
-	rev          *agent.Server
-	agent        *agent.Client
 	evrp         *evrp.Client
 	evrpListener net.Listener
 	console      string
@@ -112,7 +92,7 @@ func firstExisting(ps ...string) string {
 	return ""
 }
 
-// Start launches QEMU and waits for the guest agent.
+// Start launches QEMU and waits for the EVRP guest channel.
 func Start(cfg Config) (*VM, error) {
 	prof, ok := Profiles[cfg.OS]
 	if !ok {
@@ -141,9 +121,6 @@ func Start(cfg Config) (*VM, error) {
 	}
 	if cfg.Accel == "" {
 		cfg.Accel = "kvm"
-	}
-	if cfg.AgentPort == 0 {
-		cfg.AgentPort = GuestAgentPort
 	}
 	if cfg.BootTimeout == 0 {
 		cfg.BootTimeout = 600 * time.Second
@@ -182,62 +159,19 @@ func Start(cfg Config) (*VM, error) {
 	console := filepath.Join(cfg.WorkDir, "console.log")
 	_ = os.Remove(console)
 
-	mode := cfg.AgentMode
-	if mode == "" || mode == "auto" {
-		// EVRP over virtio-serial is the default control channel: every appliance disk ships
-		// the evcore driver (easy-vm-virtio): no guest agent, no NIC, no fixed port.
-		mode = "evrp"
+	// EVRP over virtio-serial is the only guest control channel: every appliance disk ships the
+	// evcore driver (easy-vm-virtio): no guest agent, no guestfwd/NIC for control, no fixed port.
+	evSock := cfg.EvrpSocket
+	if evSock == "" {
+		evSock = filepath.Join(cfg.WorkDir, "evrp.sock")
 	}
-	var rev *agent.Server
-	var guestfwd string
-	var evSock string
-	var evrpListener net.Listener
-	virtioSerial := false
-	if mode == "evrp" {
-		// EVRP over virtio-serial: no NIC, no fixed port. QEMU connects its chardev socket to the
-		// virtio-serial port named "fileos"; the host side accepts QEMU's connection and speaks
-		// EVRP frames (internal/evrp).
-		evSock = cfg.EvrpSocket
-		if evSock == "" {
-			evSock = filepath.Join(cfg.WorkDir, "evrp.sock")
-		}
-		_ = os.Remove(evSock)
-		// Listen BEFORE qemu starts: the chardev uses server=off, so qemu dials this socket at startup.
-		evrpLn, err := net.Listen("unix", evSock)
-		if err != nil {
-			return nil, fmt.Errorf("evrp listen %s: %w", evSock, err)
-		}
-		virtioSerial = true
-		evrpListener = evrpLn
-	} else if mode == "unix" {
-		sock := filepath.Join(cfg.WorkDir, "agent.sock")
-		rev, err = agent.ListenUnix(sock, "")
-		if err != nil {
-			return nil, err
-		}
-		// QEMU's user-net forwards guest->10.0.2.2:47590 to our unix socket by spawning a helper that
-		// bridges stdio <-> socket. Traffic is the agent's reverse TCP connection.
-		helper := os.Getenv("VMFILEMOD_GUESTFWD_HELPER")
-		if helper == "" {
-			helper = "socat - UNIX-CONNECT:" + sock
-		}
-		guestfwd = ",guestfwd=tcp:10.0.2.2:" + fmt.Sprint(cfg.AgentPort) + "-cmd:" + helper
-	} else {
-		rev, err = agent.Listen(cfg.AgentPort, "")
-		if err != nil {
-			return nil, err
-		}
+	_ = os.Remove(evSock)
+	// Listen BEFORE qemu starts: the chardev uses server=off, so qemu dials this socket at startup.
+	evrpListener, err := net.Listen("unix", evSock)
+	if err != nil {
+		return nil, fmt.Errorf("evrp listen %s: %w", evSock, err)
 	}
 
-	// unix mode: guestfwd intercepts the guest's dial to 10.0.2.2:47590 and bridges it to our
-	// per-instance unix socket. QEMU rejects a guestfwd rule whose IP equals the slirp host alias
-	// (default 10.0.2.2), so move the host alias to 10.0.2.1.
-	netdev := "user,id=agentnet,net=10.0.2.0/24,host=10.0.2.1"
-	if mode != "unix" {
-		// tcp mode: keep the default slirp host alias 10.0.2.2 (the guest dials 10.0.2.2:<port>,
-		// which slirp maps to host loopback at the same port; no hostfwd rule needed).
-		netdev = "user,id=agentnet"
-	}
 	args := []string{
 		"-machine", "q35,accel=" + cfg.Accel + ",vmport=off",
 		"-cpu", cfg.CPU,
@@ -253,43 +187,31 @@ func Start(cfg Config) (*VM, error) {
 		"-drive", "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl,snapshot=on",
 		"-device", "virtio-blk-pci,drive=appl,bootindex=0",
 	}
-	// Keep the NIC in the same PCI slot as before for the agent modes (illumos vioif is picky
-	// about the slot; changing device order broke its boot in e2e).
-	if !virtioSerial {
-		// hostfwd kept for legacy HTTP agents; the reverse agent dials 10.0.2.2:47590 directly.
-		args = append(args,
-			"-netdev", netdev+guestfwd,
-			"-device", prof.NIC+",netdev=agentnet",
-		)
-	} else if prof.OS == "illumos" || prof.OS == "darwin" {
-		// illumos's net0 waits for DHCP and PureDarwin's boot waits for its e1000 network to come
-		// up (configd) before IOKit quiesces; keep the NIC (no guestfwd) in EVRP mode there.
+	// illumos's net0 waits for DHCP and PureDarwin's boot waits for its e1000 network to come up
+	// (configd) before IOKit quiesces; keep the NIC (no guestfwd) for those two.
+	if prof.OS == "illumos" || prof.OS == "darwin" {
 		args = append(args,
 			"-netdev", "user,id=agentnet",
 			"-device", prof.NIC+",netdev=agentnet",
 		)
 	}
 	args = append(args, "-device", prof.UsbCtrl+",id="+strings.TrimSuffix(prof.UsbBus, ".0"))
-	if virtioSerial {
-		// QEMU dials our unix listener (server=off) and bridges the bytes to the guest port.
-		args = append(args,
-			"-chardev", "socket,id=evrp,path="+evSock+",server=off",
-			"-device", "virtio-serial-pci-non-transitional",
-			"-device", "virtserialport,chardev=evrp,name=fileos",
-		)
-	}
-	v := &VM{cfg: cfg, prof: prof, work: cfg.WorkDir, rev: rev, console: console}
+	// QEMU dials our unix listener (server=off) and bridges the bytes to the guest port.
+	args = append(args,
+		"-chardev", "socket,id=evrp,path="+evSock+",server=off",
+		"-device", "virtio-serial-pci-non-transitional",
+		"-device", "virtserialport,chardev=evrp,name=fileos",
+	)
+	v := &VM{cfg: cfg, prof: prof, work: cfg.WorkDir, console: console}
 	v.cmd = exec.Command("qemu-system-x86_64", args...)
 	if qf, err := os.Create(filepath.Join(cfg.WorkDir, "qemu.log")); err == nil {
 		v.cmd.Stdout, v.cmd.Stderr = qf, qf
 	}
 	if err := v.cmd.Start(); err != nil {
-		if rev != nil {
-			rev.Close()
-		}
+		evrpListener.Close()
 		return nil, fmt.Errorf("start qemu: %w", err)
 	}
-	if virtioSerial {
+	{
 		// Accept QEMU's chardev connection, then wait for the guest driver to answer EVRP PING.
 		ln := evrpListener
 		type acceptRes struct {
@@ -336,15 +258,6 @@ func Start(cfg Config) (*VM, error) {
 		}
 		v.evrp = ev
 		v.evrpListener = ln
-	} else {
-		// Wait for agent
-		cl, err := rev.WaitClient(cfg.BootTimeout)
-		if err != nil {
-			tail := v.ConsoleTail(4000)
-			v.Stop()
-			return nil, fmt.Errorf("agent never answered on :%d within %s: %w\n%s", cfg.AgentPort, cfg.BootTimeout, err, tail)
-		}
-		v.agent = cl
 	}
 	// Wait for QMP
 	qc, err := qmp.Dial(qmpPath, 30*time.Second)
@@ -356,13 +269,10 @@ func Start(cfg Config) (*VM, error) {
 	return v, nil
 }
 
-// Agent returns the connected guest agent client.
-func (v *VM) Agent() *agent.Client { return v.agent }
-
-// EVRP returns the connected EVRP client (nil unless started with AgentMode "evrp").
+// EVRP returns the connected EVRP client.
 func (v *VM) EVRP() *evrp.Client { return v.evrp }
 
-// IsEVRP reports whether this VM uses the virtio-serial EVRP channel.
+// IsEVRP reports whether this VM uses the virtio-serial EVRP channel (always true).
 func (v *VM) IsEVRP() bool { return v.evrp != nil }
 
 // ConsoleTail returns the last n bytes of the serial console log.
@@ -387,16 +297,7 @@ func (v *VM) Exec(line string, timeout time.Duration) (int, string, error) {
 			fmt.Fprintf(os.Stderr, "vmfilemod: exec done in %s\n", time.Since(t0))
 		}
 	}(time.Now())
-	if v.evrp != nil {
-		return v.evrp.Exec(line, timeout)
-	}
-	cl := v.agent
-	if v.rev != nil {
-		if cur := v.rev.Current(); cur != nil {
-			cl = cur
-		}
-	}
-	return cl.Exec(line, timeout)
+	return v.evrp.Exec(line, timeout)
 }
 
 // MustExec runs a shell command in the guest and errors on non-zero exit.
@@ -448,7 +349,7 @@ func (v *VM) Attach(path, format string) (*Attached, error) {
 	return a, nil
 }
 
-// Stop shuts the VM down (agent shutdown -> qmp quit -> kill).
+// Stop shuts the VM down (EVRP shutdown -> qmp quit -> kill).
 func (v *VM) Stop() {
 	if v.closed {
 		return
@@ -456,8 +357,6 @@ func (v *VM) Stop() {
 	v.closed = true
 	if v.evrp != nil {
 		_ = v.evrp.Shutdown(evrp.ShutdownPoweroff)
-	} else if v.agent != nil {
-		v.agent.Shutdown()
 	}
 	if v.cmd != nil && v.cmd.Process != nil {
 		done := make(chan struct{})
@@ -488,9 +387,6 @@ func (v *VM) Stop() {
 	}
 	if v.evrpListener != nil {
 		_ = v.evrpListener.Close()
-	}
-	if v.rev != nil {
-		v.rev.Close()
 	}
 	// wait for the fixed port to be released
 	time.Sleep(700 * time.Millisecond)

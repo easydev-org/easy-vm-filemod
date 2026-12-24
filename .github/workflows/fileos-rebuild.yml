@@ -5,7 +5,7 @@ name: fileos-rebuild
 #   kernels-v1 release (self-built kernels)
 #     + old FileOS appliance disk (ghcr easy-vm-filemod:disk-<os>) as the native-tool builder
 #     -> fetch the mature distro rootfs -> slim -> 64 MiB ESP + 1 GiB empty disk
-#     -> import files, inject the NEW kernel + Rust easy-hypervisor-agent, install bootloader
+#     -> import files, inject the NEW kernel + evcore EVRP driver, install bootloader
 #     -> zstd -> ghcr easy-vm-filemod:disk-<os>
 #     -> e2e-fileos (qemu64 / Skylake-Client-v4 / EPYC-Rome-v3)
 #

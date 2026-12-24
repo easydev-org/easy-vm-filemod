@@ -211,7 +211,7 @@ func runEdit(args []string, scriptMode bool) {
 	mem := fs.Int("mem", 2048, "memory MiB")
 	smp := fs.Int("smp", 1, "vCPUs")
 	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")
-	agentMode := fs.String("agent-mode", envOr("VMFILEMOD_AGENT_MODE", "auto"), "auto (evrp when the appliance ships evcore, else unix) | evrp (virtio-serial EVRP, no agent/network) | unix (per-instance socket + guestfwd) | tcp (127.0.0.1:47590)")
+	_ = fs.String("agent-mode", "evrp", "deprecated/ignored: only EVRP over virtio-serial is supported")
 	ovmfCode := fs.String("ovmf-code", os.Getenv("VMFILEMOD_OVMF_CODE"), "OVMF code pflash")
 	ovmfVars := fs.String("ovmf-vars", os.Getenv("VMFILEMOD_OVMF_VARS"), "OVMF vars pflash")
 	timeout := fs.Int("timeout", 600, "agent boot timeout seconds")
@@ -262,7 +262,6 @@ func runEdit(args []string, scriptMode bool) {
 		MemMiB:      *mem,
 		SMP:         *smp,
 		Accel:       *accel,
-		AgentMode:   *agentMode,
 		OVMFCode:    *ovmfCode,
 		OVMFVars:    *ovmfVars,
 		BootTimeout: time.Duration(*timeout) * time.Second,
@@ -474,7 +473,7 @@ func runEval(args []string) {
 	mem := fs.Int("mem", 2048, "memory MiB")
 	smp := fs.Int("smp", 1, "vCPUs")
 	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")
-	agentMode := fs.String("agent-mode", envOr("VMFILEMOD_AGENT_MODE", "auto"), "auto|evrp|unix|tcp")
+	_ = fs.String("agent-mode", "evrp", "deprecated/ignored: only EVRP over virtio-serial is supported")
 	timeout := fs.Int("timeout", 600, "boot timeout seconds")
 	fs.Parse(args)
 	if *osName == "" || *script == "" {
@@ -491,7 +490,7 @@ func runEval(args []string) {
 	}
 	v, err := vm.Start(vm.Config{
 		OS: *osName, Appliance: raw, WorkDir: workDir, CPU: *cpu, MemMiB: *mem, SMP: *smp,
-		Accel: *accel, AgentMode: *agentMode, BootTimeout: time.Duration(*timeout) * time.Second,
+		Accel: *accel, BootTimeout: time.Duration(*timeout) * time.Second,
 	})
 	if err != nil {
 		fatal("start: %v", err)
@@ -506,7 +505,7 @@ func runEval(args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
-		if err := v.Agent().WriteFile(parts[1], b, 0o755); err != nil {
+		if err := v.EVRP().WriteFile(parts[1], b); err != nil {
 			fatal("upload: %v", err)
 		}
 	}

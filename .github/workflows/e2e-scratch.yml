@@ -538,8 +538,7 @@ jobs:
           a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
                         machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                         usb_ctrl=usbc, mem_mib=1024, smp=1, accel="kvm", cpu="qemu64",
-                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd",
-                        evrp=True)
+                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd" )
           def sh(c, t=60):
               rc, o = a.agent().exec(c, timeout=t)
               print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-600:]), flush=True)

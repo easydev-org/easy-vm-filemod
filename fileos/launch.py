@@ -1,13 +1,10 @@
-"""easyfsmod.launch — boot an appliance microvm with the target disk attached, over qemu user-net.
+"""easyfsmod.launch — boot an appliance microvm with the target disk attached, controlled over EVRP.
 
-This is the HOST side. It runs qemu DIRECTLY (no daemon): the appliance kernel on `-kernel`, the
-appliance disk on /dev/vda, the TARGET disk on /dev/vdb, and a qemu USER-MODE network that forwards a
-host-local port to the easy-hypervisor-agent inside the guest. It starts qemu, waits for the agent to answer
-`/healthz`, and hands back a handle whose `stop()` powers off and reaps qemu.
-
-WHY qemu USER-NET, NOT A TAP: user-net needs no root, no dnsmasq, no iptables and no guest DHCP setup -
-qemu gives the guest 10.0.2.15 and forwards `hostfwd=tcp:127.0.0.1:PORT-:<agentport>`. The forward
-binds 127.0.0.1, so only this process reaches the agent; a token is defence in depth.
+This is the HOST side. It runs qemu DIRECTLY (no daemon): the appliance disk on /dev/vda and the
+TARGET disk on /dev/vdb. The guest runs the easy-vm-virtio `evcore` driver, which exposes the EVRP
+RPC channel on a virtio-serial port named "fileos"; no guest network, no agent and no fixed TCP
+port are involved. It starts qemu, waits for the guest to answer EVRP PING, and hands back a handle
+whose `stop()` powers off and reaps qemu.
 
 WHY DIRECT qemu, NOT A DAEMON: easyfsmod is a library whose lifetime is one `with Editor(...)` - it
 starts and stops its own machine, like libguestfs starts its own appliance. The appliance is a child
@@ -23,31 +20,28 @@ import subprocess
 import time
 
 MACHINE = "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off"
-AGENT_GUEST_PORT = 47590
 
 
 class Appliance:
-    """A running appliance microvm, a target disk on /dev/vdb, and the agent's forwarded host port."""
+    """A running appliance microvm, a target disk on /dev/vdb, and its EVRP channel."""
 
     def __init__(self, work: pathlib.Path | str, *,
                  kernel: pathlib.Path | str, appliance_disk: pathlib.Path | str,
                  target: pathlib.Path | str, target_format: str = "qcow2",
                  append: str = "console=ttyS0 root=/dev/vda rw",
                  mem_mib: int = 2048, smp: int = 4, cpu: str | None = None,
-                 accel: str | None = None, agent_token: str = "",
-                 agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None,
+                 accel: str | None = None,
+                 extra: list[str] | None = None,
                  machine: str | None = None,
                  boot_mode: str = "direct",
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
                  hotplug_usb: bool = False,
                  nic: str | None = None,
-                 usb_ctrl: str = "qemu-xhci",
-                 evrp: bool = False):
+                 usb_ctrl: str = "qemu-xhci"):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
-        # nic: override the agent-facing NIC device model. Defaults to virtio-net-pci (q35) else
-        # virtio-net-device (microvm). PureDarwin/APFS passes nic="e1000" (its configd/agent only
-        # comes up on the e1000 driver).
+        # nic: optional guest NIC device model (no hostfwd; EVRP uses virtio-serial).
+        # PureDarwin passes nic="e1000" (its configd only comes up on the e1000 driver).
         self.nic = nic
         # hotplug_usb: q35 + one USB controller, and the TARGET disk is NOT attached at boot — it is
         # hot-added later as `usb-storage` via QMP (see hotplug_disk). This is the "one VM, many disks"
@@ -76,23 +70,14 @@ class Appliance:
         self.cpu = cpu
         self.accel = accel
         self.machine = machine or MACHINE
-        self.agent_token = agent_token
-        self.agent_port = agent_port
-        # evrp: use the virtio-serial EVRP RPC channel (easy-vm-virtio evcore in the guest) instead
-        # of the easy-hypervisor-agent reverse channel. No NIC, no fixed port: qemu's chardev unix
-        # socket connects to the guest port named "fileos" and we speak EVRP frames over it.
-        self.evrp = evrp
         self.extra = list(extra or ())
         self.ovmf_code = ovmf_code
         self.ovmf_vars = ovmf_vars
         self.console = self.work / "console.log"
         self.qmp_path = self.work / "qmp.sock"
         self.proc: subprocess.Popen | None = None
-        self.host_port: int | None = None
         self._qmp = None
-        self._reverse = None
         self._probe = None
-        self._agent_kind = None
         self._evrp_sock: str | None = None
         self._evrp_srv = None
         self._evrp_conn = None
@@ -139,7 +124,6 @@ class Appliance:
         for p in paths:
             if not p.exists():
                 raise SystemExit("easyfsmod: missing %s" % p)
-        self.host_port = _free_port()
         self._check_accel()
 
         if self.boot_mode == "firmware":
@@ -150,7 +134,6 @@ class Appliance:
         q35 = self._machine().startswith("q35")
         # On q35 the bus is PCIe, so devices are virtio-*-pci; on microvm they are virtio-*-device (MMIO).
         blk = "virtio-blk-pci" if q35 else "virtio-blk-device"
-        net = self.nic or ("virtio-net-pci" if q35 else "virtio-net-device")
         extra = list(self.extra)
         if q35 and self.hotplug_usb:
             # ONE USB controller at boot; disks are hot-added/removed as usb-storage on its bus.
@@ -169,11 +152,9 @@ class Appliance:
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "%s,drive=appl" % blk,
         ]
-        if not self.evrp:
-            argv += [
-                "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
-                "-device", "%s,netdev=agentnet" % net,
-            ]
+        if self.nic:
+            argv += ["-netdev", "user,id=nic0", "-device", "%s,netdev=nic0" % self.nic]
+        argv += self._evrp_qemu_args()
         argv += ["-kernel", str(self.kernel)]
         if not (q35 and self.hotplug_usb):
             argv += [
@@ -197,7 +178,7 @@ class Appliance:
           - OVMF as a pflash pair (code read-only, vars writable) - the firmware - instead of `-kernel`;
           - `virtio-blk-pci` / `virtio-net-pci` (q35 is PCIe, not the microvm MMIO bus);
           - the APPLIANCE disk carries bootindex=0, the TARGET bootindex=1, so the firmware boots the
-            appliance (which runs the agent), and the target is just attached storage to edit.
+            appliance (which runs evcore), and the target is just attached storage to edit.
         """
         if not self.ovmf_code or not self.ovmf_vars:
             raise SystemExit(
@@ -229,10 +210,9 @@ class Appliance:
             # the appliance disk: the firmware boots its OWN bootloader (index 0).
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "virtio-blk-pci,drive=appl,bootindex=0",
-            # the agent's channel
-            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
-            "-device", "%s,netdev=agentnet" % (self.nic or "virtio-net-pci"),
         ]
+        if self.nic:
+            argv += ["-netdev", "user,id=nic0", "-device", "%s,netdev=nic0" % self.nic]
         extra = list(self.extra)
         if self.hotplug_usb:
             # one USB controller; the target is hot-added as usb-storage later (umass/ehci for DragonFly).
@@ -244,8 +224,7 @@ class Appliance:
                           % (self.target, self.target_format),
                 "-device", "virtio-blk-pci,drive=target,bootindex=1",
             ]
-        if self.evrp:
-            extra += self._evrp_qemu_args()
+        extra += self._evrp_qemu_args()
         return argv + extra
 
     def _evrp_qemu_args(self) -> list[str]:
@@ -262,61 +241,46 @@ class Appliance:
         self._evrp_sock = sock
         self._evrp_srv = srv
         # server=off: QEMU dials our listener; the port name matches the guest evcore shim.
+        # q35 uses the PCIe non-transitional controller; microvm has no PCI bus (virtio-mmio).
+        ctrl = ("virtio-serial-pci-non-transitional" if self._machine().startswith("q35")
+                else "virtio-serial-device")
         return ["-chardev", "socket,id=evrp,path=%s,server=off" % sock,
-                "-device", "virtio-serial-pci-non-transitional",
+                "-device", ctrl,
                 "-device", "virtserialport,chardev=evrp,name=fileos"]
 
     def start(self, *, agent_timeout: float | None = None, wait_agent: bool = True) -> "Appliance":
         if agent_timeout is None:
             agent_timeout = float(os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "360"))
-        from .agent import Agent, HttpAgent, ReverseAgentServer
-        if self.evrp:
-            from .evrp import EvrpClient
-            self._agent_kind = "evrp"
+        from .evrp import EvrpClient
 
-            def _probe_evrp() -> bool:
-                if self._evrp_client is not None:
-                    return True
-                if self._evrp_srv is None:
-                    return False
-                if getattr(self, "_evrp_conn", None) is None:
-                    self._evrp_srv.settimeout(0.2)
-                    try:
-                        conn, _ = self._evrp_srv.accept()
-                        self._evrp_conn = conn
-                    except Exception:  # noqa: BLE001
-                        return False
-                # QEMU connects to the chardev at startup, before the guest driver is ready:
-                # keep the connection and poll PING until evcore attaches.
-                if getattr(self, "_evrp_client", None) is None:
-                    c = EvrpClient(self._evrp_conn)
-                    try:
-                        if not c.ping():
-                            return False
-                    except Exception:  # noqa: BLE001
-                        return False
-                    self._evrp_client = c
+        def _probe_evrp() -> bool:
+            if self._evrp_client is not None:
+                return True
+            if self._evrp_srv is None:
+                return False
+            if getattr(self, "_evrp_conn", None) is None:
+                self._evrp_srv.settimeout(0.2)
                 try:
-                    return self._evrp_client.ping()
+                    conn, _ = self._evrp_srv.accept()
+                    self._evrp_conn = conn
                 except Exception:  # noqa: BLE001
                     return False
-
-            self._probe = _probe_evrp
-        else:
-            # Start BOTH transports so one build drives either agent version:
-            #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
-            #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
-            self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
-
-            def _probe():
-                if self._reverse is not None and self._reverse.healthz():
-                    self._agent_kind = "v2"
-                    return True
-                if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
-                    self._agent_kind = "http"
-                    return True
+            # QEMU connects to the chardev at startup, before the guest driver is ready:
+            # keep the connection and poll PING until evcore attaches.
+            if getattr(self, "_evrp_client", None) is None:
+                c = EvrpClient(self._evrp_conn)
+                try:
+                    if not c.ping():
+                        return False
+                except Exception:  # noqa: BLE001
+                    return False
+                self._evrp_client = c
+            try:
+                return self._evrp_client.ping()
+            except Exception:  # noqa: BLE001
                 return False
-            self._probe = _probe
+
+        self._probe = _probe_evrp
         cmd = self.argv()
         # A STALE console makes a wait pass instantly on a machine that has not booted.
         try:
@@ -329,7 +293,7 @@ class Appliance:
             pass
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         if not wait_agent:
-            # installer/console-driven boot: no agent yet. Wait for the qmp socket only.
+            # installer/console-driven boot: no guest channel yet. Wait for the qmp socket only.
             self._wait_qmp(timeout=30)
             return self
         deadline = time.time() + agent_timeout
@@ -341,8 +305,8 @@ class Appliance:
                 return self
             time.sleep(2)
         self.stop()
-        raise SystemExit("easyfsmod: agent never answered on :%s (%.0fs).\n%s"
-                         % (self.agent_port, agent_timeout, self._console_tail()))
+        raise SystemExit("easyfsmod: EVRP guest never answered (%.0fs).\n%s"
+                         % (agent_timeout, self._console_tail()))
 
     # ------------------------------------------------------------------ QMP (console control)
 
@@ -458,16 +422,10 @@ class Appliance:
         return self._console_tail(n)
 
     def agent(self):
-        from .agent import HttpAgent
-        if getattr(self, "_agent_kind", None) == "evrp":
-            if self._evrp_client is None:
-                raise SystemExit("easyfsmod: EVRP guest never answered")
-            return self._evrp_client
-        if getattr(self, "_agent_kind", None) == "http":
-            return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
-        if getattr(self, "_reverse", None) is None:
-            raise SystemExit("easyfsmod: start() the appliance before asking for its agent")
-        return self._reverse.agent()
+        """Return the guest EVRP client (the only guest control channel)."""
+        if getattr(self, "_evrp_client", None) is None:
+            raise SystemExit("easyfsmod: start() the appliance before asking for its guest channel")
+        return self._evrp_client
 
     def stop(self) -> None:
         if self.proc is None:
@@ -497,14 +455,6 @@ class Appliance:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
-        # stop the reverse agent listener
-        if getattr(self, "_reverse", None) is not None:
-            try:
-                self._reverse.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._reverse = None
-        # 确认端口释放：给 OS 一点时间回收监听 socket，避免下一个实例 bind 同一端口失败。
         self.proc = None
         import time as _t
         _t.sleep(1)
@@ -520,14 +470,6 @@ class Appliance:
             return self.console.read_text(errors="replace")[-n:]
         except FileNotFoundError:
             return "(no console output)"
-
-
-def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
 
 
 # qemu sendkey key names for the ASCII chars we actually type (installer answers, passwords, paths).

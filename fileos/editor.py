@@ -14,8 +14,8 @@
         ed.umount()
         ed.close("new.raw", format="raw", sparse=True, size_gib=128)
 
-EVERY METHOD IS ONE REQUEST to easy-hypervisor-agent in the appliance guest, over the reverse channel - the script stays on
-the HOST. `ls` is `sh -c 'ls -la /mnt/etc'`; `write` is `guest-file-write` into `/mnt/etc/motd`; `chroot`
+EVERY METHOD IS ONE REQUEST to the EVRP guest channel (easy-vm-virtio evcore) in the appliance
+guest, over the virtio-serial port named "fileos" - the script stays on the HOST. `ls` is `sh -c 'ls -la /mnt/etc'`; `write` is `guest-file-write` into `/mnt/etc/motd`; `chroot`
 is `sh -c 'chroot /mnt ...'`. The appliance's own kernel and its own tools do the filesystem work, so
 ext4/btrfs/xfs are edited by a Linux appliance and UFS2/ZFS by a FreeBSD one - never reimplemented on
 the host.
@@ -46,8 +46,7 @@ class Editor:
                  partition: int | str | None = None,
                  device: str | None = None,
                  hotplug: bool = False,
-                 usb_ctrl: str | None = None,
-                 evrp: bool | None = None):
+                 usb_ctrl: str | None = None):
         self.work = pathlib.Path(work)
         # hotplug: ONE long-lived VM for many disks. Instead of boot-per-disk (microvm ~1s but still a
         # full stop/start), the VM boots ONCE under q35 + an xHCI controller, and each `open(source)` /
@@ -56,10 +55,7 @@ class Editor:
         # da, NetBSD: sd, illumos: scsa2usb disk). See Appliance.hotplug_disk.
         self.hotplug = hotplug
         self._usb_ctrl = usb_ctrl
-        # evrp: drive the guest through the virtio-serial EVRP channel (evcore) instead of the
-        # easy-hypervisor-agent reverse channel (no guest agent, no network).  Default (None):
-        # every appliance disk ships evcore (including the PureDarwin evcore.kext), so EVRP.
-        self.evrp = True if evrp is None else evrp
+        # Guest control is EVRP over virtio-serial (evcore); every appliance ships it.
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
@@ -410,7 +406,7 @@ class Editor:
                              accel=self._accel, cpu=cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
                              hotplug_usb=self.hotplug,
-                             # PureDarwin uses e1000 for configd/agent too.
+                             # PureDarwin needs e1000 for configd (EVRP itself uses virtio-serial).
                              nic=("e1000" if self._appliance_name in ("darwin",) else None),
                              # DragonFly 6.4's xHCI driver does NOT enumerate QEMU's emulated USB3 disk
                              # (measured; QEMU xhci also lacks the USBSTS PCD bit). It DOES enumerate a
@@ -418,8 +414,7 @@ class Editor:
                              # defaults to usb-ehci (bus ehci.0); the other kernels keep xhci.
                              usb_ctrl=(self._usb_ctrl or
                                        ("usb-ehci" if self._appliance_name in ("dragonfly",)
-                                        else "qemu-xhci")),
-                             evrp=self.evrp)
+                                        else "qemu-xhci")))
         self.app.start()
         self.agent = self.app.agent()
         return self
@@ -444,7 +439,7 @@ class Editor:
         """Make the target filesystem on /dev/vdb, using the appliance's tools for `self.fs`.
 
         = 工具在 guest 里按需装（造镜像只写 agent，不预装 fs 工具） ========================
-        debian appliance 只保证 easy-hypervisor-agent 在跑；mkfs.btrfs/mkfs.xfs 需要 btrfs-progs/xfsprogs，
+        debian appliance 只保证 EVRP 在通；mkfs.btrfs/mkfs.xfs 需要 btrfs-progs/xfsprogs，
         ext4 的 mkfs.ext4 来自 base 的 e2fsprogs。第一次用某 fs 时在 guest 里 apt 装上（镜像有
         user-net 即可），幂等：已存在就跳过。
         """

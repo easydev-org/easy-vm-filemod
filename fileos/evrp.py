@@ -101,7 +101,7 @@ class EvrpClient:
             except OSError as e:
                 raise EvrpError("evrp: %s" % e) from e
 
-    # ---- protocol ops (match fileos.agent.Agent's API surface) ----
+    # ---- protocol ops ----
 
     def ping(self) -> bool:
         try:

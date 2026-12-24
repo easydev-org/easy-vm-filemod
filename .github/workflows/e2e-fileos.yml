@@ -164,7 +164,7 @@ jobs:
           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-              nic=None, evrp=True,
+              nic=None,
               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
           def run(c,t=300):
               rc,o=a.agent().exec(c,timeout=t); print("[%d] %s"%(rc,(o or '').strip()[-300:])); return rc,o or ""
@@ -190,7 +190,7 @@ jobs:
                           a=Appliance(work, kernel=None, appliance_disk=disk, target=None,
                               machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                               usb_ctrl=usbc, mem_mib=2048, smp=1, accel="kvm", cpu=os.environ["CPU"],
-                              nic=None, evrp=True,
+                              nic=None,
                               ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
               if not started:
                   raise SystemExit("all %d attempts failed to boot"%attempts)

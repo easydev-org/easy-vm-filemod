@@ -9,7 +9,7 @@
     easyfsmod --fs zfs --source blank.qcow2 --mkfs --output out.qcow2 --output-format qcow2 \
         --op 'zfs create tank/data' --put ./data:/tank/data/x
 
-每个 --op 是 appliance guest 里的一条 shell 命令（root），通过 easy-hypervisor-agent 逐条执行、取输出、失败即停。
+每个 --op 是 appliance guest 里的一条 shell 命令（root），通过 EVRP（virtio-serial evcore）逐条执行、取输出、失败即停。
 --put 本地文件:目标路径  把宿主文件写进目标盘；--get 目标路径:本地文件  把目标盘文件读回宿主。
 """
 from __future__ import annotations
