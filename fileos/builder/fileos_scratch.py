@@ -13,8 +13,11 @@ blank GPT disk and writes:
         devfsadm and soconfig from OmniOS r151060 packages;
       - redox: native Redox initfs init + ion/bash/coreutils from the official RedoxFS image;
       - haiku: native launch_daemon/net_server + Haiku r1beta5 bash/coreutils from the hpkg;
-      - darwin: PureDarwin (launchd, zsh, toybox, configd/ipconfig) — only a launchd job is added;
-  * the Rust ``easy-hypervisor-agent`` (the only FileOS binary in the guest);
+      - darwin: PureDarwin (launchd, zsh, toybox, configd/ipconfig) — evcore.kext is added to
+        the prelinked kernel plus a tiny launchd runner for EXEC;
+  * the easy-vm-virtio ``evcore`` EVRP driver (kernel module / add-on / userspace scheme), the
+    only FileOS component in the guest: the host talks EVRP over virtio-serial with no guest
+    agent and no network;
   * the self-built kernel (``kernels-v1`` release) and bootloader;
   * the OS's own runtime libraries and /etc configuration.
 
@@ -316,13 +319,37 @@ def _need(path: pathlib.Path, what: str) -> pathlib.Path:
     return pathlib.Path(path)
 
 
+def _fileos_agent():
+    """Import fileos_agent whether this file runs as a module or as a standalone script."""
+    try:
+        from . import fileos_agent
+        return fileos_agent
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "fileos_agent", pathlib.Path(__file__).with_name("fileos_agent.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def _evcore(work: pathlib.Path, osname: str) -> pathlib.Path:
+    """Fetch the easy-vm-virtio EVRP driver (evcore) for `osname` (cached in `work`)."""
+    return _fileos_agent().fetch_evcore(pathlib.Path(work), osname)
+
+
+def _evcore_file(work: pathlib.Path, name: str) -> pathlib.Path:
+    """Fetch an extra evcore-v1 asset (e.g. the PureDarwin prelinked kernel) into `work`."""
+    return _fileos_agent().fetch_evcore_asset(pathlib.Path(work), name)
+
+
 def _copy_support(tree: pathlib.Path, support: pathlib.Path | None) -> None:
     """Copy an OS "support bundle" (root-relative libs + loaders) prepared by CI or the caller.
 
     The bundle is a directory whose layout mirrors the target root, e.g.:
         lib/libc.so.7, libexec/ld-elf.so.1, boot/loader.efi, boot/lua/..., boot/defaults/...
     These are the OS's own runtime libraries (libc etc.) and its boot loader — the only things
-    besides the kernel/agent that a from-empty-disk FileOS needs. No distro userland is taken.
+    besides the kernel/evcore that a from-empty-disk FileOS needs. No distro userland is taken.
     """
     if support is None:
         return
@@ -713,6 +740,23 @@ def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
         if any(name.lower().startswith(x) for x in drop):
             o = end + fs
             continue
+        # The kernel reads /etc/name_to_major + /etc/driver_aliases from the boot_archive's
+        # early root before the UFS root is mounted, and evcore's modload relies on the major
+        # mapping being present there (otherwise "mod_installdrv: no major number for evcore").
+        if name == "etc/name_to_major" and b"\nevcore " not in b"\n" + data:
+            data = data.rstrip(b"\n") + b"\nevcore 293\n"
+            nh = bytearray(h)
+            nh[65:76] = b"%011o" % len(data)
+            out += bytes(nh) + raw[o + 76:end] + data
+            o = end + fs
+            continue
+        if name == "etc/driver_aliases" and b"evcore " not in data:
+            data = data.rstrip(b"\n") + b'\nevcore "pci1af4,1043"\n'
+            nh = bytearray(h)
+            nh[65:76] = b"%011o" % len(data)
+            out += bytes(nh) + raw[o + 76:end] + data
+            o = end + fs
+            continue
         key = (dev, ino)
         if fs > 0 and nlink > 1:
             if key in first:
@@ -762,7 +806,6 @@ _IL_SOL_TOOLS = [
     "sbin/ipadm", "sbin/dladm", "sbin/dlmgmtd", "sbin/dhcpagent", "sbin/ifconfig",
     "sbin/route", "sbin/soconfig", "sbin/modload", "sbin/modinfo", "usr/sbin/devfsadm",
     "lib/inet/ipmgmtd", "lib/svc/bin/svc.configd", "usr/lib/devfsadm/devfsadmd",
-    "usr/local/bin/easy-hypervisor-agent",
 ]
 
 
@@ -809,10 +852,10 @@ def _linux_busybox(support: pathlib.Path | None, work: pathlib.Path) -> pathlib.
 def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage: pathlib.Path,
                         support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """Blank GPT disk -> 64 MiB ESP (GRUB + kernel) + native writable ext4 root
-    using a static busybox (native init + ash + applets + udhcpc) and the Rust agent."""
+    using a static busybox (native init + ash + applets) and the evcore EVRP kernel module."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "linux agent binary")
+    evcore = _evcore(work, "linux")
     kernel_bzImage = _need(kernel_bzImage, "linux bzImage")
     bb = _need(_linux_busybox(support, work), "static busybox")
     tree = work / "scratch-root"
@@ -834,8 +877,8 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
         if p.exists() or p.is_symlink():
             p.unlink()
         p.symlink_to(target)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    shutil.copy2(evcore, tree / "usr/local/bin/evcore.ko")
+    (tree / "usr/local/bin/evcore.ko").chmod(0o644)
     _write_native_etc(tree, "linux")
     (tree / "etc/udhcpc.script").write_text(
         "#!/bin/sh\n"
@@ -860,20 +903,8 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
         "chmod 1777 /tmp /var/tmp\n"
         "hostname FileOS 2>/dev/null || true\n"
         "echo FILEOS_RC2 > /dev/console\n"
-        "IF=eth0\n"
-        "for i in /sys/class/net/*; do n=$(basename $i); [ \"$n\" = lo ] || { IF=$n; break; }; done 2>/dev/null\n"
-        "echo IF=$IF > /dev/console\n"
         "ip link set lo up 2>/dev/null || true\n"
-        "ip link set \"$IF\" up 2>/dev/null || true\n"
-        "( udhcpc -i \"$IF\" -s /etc/udhcpc.script -n -q -t 4 -T 1 >/tmp/dhcp.log 2>&1 ) &\n"
-        "sleep 3\n"
-        "if ! ip addr show \"$IF\" 2>/dev/null | grep -q 'inet 10\\.'; then\n"
-        "  ip addr add 10.0.2.15/24 dev \"$IF\" 2>/dev/null || true\n"
-        "  ip route add default via 10.0.2.2 2>/dev/null || true\n"
-        "  echo nameserver 10.0.2.3 > /etc/resolv.conf\n"
-        "fi\n"
-        "echo AFTER_DHCP > /dev/console\n"
-        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &\n"
+        "insmod /usr/local/bin/evcore.ko >/tmp/evcore.log 2>&1 && echo EVCORE_LOADED > /dev/console\n"
         "echo booted > /tmp/booted\n"
         "while true; do sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)
@@ -920,17 +951,22 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
 
 # ---------------------------------------------------------------------------------------------
 # BSD family: native init + shell + tools + native DHCP client; /etc/rc is a native /bin/sh script
-# that mounts pseudo-fs, overlays writable paths with tmpfs/mfs and starts the agent.
+# that mounts pseudo-fs, remounts root rw and loads the evcore EVRP module.
 
 def _bsd_common_rc(tree: pathlib.Path, *, dev_mode: str, tmpfs: str, dhcp: str,
                    interface_guess: str, remount_rw: bool = False,
-                   remount_dev: str = "") -> None:
+                   remount_dev: str = "",
+                   evcore_lines: list[str] | None = None) -> None:
     """Write the /etc/rc boot script + minimal /etc files for a BSD scratch root.
 
     The root is a native writable FFS/UFS partition, so /etc, /var and /root are NOT overlaid
     with tmpfs/mfs; only pseudo-filesystems (devfs/procfs) and the optional tmpfs on /tmp are
     mounted. dhcp: 'dhclient' (FreeBSD/DragonFly), 'dhcpcd' (NetBSD), 'dhcpleased' (OpenBSD).
+    The evcore EVRP driver is loaded by the driver-specific lines passed in `evcore_lines`
+    (no guest agent, no network needed for control).
     """
+    if evcore_lines is None:
+        evcore_lines = []
     _write_native_etc(tree, "FileOS")
     lines = [
         "#!/bin/sh",
@@ -997,23 +1033,11 @@ def _bsd_common_rc(tree: pathlib.Path, *, dev_mode: str, tmpfs: str, dhcp: str,
             "mount -u -w / >/dev/null 2>&1 || true",
         ]
     lines += [
-        "i=0",
-        "while [ $i -lt 20 ]; do",
-        "  if ifconfig \"$IF\" 2>/dev/null | grep -q 'inet 10\\.' && ! ifconfig \"$IF\" 2>/dev/null | grep -q TENTATIVE; then break; fi",
-        "  i=$((i + 1)); sleep 1",
-        "done",
         "ulimit -d unlimited 2>/dev/null || true",
         "ulimit -s unlimited 2>/dev/null || true",
         "ulimit -n 1024 2>/dev/null || true",
         "ulimit -p unlimited 2>/dev/null || true",
-        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &",
-        "echo FILEOS_RC_AGENT > /dev/console",
-        "sleep 2",
-        "echo FILEOS_RC_DBG > /dev/console",
-        "cat /tmp/dhcp.log > /dev/console 2>&1 || true",
-        "cat /tmp/agent.log > /dev/console 2>&1 || true",
-        "ps -ax > /dev/console 2>&1 || ps > /dev/console 2>&1 || true",
-        "ifconfig -a > /dev/console 2>&1 || ifconfig > /dev/console 2>&1 || true",
+        *evcore_lines,
         "echo FILEOS_RC_DONE > /dev/console",
         "echo booted > /tmp/booted",
         "while true; do sleep 3600; done",
@@ -1027,10 +1051,10 @@ def _bsd_common_rc(tree: pathlib.Path, *, dev_mode: str, tmpfs: str, dhcp: str,
 def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                           support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """FreeBSD: ESP (loader.efi + lua/defaults + loader.conf + kernel) + native writable UFS2
-    root with the native FreeBSD userland (init/sh/ifconfig/dhclient/awk/sed/...) and agent."""
+    root with the native FreeBSD userland (init/sh/awk/sed/...) and the evcore EVRP kmod."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "freebsd agent binary")
+    evcore = _evcore(work, "freebsd")
     kernel = _need(kernel, "freebsd kernel")
     if support is None:
         raise SystemExit("fileos_scratch: freebsd needs --support (native base bundle)")
@@ -1041,11 +1065,13 @@ def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     tree.mkdir(parents=True)
     _base_dirs(tree)
     _copy_support(tree, support)
+    (tree / "boot/modules").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(evcore, tree / "boot/modules/evcore.ko")
+    (tree / "boot/modules/evcore.ko").chmod(0o755)
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
     _bsd_common_rc(tree, dev_mode="devfs", tmpfs="tmpfs", dhcp="dhclient", interface_guess="vtnet0",
-                   remount_rw=True)
+                   remount_rw=True,
+                   evcore_lines=["echo EVCORE_PRELOADED > /dev/console"])
     (tree / "etc/fstab").write_text("/dev/vtbd0p2 / ufs rw 0 0\n"
                                     "devfs /dev devfs rw 0 0\nproc /proc procfs rw 0 0\n")
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
@@ -1058,7 +1084,8 @@ def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     _put_root(disk, p2s, rootimg)
     esp = _new_esp(work, "freebsd-esp.img")
     mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/lua", "::/boot/defaults")
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/lua", "::/boot/defaults",
+        "::/boot/modules")
     b64 = work / "BOOTX64.EFI"
     shutil.copy2(support / "boot/loader.efi", b64)
     mcopy(b64, "::/EFI/BOOT/BOOTX64.EFI")
@@ -1071,9 +1098,13 @@ def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
             if f.is_file():
                 mcopy(f, "::/%s/%s" % (sub, f.name))
     lc = work / "loader.conf"
+    # Preload evcore.ko from the loader (the FreeBSD base set ships no kldload in the minimal
+    # support bundle; the loader loads configured *_load modules via its load command).
     lc.write_text('console="comconsole"\nboot_serial="YES"\ncomconsole_speed="115200"\n'
-                  'autoboot_delay="0"\nkernels="kernel"\nvfs.root.mountfrom="ufs:/dev/vtbd0p2"\n')
+                  'autoboot_delay="0"\nkernels="kernel"\nvfs.root.mountfrom="ufs:/dev/vtbd0p2"\n'
+                  'module_path="/boot/modules;/boot/kernel"\nevcore_load="YES"\n')
     mcopy(lc, "::/boot/loader.conf")
+    mcopy(evcore, "::/boot/modules/evcore.ko")
     _put_esp(disk, p1s, esp)
     return _zst(disk, "freebsd", disk_mib, "UFS2 (native FreeBSD userland)")
 
@@ -1081,14 +1112,15 @@ def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
 def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """NetBSD: ESP (bootx64.efi + boot.cfg) + native writable FFSv2 (UFS2) root with native
-    NetBSD userland (init/sh/ifconfig/dhcpcd/...) and the agent."""
+    NetBSD userland (init/sh/ifconfig/...) and the evcore EVRP kmod."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "netbsd agent binary")
+    evcore = _evcore(work, "netbsd")
     kernel = _need(kernel, "netbsd kernel")
     if support is None:
         raise SystemExit("fileos_scratch: netbsd needs --support (native base bundle)")
     support = pathlib.Path(support)
+    here = pathlib.Path(__file__).resolve().parent
     tree = work / "scratch-root"
     if tree.exists():
         shutil.rmtree(tree)
@@ -1096,10 +1128,19 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     _base_dirs(tree)
     _copy_support(tree, support)
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    # The minimal base set ships no modload; use the NetBSD 11.1 binary (from the same base
+    # set) so rc loads evcore after userland is up.  Preloading via boot.cfg `load=` fails
+    # the kobj symbol check (the kernel symbol table isn't registered yet at that point).
+    shutil.copy2(evcore, tree / "usr/local/bin/evcore.kmod")
+    (tree / "usr/local/bin/evcore.kmod").chmod(0o644)
+    modload = _need(here / "netbsd-modload", "netbsd modload binary")
+    shutil.copy2(modload, tree / "sbin/modload")
+    (tree / "sbin/modload").chmod(0o755)
     _bsd_common_rc(tree, dev_mode="static", tmpfs="tmpfs", dhcp="dhcpcd", interface_guess="vioif0",
-                   remount_rw=True)
+                   remount_rw=True,
+                   evcore_lines=["sleep 2",
+                                 "/sbin/modload /usr/local/bin/evcore.kmod >/dev/console 2>&1 || true",
+                                 "echo EVCORE_LOADED > /dev/console"])
     mffs = next((p for p in (support / "mount_ffs", work / "netbsd-mount_ffs-linux-amd64",
                              work.parent / "netbsd-mount_ffs-linux-amd64", work.parent.parent / "netbsd-mount_ffs-linux-amd64",
                              pathlib.Path("work/netbsd-mount_ffs-linux-amd64"),
@@ -1110,10 +1151,10 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     (tree / "etc/fstab").write_text("/dev/dk1 / ffs rw,log 0 0\n")
     # NetBSD loader loads /netbsd from the root partition (not the ESP: putting it on the ESP
     # makes the loader pick the ESP as root and modules fail to load).
-    ktrim = work / "kernel.stripped"
-    shutil.copy2(kernel, ktrim)
-    _trim_elf(ktrim)
-    shutil.copy2(ktrim, tree / "netbsd")
+    # Do not strip the NetBSD kernel: MODULAR kernels resolve module symbols through the
+    # kernel's symbol/ksym tables; stripping the ELF breaks kobj_checksyms ("symbol X not
+    # found") and the evcore.kmod load fails.
+    shutil.copy2(kernel, tree / "netbsd")
     (tree / "boot.cfg").write_text("timeout=0\ndefault=0\nconsdev=com0\nmenu=FileOS:boot\n")
     # static device nodes; makefs -F spec adds console 0,0 / null 2,2 without needing root
     _mknod(tree / "dev/console", 0o600 | 0o20000, 5, 1)
@@ -1148,10 +1189,10 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
 def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                             support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """DragonFly: ESP (loader.efi + /boot) + native writable UFS1 root with native DragonFly
-    userland (init/sh/ifconfig/dhclient/...) and the agent."""
+    userland (init/sh/ifconfig/...) and the evcore EVRP kmod."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "dragonfly agent binary")
+    evcore = _evcore(work, "dragonfly")
     kernel = _need(kernel, "dragonfly kernel")
     if support is None:
         raise SystemExit("fileos_scratch: dragonfly needs --support (native base bundle)")
@@ -1169,11 +1210,22 @@ def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pat
     tree.mkdir(parents=True)
     _base_dirs(tree)
     _copy_support(tree, support)
+    (tree / "boot/modules").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(evcore, tree / "boot/modules/evcore.ko")
+    (tree / "boot/modules/evcore.ko").chmod(0o755)
+    # kldload is not part of the minimal base support bundle; ship the DragonFly 6.4 binary
+    # (extracted from the stock image) so rc can load evcore after userland is up.  Preloading
+    # the module in the loader would fork1 before init exists and panic in objcache_get when an
+    # EVRP EXEC forks from lwp0.
+    kld = _need(here / "dragonfly-kldload", "dragonfly kldload binary")
+    shutil.copy2(kld, tree / "sbin/kldload")
+    (tree / "sbin/kldload").chmod(0o755)
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
     _bsd_common_rc(tree, dev_mode="devfs", tmpfs="tmpfs", dhcp="dhclient", interface_guess="vtnet0",
-                   remount_rw=True)
+                   remount_rw=True,
+                   evcore_lines=["sleep 2",
+                                 "/sbin/kldload /boot/modules/evcore.ko >/dev/console 2>&1 || true",
+                                 "echo EVCORE_LOADED > /dev/console"])
     mufs = next((p for p in (support / "mount_ufs", work / "dragonfly-mount_ufs-linux-amd64",
                              work.parent / "dragonfly-mount_ufs-linux-amd64", work.parent.parent / "dragonfly-mount_ufs-linux-amd64",
                              pathlib.Path("work/dragonfly-mount_ufs-linux-amd64"),
@@ -1195,7 +1247,7 @@ def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pat
     _put_root(disk, p2s, rootimg)
     esp = _new_esp(work, "dragonfly-esp.img")
     mmd, mcopy = _mtools(esp)
-    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/defaults")
+    mmd("::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/kernel", "::/boot/defaults", "::/boot/modules")
     mcopy(loader, "::/EFI/BOOT/BOOTX64.EFI")
     lc = work / "dragonfly-loader.conf"
     lc.write_text('vfs.root.mountfrom="ufs:vbd0s1"\nconsole="comconsole"\n'
@@ -1217,11 +1269,10 @@ def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pat
 def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                           support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
     """OpenBSD: UEFI ESP (BOOTX64.EFI) + native writable OpenBSD FFS (UFS1) root with a
-    disklabel in its system area, native OpenBSD userland (init/ksh/ifconfig/dhcpleased/...)
-    and the agent."""
+    disklabel in its system area and native OpenBSD userland (init/ksh/ifconfig/...).
+    evcore (EVRP) is built into the EASYFSMOD_MP kernel, so no module is injected."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "openbsd agent binary")
     kernel = _need(kernel, "openbsd kernel")
     if support is None:
         raise SystemExit("fileos_scratch: openbsd needs --support (native base bundle)")
@@ -1233,8 +1284,6 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     _base_dirs(tree)
     _copy_support(tree, support)
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
     shutil.copy2(kernel, tree / "bsd")
     (tree / "bsd").chmod(0o755)
     (tree / "etc/boot.conf").write_text("set tty com0\nboot sd0a:/bsd\n")
@@ -1242,7 +1291,7 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     # OpenBSD has no tmpfs: mount_mfs is only used for /tmp; /etc, /var and /root stay on the
     # writable FFS root. Static dev nodes (0,0 console, 2,2 null) come from the makefs spec.
     _bsd_common_rc(tree, dev_mode="static", tmpfs="mfs", dhcp="dhcpleased", interface_guess="vio0",
-                   remount_rw=True)
+                   remount_rw=True, evcore_lines=["echo EVCORE_BUILTIN > /dev/console"])
     mffs = next((p for p in (support / "mount_ffs", work / "openbsd-mount_ffs-linux-amd64",
                              work.parent / "openbsd-mount_ffs-linux-amd64", work.parent.parent / "openbsd-mount_ffs-linux-amd64",
                              pathlib.Path("work/openbsd-mount_ffs-linux-amd64"),
@@ -1331,14 +1380,14 @@ def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     """Redox OS 0.9: UEFI ESP (BOOTX64.EFI) + RedoxFS v6 root partition at LBA 4096.
 
     The support bundle carries the Redox kernel/bootstrap/bootloader, the runtime daemons
-    (redoxfs, pcid, smolnetd, dnsd, dhcpd, e1000d/virtio-netd drivers), the initfs, the host
-    redoxfs-ar / redox-initfs-ar tools, and the native Redox userland (ion/bash/coreutils/tar/
-    grep/gzip/find extracted from the official Redox image). No FileOS userland is injected:
-    /etc/rc.fileos is a native bash script that brings up pcid/netstack/DHCP and runs the agent.
+    (redoxfs, pcid, e1000d/virtio-netd drivers), the initfs, the host redoxfs-ar /
+    redox-initfs-ar tools, and the native Redox userland (ion/bash/coreutils/tar/grep/gzip/find
+    extracted from the official Redox image). No FileOS userland is injected: /etc/rc.fileos is a
+    native bash script that starts the easy-vm-virtio `evcore` userspace EVRP driver.
     """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "redox agent binary")
+    evcore = _evcore(work, "redox")
     if support is None:
         raise SystemExit("fileos_scratch: redox needs --support (redox support bundle)")
     support = pathlib.Path(support)
@@ -1354,8 +1403,8 @@ def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     tree.mkdir(parents=True)
     _copy_support(tree, support / "root")
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    shutil.copy2(evcore, tree / "usr/local/bin/evcore")
+    (tree / "usr/local/bin/evcore").chmod(0o755)
     for d in ("etc/net", "etc/pcid.d", "usr/lib/init.d", "usr/lib/drivers",
               "usr/local/bin", "bin", "sbin", "usr/sbin", "proc", "tmp", "var/run", "var/log", "root"):
         (tree / d).mkdir(parents=True, exist_ok=True)
@@ -1367,21 +1416,13 @@ def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     (tree / "etc/group").write_text("root:x:0:\n")
     (tree / "etc/hosts").write_text("127.0.0.1 localhost\n")
     (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
-    (tree / "usr/lib/init.d/05_netdev").write_text("pcid /etc/pcid.d/\n")
-    (tree / "usr/lib/init.d/10_net").write_text("smolnetd\ndnsd\ndhcpd -b\n")
-    for f in (tree / "usr/lib/init.d").iterdir():
-        f.chmod(0o644)
+    # evcore is a Redox userspace scheme service: it owns the virtio-serial function and serves
+    # EVRP directly (no netstack, no DHCP, no guest agent).
     (tree / "etc/rc.fileos").write_text(
-        "# native Redox userland startup: netstack daemons + agent\n"
+        "# native Redox userland startup: evcore EVRP driver\n"
         "export PATH=/bin\n"
         "/usr/bin/mkdir -p /tmp /var/run /var/log\n"
-        "/usr/bin/pcid /etc/pcid.d/ >/var/log/pcid.log 2>&1 &\n"
-        "/usr/bin/sleep 2\n"
-        "/usr/bin/smolnetd >/var/log/smolnetd.log 2>&1 &\n"
-        "/usr/bin/dnsd >/var/log/dnsd.log 2>&1 &\n"
-        "/usr/bin/dhcpd -b >/var/log/dhcpd.log 2>&1 &\n"
-        "/usr/bin/sleep 3\n"
-        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/var/log/agent.log 2>&1 &\n"
+        "/usr/local/bin/evcore >/var/log/evcore.log 2>&1 &\n"
         "while true; do /usr/bin/sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)
     dev = tree / "dev"
@@ -1481,11 +1522,10 @@ def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     libbnetapi/libstdc++/libgcc_s, storage/net drivers and add-ons, native servers
     (launch_daemon/net_server/registrar/debug_server/...), and native Haiku shell/tools
     (bash, coreutils, sed, grep, gawk, tar, gzip, findutils from the Haiku r1beta5 packages).
-    The agent is started by a launch_daemon system job; no FileOS userland binary is injected.
+    evcore is a legacy kernel add-on; no FileOS userland binary or daemon is injected.
     """
     work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(pathlib.Path(agent).resolve(), "haiku agent binary")
     if support is None:
         raise SystemExit("fileos_scratch: haiku needs --support (haiku support bundle)")
     support = pathlib.Path(support).resolve()
@@ -1506,8 +1546,17 @@ def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     (system / "bin").mkdir(parents=True, exist_ok=True)
     (system / "servers").mkdir(parents=True, exist_ok=True)
     _need(system / "servers/launch_daemon", "Haiku native launch_daemon")
-    shutil.copy2(agent, system / "bin/easy-hypervisor-agent")
-    (system / "bin/easy-hypervisor-agent").chmod(0o755)
+    evcore = _need(_evcore(work, "haiku"), "haiku evcore add-on")
+    drv_bin = system / "add-ons/kernel/drivers/bin"
+    drv_dev = system / "add-ons/kernel/drivers/dev"
+    drv_bin.mkdir(parents=True, exist_ok=True)
+    drv_dev.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(evcore, drv_bin / "evcore")
+    (drv_bin / "evcore").chmod(0o755)
+    link = drv_dev / "evcore"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to("../bin/evcore")
     # ensure the native shell/tools are present (the support bundle normally carries them)
     for need_bin in ("sh", "bash", "ls", "cat", "cp", "mv", "rm", "mkdir", "ln", "chmod",
                      "echo", "printf", "test", "[", "true", "false", "sleep", "hostname",
@@ -1527,30 +1576,18 @@ def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
         "serial_debug_output true\nserial_debug_port 0\nserial_debug_speed 115200\n")
     # merge the support bundle's /boot/home tree into the builder's home tree
     shutil.copytree(support / "root/home", tree / "home", symlinks=True, dirs_exist_ok=True)
-    # launch_daemon system job: start the agent once the system is up; net_server does DHCP
-    # launch_daemon job syntax: each argument is a separate "launch" value; the
-    # "launch" line is a driver_settings string, not a shell command.
+    # Strip any previous agent launch job from the support bundle (evcore loads as a kernel
+    # add-on and serves EVRP; no userspace daemon/network is needed for control).
     launch_dir = system / "settings/launch"
     launch_dir.mkdir(parents=True, exist_ok=True)
-    launch_file = launch_dir / "fileos-agent"
-    launch_file.write_text(
-        "job x-vnd.FileOS-agent {\n"
-        "\tlaunch /system/bin/easy-hypervisor-agent\n"
-        "\tlaunch -connect\n"
-        "\tlaunch 10.0.2.2:47590\n"
-        "\tno_safemode\n"
-        "\tlegacy\n"
-        "}\n")
     legacy_system = launch_dir / "system"
-    if legacy_system.exists():
-        txt = legacy_system.read_text()
-        if "x-vnd.FileOS-agent" in txt:
-            legacy_system.write_text(txt.split("job x-vnd.FileOS-agent")[0])
-    data_launch = system / "data/launch"
-    if data_launch.exists():
-        (data_launch / "fileos-agent").write_text(launch_file.read_text())
-        if (data_launch / "system").exists():
-            (data_launch / "system").write_text(launch_file.read_text())
+    data_launch = system / "data/launch/system"
+    for p in (legacy_system, data_launch):
+        if p.exists():
+            txt = p.read_text()
+            if "x-vnd.FileOS-agent" in txt:
+                p.write_text(txt.split("job x-vnd.FileOS-agent")[0].rstrip() + "\n")
+    (system / "data/launch/system").parent.mkdir(parents=True, exist_ok=True)
 
     p0 = work / "scratch-haiku-bfs.img"
     p0.unlink(missing_ok=True)
@@ -1608,11 +1645,12 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     (svc.startd/svc.configd), plus the native OmniOS /boot loader files (loader.rc, forth,
     loader.conf) needed by the GRUB menu. /etc/inittab runs a native-sh /etc/rc.fileos which
     recreates /dev nodes (the root image carries real symlinks too), runs devfsadm, brings up
-    the datalink/IP stack and starts the agent. No self-written userland or launcher is injected.
+    the datalink/IP stack and loads the evcore EVRP driver. No self-written userland or
+    launcher is injected.
     """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(agent, "illumos agent binary")
+    evcore = _need(_evcore(work, "illumos"), "illumos evcore driver")
     kernel = _need(kernel, "illumos unix kernel")
     if support is None:
         raise SystemExit("fileos_scratch: illumos needs --support (illumos support bundle)")
@@ -1634,8 +1672,19 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
             elif dst.is_symlink():
                 dst.unlink()
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(agent, tree / "usr/local/bin/easy-hypervisor-agent")
-    (tree / "usr/local/bin/easy-hypervisor-agent").chmod(0o755)
+    # easy-vm-virtio EVRP driver: a loadable illumos driver at /kernel/drv/amd64/evcore.
+    # name_to_major + driver_aliases entries let the kernel and devfs attach it at boot.
+    (tree / "kernel/drv/amd64").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(evcore, tree / "kernel/drv/amd64/evcore")
+    (tree / "kernel/drv/amd64/evcore").chmod(0o755)
+    ntm = tree / "etc/name_to_major"
+    ntm_txt = ntm.read_text() if ntm.is_file() else ""
+    if "\nevcore " not in "\n" + ntm_txt:
+        ntm.write_text(ntm_txt.rstrip("\n") + "\nevcore 293\n")
+    da = tree / "etc/driver_aliases"
+    da_txt = da.read_text() if da.is_file() else ""
+    if "evcore " not in da_txt:
+        da.write_text(da_txt.rstrip("\n") + '\nevcore "pci1af4,1043"\n')
     for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "etc/ipadm", "etc/dladm",
               "etc/dhcp", "etc/dev", "etc/devices", "dev", "devices", "proc", "tmp",
               "var/run", "var/log", "root", "mnt", "system/contract", "system/object",
@@ -1749,7 +1798,8 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         "ifconfig lo0 plumb\n"
         "ifconfig lo0 127.0.0.1 up\n"
         "echo FILEOS_RC_DAEMONS\n"
-        "/usr/sbin/devfsadm -i vioif\n"
+        "/usr/sbin/modload /kernel/drv/amd64/evcore >/tmp/evcore.log 2>&1 || true\n"
+        "/usr/sbin/devfsadm -i evcore >>/tmp/evcore.log 2>&1 || true\n"
         "sleep 2\n"
         "DEV=\n"
         "IF=\n"
@@ -1774,8 +1824,6 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         "ipadm create-addr -t -T static -a 10.0.2.15/24 $IF/v4 >>/tmp/net.log 2>&1\n"
         "route add default 10.0.2.2 >>/tmp/net.log 2>&1\n"
         "echo FILEOS_RC_NET\n"
-        "/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 >/tmp/agent.log 2>&1 &\n"
-        "echo FILEOS_RC_AGENT\n"
         "while true; do sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)
     # UFS root can hold the real loader files, forth scripts and dev symlinks that the
@@ -1839,28 +1887,44 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
 
 
 # ---------------------------------------------------------------------------------------------
-# Darwin (PureDarwin minimal): all-native userland; only a LaunchDaemon wrapper starts the agent.
+# Darwin (PureDarwin minimal): all-native userland + evcore.kext (EVRP); no userspace daemon.
 
-_DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+# The launchd runner executes the small /tmp/evcore-todo-<seq> scripts that evcore.kext writes
+# (PureDarwin's launchd registers no UND server, so the kernel's KUNCExecute fails with
+# MACH_SEND_INVALID_DEST).  It is the only FileOS script on the disk.
+_DARWIN_EVRP_RUNNER = """#!/bin/sh
+while true; do
+  for f in /tmp/evcore-todo-*; do
+    [ -e "$f" ] || continue
+    p=$(/bin/cat "$f" 2>/dev/null)
+    /bin/rm -f "$f"
+    if [ -n "$p" ] && [ -f "$p" ]; then
+      ( /bin/sh "$p" >/dev/null 2>&1 & )
+    fi
+  done
+  /bin/sleep 1
+done
+"""
+
+_DARWIN_EVRP_RUNNER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 \t<key>Label</key>
-\t<string>org.fileos.starter</string>
+\t<string>org.fileos.evrp-runner</string>
 \t<key>ProgramArguments</key>
 \t<array>
 \t\t<string>/bin/sh</string>
-\t\t<string>-c</string>
-\t\t<string>for i in $(seq 1 120); do ip=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null); [ -n "$ip" ] &amp;&amp; echo "en0=$ip" &gt;/dev/console &amp;&amp; break; sleep 1; done; echo "nameserver 10.0.2.3" &gt; /etc/resolv.conf; /usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590 &gt;/dev/console 2&gt;&amp;1 &amp; wait</string>
+\t\t<string>/bin/fileos-evrp-runner</string>
 \t</array>
 \t<key>RunAtLoad</key>
 \t<true/>
 \t<key>KeepAlive</key>
 \t<true/>
 \t<key>StandardOutPath</key>
-\t<string>/dev/console</string>
+\t<string>/dev/null</string>
 \t<key>StandardErrorPath</key>
-\t<string>/dev/console</string>
+\t<string>/dev/null</string>
 \t<key>EnvironmentVariables</key>
 \t<dict>
 \t\t<key>PATH</key>
@@ -1873,27 +1937,28 @@ _DARWIN_STARTER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 
 def build_darwin_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
-    """FileOS Darwin: PureDarwin x86_64 minimal image (all-native userland).
+    """FileOS Darwin: PureDarwin x86_64 minimal image (all-native userland) with EVRP.
 
     PureDarwin (PureDarwin/PureDarwin, MPL-2.0 OR BSD-2-Clause) already ships XNU, launchd,
-    libSystem, zsh, toybox, configd and ipconfig. The builder only injects the Rust agent and a
-    LaunchDaemon (org.fileos.starter.plist) that waits for configd's DHCP address on en0 via
-    native `ipconfig`, then starts the agent. No FileOS userland binary is added.
+    libSystem, zsh, toybox, configd and ipconfig. The builder injects the easy-vm-virtio
+    evcore.kext into the prelinked kernel on the ESP (matched to 1af4:1043 only), installs the
+    tiny launchd runner that evcore.kext uses for EXEC/FS_DELETE/KILL (PureDarwin launchd has
+    no UND server), and removes any agent/starter files from earlier images. No FileOS binary
+    or daemon is added.
     """
     work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    agent = _need(pathlib.Path(agent).resolve(), "darwin agent binary")
     src = pathlib.Path(kernel).resolve() if kernel else None
     if src is None or not src.exists():
         raise SystemExit("fileos_scratch: darwin needs --kernel <puredarwin minimal .img[.zst]>")
     disk = work / "darwin-scratch.raw"
     disk.unlink(missing_ok=True)
-    with open(src, "rb") as _f:
-        is_zst = _f.read(4) == b"\x28\xb5\x2f\xfd"
-    if is_zst:
+    zst = src.read_bytes()[:4] == b"\x28\xb5\x2f\xfd"
+    if zst:
         subprocess.run(["zstd", "-q", "-d", "-f", str(src), "-o", str(disk)], check=True)
     else:
         shutil.copy2(src, disk)
+    # Verify the image is the expected PureDarwin minimal layout (GPT: ESP + ext4 root).
     r = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True)
     info = (r.stdout or "") + "\n" + (r.stderr or "")
     import re as _re
@@ -1922,37 +1987,65 @@ def build_darwin_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     with open(disk, "rb") as f:
         f.seek(first * 512)
         root.write_bytes(f.read((last - first + 1) * 512))
+
     def dbg(*cmd: str) -> None:
         subprocess.run(["debugfs", "-w", "-R", " ".join(cmd), str(root)],
                        check=False, capture_output=True)
-    for d in ("/usr/local", "/usr/local/bin", "/var/run", "/var/log", "/etc/fileos"):
+
+    for d in ("/usr/local", "/usr/local/bin", "/var/run", "/var/log", "/etc/fileos", "/tmp"):
         dbg("mkdir", d)
+    dbg("set_inode_field", "/tmp", "mode", "041777")
     for p in ("/usr/local/bin/fileos-userland", "/usr/local/bin/easy-hypervisor-agent",
-              "/System/Library/LaunchDaemons/org.fileos.starter.plist", "/etc/hostname"):
+              "/System/Library/LaunchDaemons/org.fileos.starter.plist",
+              "/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist",
+              "/bin/fileos-evrp-runner", "/etc/hostname"):
         dbg("rm", p)
+
+    runner = work / "fileos-evrp-runner"
+    runner.write_text(_DARWIN_EVRP_RUNNER)
+    runner.chmod(0o755)
     subprocess.run(["debugfs", "-w", "-R",
-                    "write %s /usr/local/bin/easy-hypervisor-agent" % agent, str(root)],
+                    "write %s /bin/fileos-evrp-runner" % runner, str(root)],
                    check=True, capture_output=True)
-    plist = work / "org.fileos.starter.plist"
-    plist.write_text(_DARWIN_STARTER_PLIST)
+    plist = work / "org.fileos.evrp-runner.plist"
+    plist.write_text(_DARWIN_EVRP_RUNNER_PLIST)
     subprocess.run(["debugfs", "-w", "-R",
-                    "write %s /System/Library/LaunchDaemons/org.fileos.starter.plist" % plist,
+                    "write %s /System/Library/LaunchDaemons/org.fileos.evrp-runner.plist" % plist,
                     str(root)], check=True, capture_output=True)
     hostname = work / "darwin-hostname"
     hostname.write_text("darwin\n")
     subprocess.run(["debugfs", "-w", "-R", "write %s /etc/hostname" % hostname, str(root)],
                    check=True, capture_output=True)
-    for p, mode in (("/usr/local/bin/easy-hypervisor-agent", "0100755"),
-                    ("/System/Library/LaunchDaemons/org.fileos.starter.plist", "0100644"),
+    for p, mode in (("/bin/fileos-evrp-runner", "0100755"),
+                    ("/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist", "0100644"),
                     ("/etc/hostname", "0100644")):
         subprocess.run(["debugfs", "-w", "-R", "set_inode_field %s mode %s" % (p, mode), str(root)],
                        check=False, capture_output=True)
     with open(disk, "r+b") as f:
         f.seek(first * 512)
         f.write(root.read_bytes())
+
+    # ESP: replace the prelinked kernel with the evcore-enabled PureDarwin KC (XNU + kexts +
+    # evcore.kext).  The prelinked kernel is an evcore-v1 release asset built from the same
+    # PureDarwin minimal kernel/kext set (only evcore.kext + the boot KC UUID differ).
+    kc_zst = _evcore_file(work, "puredarwin-kernel-evrp.zst")
+    kc = work / "puredarwin-kernel-evrp"
+    if not kc.exists() or kc.stat().st_size < 1000000:
+        subprocess.run(["zstd", "-q", "-d", "-f", str(kc_zst), "-o", str(kc)], check=True)
+    esp_part = work / "darwin-esp.img"
+    esp_part.unlink(missing_ok=True)
+    with open(disk, "rb") as f:
+        f.seek(2048 * 512)
+        esp_part.write_bytes(f.read(ESP_MIB * 1048576))
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mcopy", "-o", "-i", str(esp_part), str(kc), "::/EFI/BOOT/kernel"],
+                   check=True, env=env)
+    with open(disk, "r+b") as f:
+        f.seek(2048 * 512)
+        f.write(esp_part.read_bytes())
     total_sectors = disk.stat().st_size // 512
     return _zst(disk, "darwin", total_sectors // 2048,
-                "PureDarwin ext4 root + FAT ESP (Darwin %s, native userland)" % src.name)
+                "PureDarwin ext4 root + FAT ESP (Darwin %s, native userland + evcore.kext)" % src.name)
 
 
 BUILDERS = {
@@ -1983,12 +2076,14 @@ if __name__ == "__main__":
     ap.add_argument("--work", required=True)
     ap.add_argument("--userland", default=None,
                     help="ignored; kept for backwards compatibility with old invocations")
-    ap.add_argument("--agent", required=True)
+    ap.add_argument("--agent", default=None,
+                    help="ignored (kept for backwards compatibility; EVRP/evcore is used instead)")
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--support", default=None,
                     help="root-relative support bundle dir (OS libs + native userland + boot loader)")
     a = ap.parse_args()
-    print(build_one(a.os, pathlib.Path(a.work), pathlib.Path(a.agent),
+    print(build_one(a.os, pathlib.Path(a.work),
+                    pathlib.Path(a.agent) if a.agent else pathlib.Path("/nonexistent"),
                     pathlib.Path(a.kernel),
                     pathlib.Path(a.support) if a.support else None,
                     pathlib.Path(a.userland) if a.userland else None))

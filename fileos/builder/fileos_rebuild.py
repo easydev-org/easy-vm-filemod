@@ -27,7 +27,6 @@ import subprocess
 import sys
 import time
 
-from .fileos_agent import fetch as fetch_agent
 
 ESP_MIB = 64
 ROOT_GIB = 1
@@ -234,7 +233,6 @@ def _zst(raw: pathlib.Path) -> pathlib.Path:
 def build_linux(work: pathlib.Path, old_disk: pathlib.Path, kernel_vmlinux: pathlib.Path | None = None,
                 kernel_bzimage: pathlib.Path | None = None) -> pathlib.Path:
     from .appliance_alpine import ALPINE_VER, ALPINE_MIRROR, MINIROOTFS, PACKAGES, _put
-    from .agent_inject import inject_alpine
     from ..slim import slim_and_report
 
     work = pathlib.Path(work)
@@ -383,7 +381,6 @@ def build_linux(work: pathlib.Path, old_disk: pathlib.Path, kernel_vmlinux: path
 # NetBSD (base+etc sets -> FFSv2 root via FreeBSD makefs, ESP with bootx64.efi + boot.cfg)
 # =====================================================================================
 def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Path) -> pathlib.Path:
-    from .agent_inject import inject_netbsd
     from ..slim import slim_and_report
     VERSION = os.environ.get("NETBSD_VERSION", "11.1")
     MIRROR = os.environ.get("NETBSD_MIRROR", "https://ftp.netbsd.org/pub/NetBSD")
@@ -488,7 +485,6 @@ def build_netbsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Pat
 # FreeBSD (base.txz -> UFS2 root, ESP with loader.efi + loader.conf + kernel)
 # =====================================================================================
 def build_freebsd(work: pathlib.Path, old_disk: pathlib.Path, kernel: pathlib.Path) -> pathlib.Path:
-    from .agent_inject import inject_freebsd
     from ..slim import slim_and_report
     VERSION = os.environ.get("FREEBSD_VERSION", "15.2-RELEASE")
     MIRROR = os.environ.get("FREEBSD_MIRROR", "https://download.freebsd.org/releases")

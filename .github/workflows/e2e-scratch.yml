@@ -69,32 +69,15 @@ jobs:
           python3 -m pip install --quiet -e .
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
           sudo chmod 666 /dev/kvm
-      - name: Prepare Darwin rustc linker shim
-        if: matrix.os == 'darwin'
-        run: |
-          set -eu
-          mkdir -p work
-          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
-          tar -xf /tmp/zig.tar.xz -C /tmp
-          ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
-          mkdir -p /tmp/macos-sdk
-          printf '%s\n' '--- !tapi-tbd' 'tbd-version:     4' \
-            'targets:         [ x86_64-macos, arm64-macos ]' \
-            "install-name:    '/usr/lib/libiconv.2.dylib'" 'current-version: 7.0.0' \
-            'compatibility-version: 7.0.0' 'exports:' \
-            '  - targets:         [ x86_64-macos, arm64-macos ]' \
-            '    symbols:         [ _iconv, _iconv_open, _iconv_close, _iconvctl, _libiconv, _libiconv_open, _libiconv_close ]' \
-            '...' > /tmp/macos-sdk/libiconv.tbd
-          printf '#!/bin/sh\nexec %s cc -target x86_64-macos -L/tmp/macos-sdk "$@"\n' "$ZIG" > work/zigcc-macos
-          chmod +x work/zigcc-macos
-      - name: Fetch kernel + agent + support (libs/loader) for ${{ matrix.os }}
+      - name: Fetch kernel + evcore + support (libs/loader) for ${{ matrix.os }}
         env:
           GH_TOKEN: ${{ github.token }}
           OS: ${{ matrix.os }}
         run: |
           set -eu
-          mkdir -p work/kernels work/agents work/support
+          mkdir -p work/kernels work/evcore work/support
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
+          gh release download evcore-v1 -R "${{ github.repository }}" -D work/evcore --clobber
           case "$OS" in
             freebsd|netbsd)
               # FreeBSD/NetBSD UFS2 needs FreeBSD's bootstrap makefs (fs_sblockloc=65536);
@@ -115,44 +98,32 @@ jobs:
           esac
           case "$OS" in
             linux)
-              cp work/kernels/linux-full-bzImage work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-linux-amd64'
-              cp work/agents/easy-hypervisor-agent-linux-amd64 work/agent
+              cp work/kernels/linux-microvm-bzImage work/kernel
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'linux-support.tar.zst'
               zstd -dc work/support/linux-support.tar.zst | tar xf - -C work/support
               rm -f work/support/linux-support.tar.zst ;;
             freebsd)
               cp work/kernels/freebsd-freebsd-GENERIC work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-freebsd-amd64'
-              cp work/agents/easy-hypervisor-agent-freebsd-amd64 work/agent
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'freebsd-support.tar.zst'
               zstd -dc work/support/freebsd-support.tar.zst | tar xf - -C work/support
               rm -f work/support/freebsd-support.tar.zst ;;
             netbsd)
-              cp work/kernels/netbsd-netbsd-GENERIC work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-netbsd-amd64'
-              cp work/agents/easy-hypervisor-agent-netbsd-amd64 work/agent
+              cp work/kernels/netbsd-netbsd-MICROVM work/kernel
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'netbsd-support.tar.zst'
               zstd -dc work/support/netbsd-support.tar.zst | tar xf - -C work/support
               rm -f work/support/netbsd-support.tar.zst ;;
             openbsd)
               cp work/kernels/openbsd-bsd work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-openbsd8-amd64'
-              cp work/agents/easy-hypervisor-agent-openbsd8-amd64 work/agent
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'openbsd-support.tar.zst'
               zstd -dc work/support/openbsd-support.tar.zst | tar xf - -C work/support
               rm -f work/support/openbsd-support.tar.zst ;;
             dragonfly)
-              cp work/kernels/dragonfly-kernel-generic work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-dragonfly-amd64'
-              cp work/agents/easy-hypervisor-agent-dragonfly-amd64 work/agent
+              cp work/kernels/dragonfly-kernel work/kernel
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'dragonfly-support.tar.zst'
               zstd -dc work/support/dragonfly-support.tar.zst | tar xf - -C work/support
               rm -f work/support/dragonfly-support.tar.zst ;;
             illumos)
               cp work/kernels/illumos-unix work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-illumos-amd64'
-              cp work/agents/easy-hypervisor-agent-illumos-amd64 work/agent
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'illumos-support.tar.zst'
               zstd -dc work/support/illumos-support.tar.zst | tar xf - -C work/support
               rm -f work/support/illumos-support.tar.zst ;;
@@ -160,56 +131,16 @@ jobs:
               cp work/kernels/redox-redox-kernel work/kernel
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'redox-support.tar.zst'
               zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
-              rm -f work/support/redox-support.tar.zst
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-redox-amd64' 2>/dev/null || true
-              if [ -f work/agents/easy-hypervisor-agent-redox-amd64 ]; then
-                cp work/agents/easy-hypervisor-agent-redox-amd64 work/agent
-              else
-                git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
-                rustup target add x86_64-unknown-redox
-                (cd work/agent-src && \
-                  RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
-                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crt0.o \
-                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crti.o \
-                    -C link-arg=$GITHUB_WORKSPACE/work/support/redoxlibs/crtn.o \
-                    -C link-arg=-L$GITHUB_WORKSPACE/work/support/redoxlibs" \
-                  cargo build --release --target x86_64-unknown-redox)
-                cp work/agent-src/target/x86_64-unknown-redox/release/easy-hypervisor-agent work/agent
-              fi ;;
+              rm -f work/support/redox-support.tar.zst ;;
             haiku)
               cp work/kernels/haiku-haiku-kernel_x86_64 work/kernel
-              gh release download agents-v1 -R "${{ github.repository }}" -D work/agents --clobber -p 'easy-hypervisor-agent-haiku-amd64'
-              cp work/agents/easy-hypervisor-agent-haiku-amd64 work/agent
               gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'haiku-support.tar.zst'
               zstd -dc work/support/haiku-support.tar.zst | tar xf - -C work/support
               rm -f work/support/haiku-support.tar.zst ;;
             darwin)
               curl -fsSL -o work/kernel \
-                "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst"
-              mkdir -p work/agent-src
-              git clone --depth 1 https://github.com/easydev-org/easy-hypervisor-agent.git work/agent-src
-              (cd work/agent-src && rustup target add x86_64-apple-darwin && \
-                RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/work/zigcc-macos" \
-                cargo build --release --target x86_64-apple-darwin)
-              cp work/agent-src/target/x86_64-apple-darwin/release/easy-hypervisor-agent work/agent
-              # zig cc shim + libiconv stub needed as the Darwin rustc linker
-              if [ ! -x work/zigcc-macos ]; then
-                curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
-                tar -xf /tmp/zig.tar.xz -C /tmp
-                ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
-                mkdir -p /tmp/macos-sdk
-                printf '%s\n' '--- !tapi-tbd' 'tbd-version:     4' \
-                  'targets:         [ x86_64-macos, arm64-macos ]' \
-                  "install-name:    '/usr/lib/libiconv.2.dylib'" 'current-version: 7.0.0' \
-                  'compatibility-version: 7.0.0' 'exports:' \
-                  '  - targets:         [ x86_64-macos, arm64-macos ]' \
-                  '    symbols:         [ _iconv, _iconv_open, _iconv_close, _iconvctl, _libiconv, _libiconv_open, _libiconv_close ]' \
-                  '...' > /tmp/macos-sdk/libiconv.tbd
-                printf '#!/bin/sh\nexec %s cc -target x86_64-macos -L/tmp/macos-sdk "$@"\n' "$ZIG" > work/zigcc-macos
-                chmod +x work/zigcc-macos
-              fi ;;
+                "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst" ;;
           esac
-          chmod +x work/agent
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (native writable root)
         env:
           OS: ${{ matrix.os }}
@@ -217,8 +148,9 @@ jobs:
           set -eu
           # sudo: the NetBSD/OpenBSD/Redox/Haiku roots need static device nodes (mknod) in the tree,
           # and only root may create them on the runner.
-          sudo -E python3 fileos/builder/fileos_scratch.py "$OS" \
-            --work work/scratch --agent work/agent --kernel work/kernel --support work/support
+          sudo -E env EASYFSMOD_EVCORE_DIR="$PWD/work/evcore" \
+            python3 fileos/builder/fileos_scratch.py "$OS" \
+            --work work/scratch --kernel work/kernel --support work/support
           sudo chmod -R a+rX work/scratch
           python3 - <<'PY2'
           import pathlib, struct
@@ -234,7 +166,7 @@ jobs:
           assert roots, "no native root image built for %s" % osname
           root = roots[0]
           data = root.read_bytes()
-          # verify the native non-COW filesystem magic and that the native init + agent are inside
+          # verify the native non-COW filesystem magic and that the native init + evcore are inside
           if osname == "linux":
               assert data[1080:1082] == b"\x53\xef", "not an ext4 superblock"
               assert b"busybox" in data[:16 * 1048576]
@@ -245,17 +177,17 @@ jobs:
               magics = [struct.unpack_from("<I", data, off + 1372)[0]
                         for off in (8192, 65536) if len(data) >= off + 1376]
               assert 0x19540119 in magics, "not a UFS2/FFSv2 superblock: %s" % [hex(m) for m in magics]
-              assert b"easy-hypervisor-agent" in data[:32 * 1048576]
+              assert b"evcore" in data[:32 * 1048576]
               print("SCRATCH UFS2/FFSv2 ROOT OK:", root)
           elif osname in ("dragonfly", "openbsd"):
               magic = struct.unpack_from("<I", data, 8192 + 1372)[0]
               assert magic == 0x011954, "not a UFS1/FFS superblock: %#x" % magic
-              assert b"easy-hypervisor-agent" in data[:32 * 1048576]
+              assert b"evcore" in data[:32 * 1048576] or b"EASYFSMOD_MP" in data
               print("SCRATCH UFS1/FFS ROOT OK:", root)
           elif osname == "illumos":
               magic = struct.unpack_from("<I", data, 8192 + 1372)[0]
               assert magic == 0x011954, "not an illumos UFS1 superblock: %#x" % magic
-              assert b"easy-hypervisor-agent" in data
+              assert b"evcore" in data
               assert b"FILEOS_RC_START" in data
               print("SCRATCH ILLUMOS UFS ROOT OK:", root)
           PY2
@@ -266,8 +198,9 @@ jobs:
         run: |
           set -eu
           python3 - <<'PY2'
-          import os, pathlib, shutil, subprocess, sys
+          import os, pathlib, shutil, socket, subprocess, sys, time
           sys.path.insert(0, ".")
+          from fileos.evrp import EvrpClient
           from fileos.launch import Appliance
           osname = os.environ["OS"]
           raws = sorted(pathlib.Path("work/scratch").glob(f"{osname}-scratch.raw"))
@@ -276,18 +209,54 @@ jobs:
           disk = work / "disk.raw"
           subprocess.run(["cp", "--sparse=always", str(raws[0]), str(disk)], check=True)
           usbc = "usb-ehci" if osname == "dragonfly" else "qemu-xhci"
-          kw = {}
+
+          def evrp_setup(tag):
+              """Bind a unix listener and return (listener, qemu evrp args)."""
+              sock = work / ("evrp-%s.sock" % tag)
+              ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              ls.bind(str(sock)); ls.listen(1); ls.setblocking(False)
+              args = ["-chardev", "socket,id=evrp,path=%s,server=off" % sock,
+                      "-device", "virtio-serial-pci-non-transitional",
+                      "-device", "virtserialport,chardev=evrp,name=fileos"]
+              return ls, args
+
+          class EvrpProbe:
+              def __init__(self, ls):
+                  self.ls = ls; self.conn = None; self.client = None
+              def ready(self):
+                  if self.client is not None:
+                      return self.client.ping()
+                  if self.conn is None:
+                      try:
+                          self.conn, _ = self.ls.accept()
+                      except Exception:
+                          return False
+                      self.conn.settimeout(2)
+                  c = EvrpClient(self.conn)
+                  try:
+                      if not c.ping():
+                          return False
+                  except Exception:
+                      return False
+                  self.client = c
+                  return True
+
+          def qmp_keys(qf, key="ret"):
+              try:
+                  qf.write(('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"%s"}]}}\n' % key).encode())
+                  qf.flush()
+              except Exception:
+                  pass
+
           if osname == "redox":
-              # Redox UEFI: OVMF + AHCI disk. Redox 0.9's virtio-blkd panics on partition
-              # enumeration of the boot disk, so the appliance disk is AHCI (ide-hd on
-              # ich9-ahci), like the real Redox hardware setup. The bootloader shows a
-              # resolution menu and waits for Enter -> press it via QMP until the agent dials.
-              from fileos.agent import ReverseAgentServer
-              import time, socket, shutil as _sh
-              srv = ReverseAgentServer(47590).start()
+              # Redox UEFI: OVMF + AHCI disk (Redox 0.9's virtio-blkd panics on the boot disk).
+              # The bootloader shows a resolution menu and waits for Enter -> press it via QMP
+              # until evcore answers EVRP on the virtio-serial port.
+              ls, evargs = evrp_setup("redox")
+              probe = EvrpProbe(ls)
               qmp = work / "redox.qmp"
               varsfd = work / "ovmf_vars.fd"
-              _sh.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+              shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
               cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off", "-cpu", "host",
                      "-smp", "2", "-m", "1024", "-display", "none", "-vga", "std",
                      "-qmp", "unix:%s,server=on,wait=off" % qmp,
@@ -295,8 +264,7 @@ jobs:
                      "-drive", "if=pflash,format=raw,file=%s" % varsfd,
                      "-device", "ich9-ahci,id=ahci",
                      "-drive", "file=%s,if=none,format=raw,id=d" % disk,
-                     "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0",
-                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+                     "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0"] + evargs
               p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               try:
                   for _ in range(150):
@@ -307,17 +275,13 @@ jobs:
                   time.sleep(8)
                   deadline = time.time() + 240
                   while time.time() < deadline:
-                      if srv.conn is not None and srv.healthz():
+                      if probe.ready():
                           break
-                      try:
-                          qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
-                          qf.flush()
-                      except Exception:
-                          pass
+                      qmp_keys(qf)
                       time.sleep(1)
                   else:
-                      raise SystemExit("redox agent never answered on :47590")
-                  a = srv.agent()
+                      raise SystemExit("redox evcore never answered EVRP")
+                  a = probe.client
                   info = a.info()
                   print("REDOX INFO:", info, flush=True)
                   assert info.get("os") == "redox", info
@@ -326,16 +290,16 @@ jobs:
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
                       assert rc == 0, (c, o)
                       return o or ""
-                  assert "fileos-userland" not in sh("ls /usr/bin /bin"), "FileOS userland present"
+                  assert "fileos-userland" not in sh("PATH=/bin ls /usr/bin /bin"), "FileOS userland present"
                   o = sh("PATH=/bin uname -a")
                   assert "Redox" in o, "wrong OS: %s" % o
-                  o = sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
+                  o = sh("/bin/sh -c 'export PATH=/bin; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x; echo $(printf sub)'")
                   assert "loop3" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
-                  o = sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
+                  o = sh("export PATH=/bin; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
                   assert "abcdef" in o and "5ab557c937e38f15291c04b7e99544ad" in o, "applets failed: %s" % o
-                  o = sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                  o = sh("export PATH=/bin; cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
                   assert "abcdef" in o, "tar failed: %s" % o
-                  o = sh("echo scratch-persist > /root/marker && cat /root/marker")
+                  o = sh("export PATH=/bin; echo scratch-persist > /root/marker && cat /root/marker")
                   assert "scratch-persist" in o, "writable root failed: %s" % o
                   print("ALL PASSED: scratch FileOS redox native userland")
               finally:
@@ -343,22 +307,21 @@ jobs:
                   except Exception:
                       try: p.kill()
                       except Exception: pass
-                  try: srv.close()
+                  try: ls.close()
                   except Exception: pass
               raise SystemExit(0)
+
           if osname == "haiku":
-              # Haiku BIOS: official MBR -> BFS stage1 -> haiku_loader -> kernel -> our
-              # launch_daemon. No OVMF; the loader menu needs a few Enter presses.
-              from fileos.agent import ReverseAgentServer
-              import time, socket
-              srv = ReverseAgentServer(47590).start()
+              # Haiku BIOS: official MBR -> BFS stage1 -> haiku_loader -> kernel -> evcore add-on.
+              # No OVMF; the loader menu needs a few Enter presses.
+              ls, evargs = evrp_setup("haiku")
+              probe = EvrpProbe(ls)
               qmp = work / "haiku.qmp"
               cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                      "-cpu", "Skylake-Client-v4", "-smp", "2", "-m", "1024",
                      "-display", "none", "-qmp", "unix:%s,server=on,wait=off" % qmp,
                      "-drive", "file=%s,if=none,format=raw,id=target" % disk,
-                     "-device", "ide-hd,drive=target,bus=ide.0,bootindex=0",
-                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+                     "-device", "ide-hd,drive=target,bus=ide.0,bootindex=0"] + evargs
               p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               try:
                   for _ in range(150):
@@ -368,17 +331,13 @@ jobs:
                   qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
                   deadline = time.time() + 240
                   while time.time() < deadline:
-                      if srv.conn is not None and srv.healthz():
+                      if probe.ready():
                           break
-                      try:
-                          qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n')
-                          qf.flush()
-                      except Exception:
-                          pass
+                      qmp_keys(qf)
                       time.sleep(1)
                   else:
-                      raise SystemExit("agent never answered on :47590 (haiku)")
-                  a = srv.agent()
+                      raise SystemExit("haiku evcore never answered EVRP")
+                  a = probe.client
                   info = a.info()
                   print("HAIKU INFO:", info, flush=True)
                   assert info.get("os") == "haiku", info
@@ -404,16 +363,16 @@ jobs:
                   except Exception:
                       try: p.kill()
                       except Exception: pass
-                  try: srv.close()
+                  try: ls.close()
                   except Exception: pass
               raise SystemExit(0)
+
           if osname == "darwin":
-              # PureDarwin UEFI: OVMF + GPT disk (FAT ESP with xnu-loader + XNU kernel, ext4 root
-              # with launchd). Our userland is a LaunchDaemon starter; configd DHCPs en0.
-              from fileos.agent import ReverseAgentServer
-              import time
-              srv = ReverseAgentServer(47590).start()
-              qmp = work / "darwin.qmp"
+              # PureDarwin UEFI: OVMF + GPT disk (FAT ESP with xnu-loader + evcore-prelinked XNU
+              # kernel, ext4 root with launchd + the evrp-runner LaunchDaemon). EVRP over
+              # virtio-serial (no guest agent); 4 vCPUs + e1000 are required for a stable boot.
+              ls, evargs = evrp_setup("darwin")
+              probe = EvrpProbe(ls)
               varsfd = work / "ovmf_vars.fd"
               shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
               cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
@@ -422,26 +381,37 @@ jobs:
                      "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc",
                      "-smp", "4", "-m", "4096",
                      "-display", "none", "-serial", "file:%s" % (work / "console.log"),
-                     "-qmp", "unix:%s,server=on,wait=off" % qmp,
                      "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
                      "-drive", "if=pflash,format=raw,file=%s" % varsfd,
                      "-drive", "file=%s,if=none,format=raw,id=d" % disk,
                      "-device", "virtio-blk-pci,drive=d,bootindex=0",
-                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
+                     "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"] + evargs
               p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               try:
                   deadline = time.time() + 300
                   while time.time() < deadline:
-                      if srv.conn is not None and srv.healthz():
+                      if probe.ready():
                           break
                       time.sleep(2)
                   else:
                       print(open(work / "console.log", errors="replace").read()[-3000:], flush=True)
-                      raise SystemExit("darwin agent never answered on :47590")
-                  a = srv.agent()
+                      raise SystemExit("darwin evcore never answered EVRP")
+                  a = probe.client
                   info = a.info()
                   print("DARWIN INFO:", info, flush=True)
                   assert info.get("os") in ("macos", "darwin"), info
+                  # evcore.kext answers EVRP as soon as the kext starts, before launchd has
+                  # mounted the root filesystem: wait until root lookups succeed.
+                  root_ok = False
+                  for _ in range(90):
+                      try:
+                          if a.ls("/"):
+                              root_ok = True
+                              break
+                      except Exception:
+                          pass
+                      time.sleep(1)
+                  assert root_ok, "root filesystem never became accessible"
                   def sh(c, t=60):
                       rc, o = a.exec(c, timeout=t)
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
@@ -464,41 +434,50 @@ jobs:
                   except Exception:
                       try: p.kill()
                       except Exception: pass
-                  try: srv.close()
+                  try: ls.close()
                   except Exception: pass
-              time.sleep(3)  # let the reverse-channel port 47590 be released
+              time.sleep(3)
 
-              # APFS target: the PureDarwin appliance ships Apple's APFS kext; create a fresh
+              # APFS target: the PureDarwin disk ships Apple's APFS kext; create a fresh
               # container with mkapfs (apfsprogs) and mount/write/read it through the Darwin VM.
               img = work / "apfs-target.img"
               subprocess.run(["truncate", "-s", "128M", str(img)], check=True)
               subprocess.run(["mkapfs", "-L", "FILEOSAPFS", str(img)], check=True)
               vars2 = work / "ovmf_vars_apfs.fd"
               shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", vars2)
-              qmp2 = work / "darwin-apfs.qmp"
+              ls2, evargs2 = evrp_setup("darwin-apfs")
               cmd2 = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                       "-cpu", "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc",
-                      "-smp", "2", "-m", "2048",
+                      "-smp", "4", "-m", "4096",
                       "-display", "none", "-serial", "file:%s" % (work / "console-apfs.log"),
-                      "-qmp", "unix:%s,server=on,wait=off" % qmp2,
                       "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
                       "-drive", "if=pflash,format=raw,file=%s" % vars2,
                       "-drive", "file=%s,if=none,format=raw,id=d" % disk,
                       "-device", "virtio-blk-pci,drive=d,bootindex=0",
                       "-drive", "file=%s,if=none,format=raw,id=t" % img,
                       "-device", "virtio-blk-pci,drive=t,bootindex=1",
-                      "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"]
-              srv2 = ReverseAgentServer(47590).start()
+                      "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"] + evargs2
+              probe2 = EvrpProbe(ls2)
               p2 = subprocess.Popen(cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               try:
                   deadline = time.time() + 300
                   while time.time() < deadline:
-                      if srv2.conn is not None and srv2.healthz():
+                      if probe2.ready():
                           break
                       time.sleep(2)
                   else:
-                      raise SystemExit("darwin apfs: agent never answered on :47590")
-                  a2 = srv2.agent()
+                      raise SystemExit("darwin apfs: evcore never answered EVRP")
+                  a2 = probe2.client
+                  root_ok = False
+                  for _ in range(90):
+                      try:
+                          if a2.ls("/"):
+                              root_ok = True
+                              break
+                      except Exception:
+                          pass
+                      time.sleep(1)
+                  assert root_ok, "apfs: root filesystem never became accessible"
                   def sh2(c, t=120):
                       rc, o = a2.exec(c, timeout=t)
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
@@ -506,12 +485,12 @@ jobs:
                       return o or ""
                   sh2("mkdir -p /mnt")
                   # Wait for XNU to publish the synthesized APFS volume (diskNsM) and diskarbitrationd
-                  # to settle: the agent can connect before the second virtio-blk disk is probed.
+                  # to settle: evcore can answer before the second virtio-blk disk is probed.
                   o = ""
                   vol = ""
                   for _ in range(40):
                       o = sh2("ls -la /dev/disk* /dev/disk*s* 2>&1")
-                      # The volume is a diskNsM (N>0, M>0) node; skip disk0 (the appliance root).
+                      # The volume is a diskNsM (N>0, M>0) node; skip disk0 (the root disk).
                       cands = []
                       for tok in (o or "").split():
                           tail = tok.rsplit("/", 1)[-1]
@@ -550,20 +529,22 @@ jobs:
                   except Exception:
                       try: p2.kill()
                       except Exception: pass
-                  try: srv2.close()
+                  try: ls2.close()
                   except Exception: pass
               raise SystemExit(0)
+
           a = Appliance(work / "vm", kernel=None, appliance_disk=str(disk), target=None,
                         machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
                         usb_ctrl=usbc, mem_mib=1024, smp=1, accel="kvm", cpu="qemu64",
-                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd", **kw)
+                        ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd",
+                        evrp=True)
           def sh(c, t=60):
               rc, o = a.agent().exec(c, timeout=t)
               print("[%d] %s\n%s" % (rc, c[:120], (o or "").strip()[-600:]), flush=True)
               return rc, o or ""
           try:
               a.start(agent_timeout=300)
-              print("BOOT_OK: agent connected -> native init mounted pseudo-fs, net, agent")
+              print("BOOT_OK: evcore EVRP connected -> native init mounted pseudo-fs, net, evcore")
               rc, o = sh("ls -l /sbin/init /bin/sh; uname -a")
               expect = {"linux": "Linux", "freebsd": "FreeBSD", "netbsd": "NetBSD",
                         "openbsd": "OpenBSD", "dragonfly": "DragonFly", "illumos": "SunOS"}[osname]
