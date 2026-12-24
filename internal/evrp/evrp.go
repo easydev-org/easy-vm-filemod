@@ -477,26 +477,16 @@ func (c *Client) ExecArgs(argv []string, shell, cwd string, env []string, timeou
 	if timeout <= 0 {
 		deadline = time.Now().Add(30 * time.Minute)
 	}
-	var lastPollErr error
-	consecErrs := 0
 	for {
 		jreq := putU64(nil, pid)
 		jreq = append(jreq, 0) // wait=0
-		jb, err := c.roundtrip(KindJob, jreq, 60*time.Second)
+		// Do NOT resend the request on a slow reply: the guest frees a finished job slot
+		// as soon as it answers, so a resend would get ESRCH. Wait longer for the reply
+		// instead (a guest busy in a ZFS ioctl can take ~1 min to answer a poll).
+		jb, err := c.roundtrip(KindJob, jreq, 5*time.Minute)
 		if err != nil {
-			// A single slow poll (e.g. a ZFS/zpool ioctl briefly holding the guest CPU) can
-			// exceed the per-poll deadline while the guest job is still alive. Retry a few
-			// times before giving up, but never past the overall command deadline.
-			lastPollErr = err
-			consecErrs++
-			if consecErrs <= 3 && time.Now().Before(deadline) {
-				time.Sleep(500 * time.Millisecond)
-				continue
-			}
 			return -1, "", err
 		}
-		lastPollErr = nil
-		consecErrs = 0
 		jo := 0
 		jrc, jo, err := getI32(jb, jo)
 		if err != nil {
@@ -526,9 +516,6 @@ func (c *Client) ExecArgs(argv []string, shell, cwd string, env []string, timeou
 		}
 		if time.Now().After(deadline) {
 			_, _ = c.roundtrip(KindKill, putU64(nil, pid), 10*time.Second)
-			if lastPollErr != nil {
-				return -1, string(stdout) + string(stderr), lastPollErr
-			}
 			return -1, string(stdout) + string(stderr), errors.New("evrp exec: timeout")
 		}
 		time.Sleep(50 * time.Millisecond)
