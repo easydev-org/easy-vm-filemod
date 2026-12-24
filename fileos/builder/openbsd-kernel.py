@@ -137,7 +137,7 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
                 _fetch(shim_base + rel, dest)
         core = shim_dir / "virtio_core_kmod.o"
         if not core.exists() or core.stat().st_size == 0:
-            rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
+            rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-serial-v1")
             _fetch("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/evcore-openbsd-virtio_core_kmod.o" % rel, core)
         for src, dst in ((shim_dir / "evcore.c", "/tmp/evcore.c"),
                          (shim_dir / "evcore_abi.h", "/tmp/evcore_abi.h"),

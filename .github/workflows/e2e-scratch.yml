@@ -77,7 +77,7 @@ jobs:
           set -eu
           mkdir -p work/kernels work/evcore work/support
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
-          gh release download evcore-v1 -R "${{ github.repository }}" -D work/evcore --clobber
+          gh release download evcore-serial-v1 -R "${{ github.repository }}" -D work/evcore --clobber
           case "$OS" in
             freebsd|netbsd)
               # FreeBSD/NetBSD UFS2 needs FreeBSD's bootstrap makefs (fs_sblockloc=65536);

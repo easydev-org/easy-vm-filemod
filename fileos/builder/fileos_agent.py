@@ -12,7 +12,7 @@ import time
 import urllib.request
 
 # easy-vm-virtio EVRP drivers (separate release tag).
-EVCORE_RELEASE = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
+EVCORE_RELEASE = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-serial-v1")
 EVCORE_BASE = ("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/" % EVCORE_RELEASE)
 EVCORE_ASSETS = {
     "linux": "evcore-linux-amd64.ko",
