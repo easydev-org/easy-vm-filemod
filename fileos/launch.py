@@ -296,6 +296,9 @@ class Appliance:
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         if not wait_agent:
             # installer/console-driven boot: no guest channel yet. Wait for the qmp socket only.
+            # Keep the EVRP chardev connected if the guest comes up later.
+            self._evrp_client = None
+            self._evrp_conn = None
             self._wait_qmp(timeout=30)
             return self
         deadline = time.time() + agent_timeout
@@ -433,8 +436,9 @@ class Appliance:
         if self.proc is None:
             return
         try:
-            self.agent().shutdown()
-        except Exception:  # noqa: BLE001
+            if self._evrp_client is not None:
+                self._evrp_client.shutdown()
+        except BaseException:  # noqa: BLE001
             pass
         if self._evrp_client is not None:
             try:
