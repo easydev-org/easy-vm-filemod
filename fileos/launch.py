@@ -210,9 +210,11 @@ class Appliance:
             # the appliance disk: the firmware boots its OWN bootloader (index 0).
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "virtio-blk-pci,drive=appl,bootindex=0",
+            # A guest NIC is not used for host control (EVRP is virtio-serial), but firmware-mode
+            # appliances (notably illumos) expect one to be present at boot; keep it.
+            "-netdev", "user,id=nic0",
+            "-device", "%s,netdev=nic0" % (self.nic or "virtio-net-pci"),
         ]
-        if self.nic:
-            argv += ["-netdev", "user,id=nic0", "-device", "%s,netdev=nic0" % self.nic]
         extra = list(self.extra)
         if self.hotplug_usb:
             # one USB controller; the target is hot-added as usb-storage later (umass/ehci for DragonFly).
