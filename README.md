@@ -18,16 +18,18 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 ## From-scratch FileOS (9 OS)
 
 `fileos/builder/fileos_scratch.py <os>` builds a disk for any of the 9 OSes from an empty disk
-using each OS's **native userland** (init, shell, coreutils, DHCP client). There is no
-self-written FileOS userland: the only FileOS binary in the guest is the Rust
-`easy-hypervisor-agent`. Each OS uses its own native, non-COW, writable root filesystem
+using each OS's **native userland** (init, shell, coreutils). There is no self-written FileOS
+userland and no guest agent: the only FileOS component in the guest is the easy-vm-virtio
+`evcore` EVRP driver (kernel module / add-on / userspace scheme, plus `evcore.kext` on Darwin),
+and the host talks EVRP over a virtio-serial port with no guest network. Each OS uses its own
+native, non-COW, writable root filesystem
 (Linux ext4, FreeBSD UFS2, NetBSD FFSv2/UFS2, OpenBSD FFS/UFS1, DragonFly UFS1, illumos UFS1,
 RedoxFS, BFS, ext4); `/etc`, `/var` and `/root` stay on the writable root, with no tmpfs/mfs
 overlay of those directories.
 
 | OS | native userland | boot layout |
 |---|---|---|
-| linux | static busybox (init + ash + applets + udhcpc) | 64 MiB ESP: GRUB2 standalone + bzImage; ext4 root |
+| linux | static busybox (init + ash + applets) | 64 MiB ESP: GRUB2 standalone + bzImage; ext4 root |
 | freebsd | native /sbin/init, /bin/sh, ifconfig, dhclient, awk/sed/bsdtar | loader.efi + kernel on ESP; UFS2 root |
 | netbsd | native /sbin/init, /bin/sh, ifconfig, dhcpcd, tar | bootx64.efi on ESP; FFSv2/UFS2 root (`/netbsd` + `boot.cfg` on root) |
 | openbsd | native /sbin/init, ksh, ifconfig, dhcpleased, tar | BOOTX64.EFI on ESP; OpenBSD FFS/UFS1 root with disklabel in its system area |
@@ -37,9 +39,14 @@ overlay of those directories.
 | haiku | native launch_daemon/net_server + bash/coreutils/sed/grep/awk/tar from r1beta5 packages | BIOS MBR + BFS v2 root at LBA 12288 (stage1 in block 0) |
 | darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | PureDarwin GPT image (ESP + ext4 root); only a LaunchDaemon plist is added |
 
-Each OS's own `/etc/rc` (BSD), `/etc/rc.fileos` (Linux/illumos/Redox) or launch_daemon job
-(Haiku/Darwin) brings up the network with the OS's own DHCP client and starts
-`/usr/local/bin/easy-hypervisor-agent -connect 10.0.2.2:47590`.
+Each OS loads `evcore` with its native mechanism: `insmod` in `/etc/rc.fileos` (Linux),
+`evcore_load="YES"` in the FreeBSD loader.conf, `modload` (NetBSD, illumos `modload` +
+`devfsadm`), `kldload` (DragonFly; the support bundle ships the DragonFly `kldload` binary),
+built into the OpenBSD kernel, the `evcore` userspace scheme service via `/etc/rc.fileos`
+(Redox), a kernel add-on under `/boot/system/add-ons/kernel/drivers` (Haiku), and
+`evcore.kext` prelinked into the XNU kernel + a tiny launchd runner for EXEC (Darwin). Host
+control is EVRP over `virtio-serial-pci-non-transitional` port `fileos`; no guest
+DHCP/network is needed.
 
 Size optimization (all applied at build time in `fileos_scratch.py`): ELF executables/shared
 objects are trimmed to their `PT_LOAD` segments where the OS loader tolerates it (BSD native
@@ -69,8 +76,11 @@ illumos, redox, haiku, darwin]`). Native runtime support bundles live in release
 `illumos-support.tar.zst` (OmniOS r151060 bloated userland + kernel modules),
 `redox-support.tar.zst` (bootloader/bootstrap/kernel + native Redox root tree + initfs +
 host `redoxfs-ar`/`redox-initfs-ar`), `haiku-support.tar.zst` (stage1/MBR + `bfs_shell` +
-native Haiku runtime tree, shell/tools, ICU/OpenSSL/libcurl libs). Kernels and agents come from
-release `kernels-v1` / `agents-v1`.
+native Haiku runtime tree, shell/tools, ICU/OpenSSL/libcurl libs). Kernels come from
+`kernels-v1`; the EVRP drivers (`evcore-*`, `puredarwin-kernel-evrp.zst`) come from
+`evcore-v1`. The scratch builders use the kernels matching the drivers: `linux-microvm-bzImage`
+(matches the `evcore-linux-amd64.ko` vermagic), `netbsd-netbsd-MICROVM` (MODULAR),
+`dragonfly-kernel`, `redox-redox-kernel` (0.9, matches `evcore-redox09-amd64`).
 
 ### Redox OS 0.9 (UEFI, RedoxFS v6)
 
@@ -80,9 +90,9 @@ only reads RedoxFS). The support bundle carries the kernel, bootstrap, bootloade
 Redox runtime deamons (`pcid`, `smolnetd`, `dnsd`, `dhcpd`, `e1000d`/`virtio-netd`), the official
 Redox userland (bash, coreutils multi-call binary + all applets, ion/ksh, grep, findutils,
 tar, gzip), the minimal initfs image and host `redoxfs-ar` / `redox-initfs-ar` tools. The
-builder appends `/usr/bin/bash /etc/rc.fileos` to initfs `/etc/init.rc`; the script runs
-`pcid`, `smolnetd`, `dnsd`, `dhcpd -b` and then the agent. Redox's shell only resolves
-executables when `PATH` contains a single directory, so `init.rc` exports `PATH=/bin`.
+builder appends `/usr/bin/bash /etc/rc.fileos` to initfs `/etc/init.rc`; the script starts
+the `evcore` userspace scheme service (EVRP); no netstack/DHCP is needed. Redox's shell only
+resolves executables when `PATH` contains a single directory, so `init.rc` exports `PATH=/bin`.
 In the e2e VMs the Redox disk must be attached as AHCI (`ide-hd` on `ich9-ahci`), not
 virtio-blk: Redox 0.9's `virtio-blkd` panics on partition enumeration of the boot disk; the
 bootloader's resolution menu also needs an Enter keypress (sent via QMP).
@@ -101,9 +111,9 @@ AHCI/virtio storage, random bus manager, the network stack + ipro1000/virtio_net
 null/zero/console, native servers launch_daemon/net_server/registrar/debug_server/mount_server,
 and native bash/coreutils/sed/grep/gawk/tar/gzip/findutils). The builder packs the tree into a
 fresh BFS image with `bfs_shell`, merges the `home/config/settings/kernel/drivers/kernel`
-serial-debug settings, and starts the agent from a launch_daemon job
-(`system/settings/launch/fileos-agent` with one `launch` value per argument). `net_server` does
-DHCP on the first `/dev/net` device. Measured `.raw.zst`: ~17 MB.
+serial-debug settings, and installs the legacy kernel add-on `evcore` at
+`system/add-ons/kernel/drivers/{bin,dev}/evcore` (EVRP; no userspace daemon/network needed).
+Measured `.raw.zst`: ~17 MB.
 
 ### Darwin (PureDarwin x86_64 minimal, MPL-2.0 OR BSD-2-Clause)
 
@@ -119,11 +129,14 @@ The image is a GPT disk: a FAT ESP with `EFI/BOOT/BOOTX64.EFI` (`xnu-loader`) + 
 `/sbin/launchd` as PID 1. The builder keeps the kernel, bootloader and PureDarwin userland
 unchanged, and injects into the ext4 root with `debugfs` (no mount, no Nix):
 
-- `/usr/local/bin/easy-hypervisor-agent` — the Darwin x86_64 agent (the only FileOS binary);
-- `/System/Library/LaunchDaemons/org.fileos.starter.plist` — a `RunAtLoad`+`KeepAlive`
-  LaunchDaemon running native `/bin/sh -c '...'` that waits for `ipconfig getifaddr en0`
-  (PureDarwin's `configd` does DHCP), sets `/etc/resolv.conf`, starts the agent and stays
-  alive.
+- the ESP `EFI/BOOT/kernel` (prelinked XNU kernel collection) is replaced with the
+  `puredarwin-kernel-evrp.zst` asset from `evcore-v1`, which is the same PureDarwin minimal
+  kernel/kext set plus `evcore.kext` (`IOPCIPrimaryMatch` broad 1af4:1040..107f so the existing
+  `IOVirtIOBlock` still binds the root disk; the kext only claims 1af4:1043 for EVRP);
+- `/bin/fileos-evrp-runner` + `/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist` —
+  a `RunAtLoad`+`KeepAlive` LaunchDaemon running native `/bin/sh` that executes the
+  `/tmp/evcore-todo-*` script markers written by `evcore.kext` (PureDarwin's launchd registers
+  no UND server, so the kernel's `KUNCExecute` fails). No agent binary or starter plist.
 
 ## Appliance disks
 

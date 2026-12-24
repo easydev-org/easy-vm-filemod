@@ -1,9 +1,8 @@
-"""Fetch the FileOS Rust agent (`easy-hypervisor-agent`) and its runtime libs from the
-`agents-v1` release of easydev-org/easy-vm-filemod.
+"""Fetch the FileOS EVRP driver (`evcore`, from easy-vm-virtio) and legacy agent assets.
 
-Every FileOS appliance runs the Rust reverse-channel agent (protobuf v2) that dials
-`10.0.2.2:47590`; the binaries are published once as release assets (built by
-easydev-org/easy-hypervisor-agent's CI) so the disk builders only download them.
+The appliance and from-empty-disk builders now use EVRP (`evcore`, release `evcore-v1`)
+as the only guest control channel.  The `agents-v1` fetch helper is kept only for legacy
+callers that still reference the retired Rust reverse-channel agent.
 """
 from __future__ import annotations
 
