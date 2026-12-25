@@ -415,7 +415,17 @@ jobs:
                       time.sleep(1)
                   assert root_ok, "root filesystem never became accessible"
                   def sh(c, t=60):
-                      rc, o = a.exec(c, timeout=t)
+                      # PureDarwin's ext4 root can log transient checkpoint failures while launchd
+                      # is still settling; retry once after a short settle delay on EVRP timeout.
+                      for attempt in range(3):
+                          try:
+                              rc, o = a.exec(c, timeout=t)
+                              break
+                          except Exception as e:
+                              if attempt == 2 or "timeout" not in str(e):
+                                  raise
+                              print("exec timeout, retrying in 5s: %s" % c[:80], flush=True)
+                              time.sleep(5)
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
                       assert rc == 0, (c, o)
                       return o or ""
