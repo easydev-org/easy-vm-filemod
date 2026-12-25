@@ -1714,7 +1714,11 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     helper = tree / "usr/lib/fs/ufs/mount"
     if real_ufs_mount.is_file() and real_ufs_mount.stat().st_size > 1024:
         helper.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(real_ufs_mount, helper)
+        same = helper.is_symlink() and helper.resolve() == real_ufs_mount.resolve()
+        if not same and helper.resolve() != real_ufs_mount.resolve():
+            if helper.is_symlink() or helper.exists():
+                helper.unlink()
+            shutil.copy2(real_ufs_mount, helper)
         helper.chmod(0o755)
     (tree / "etc/vfstab").write_text(
         "/devices/pci@0,0/pci1af4,2@2/blkdev@0,0:b - / ufs 1 no -\n")
