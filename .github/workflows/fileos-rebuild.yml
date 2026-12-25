@@ -114,22 +114,27 @@ jobs:
           gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p "$OS-support.tar.zst"
           zstd -dc "work/support/$OS-support.tar.zst" | tar xf - -C work/support
           rm -f "work/support/$OS-support.tar.zst"
-          # host bootstrap tools used by the UFS/FFS builders
+          # host bootstrap tools used by the UFS/FFS builders (the builder looks for them in
+          # the work dir = parent of work/<os>; also copy into the support dir)
           case "$OS" in
             freebsd|netbsd)
-              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'freebsd-makefs-linux-amd64'
-              chmod +x work/support/freebsd-makefs-linux-amd64 ;;
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'freebsd-makefs-linux-amd64'
+              chmod +x work/freebsd-makefs-linux-amd64
+              cp work/freebsd-makefs-linux-amd64 work/support/ ;;
           esac
           case "$OS" in
             netbsd)
-              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'netbsd-mount_ffs-linux-amd64'
-              chmod +x work/support/netbsd-mount_ffs-linux-amd64 ;;
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'netbsd-mount_ffs-linux-amd64'
+              chmod +x work/netbsd-mount_ffs-linux-amd64
+              cp work/netbsd-mount_ffs-linux-amd64 work/support/ ;;
             openbsd)
-              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'openbsd-mount_ffs-linux-amd64'
-              chmod +x work/support/openbsd-mount_ffs-linux-amd64 ;;
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'openbsd-mount_ffs-linux-amd64'
+              chmod +x work/openbsd-mount_ffs-linux-amd64
+              cp work/openbsd-mount_ffs-linux-amd64 work/support/ ;;
             dragonfly)
-              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'dragonfly-mount_ufs-linux-amd64'
-              chmod +x work/support/dragonfly-mount_ufs-linux-amd64 ;;
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work --clobber -p 'dragonfly-mount_ufs-linux-amd64'
+              chmod +x work/dragonfly-mount_ufs-linux-amd64
+              cp work/dragonfly-mount_ufs-linux-amd64 work/support/ ;;
           esac
           ls -la work/support | head -30
 
