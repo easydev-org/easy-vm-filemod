@@ -1158,7 +1158,7 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     (tree / "sbin/modload").chmod(0o755)
     _bsd_common_rc(tree, dev_mode="static", tmpfs="tmpfs", dhcp="dhcpcd", interface_guess="vioif0",
                    remount_rw=True,
-                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 2>/dev/null) || true",
+                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 sd0 sd1 sd2 sd3 2>/dev/null) || true",
                                  "sleep 2",
                                  "/sbin/modload /usr/local/bin/evcore.kmod >/dev/console 2>&1 || true",
                                  "echo EVCORE_LOADED > /dev/console"])
@@ -1318,7 +1318,7 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     # writable FFS root. Static dev nodes (0,0 console, 2,2 null) come from the makefs spec.
     _bsd_common_rc(tree, dev_mode="static", tmpfs="mfs", dhcp="dhcpleased", interface_guess="vio0",
                    remount_rw=True,
-                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 2>/dev/null) || true",
+                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 sd0 sd1 sd2 sd3 2>/dev/null) || true",
                                  "echo EVCORE_BUILTIN > /dev/console"])
     mffs = next((p for p in (support / "mount_ffs", work / "openbsd-mount_ffs-linux-amd64",
                              work.parent / "openbsd-mount_ffs-linux-amd64", work.parent.parent / "openbsd-mount_ffs-linux-amd64",

@@ -164,7 +164,7 @@ class Editor:
                     # illumos needs devfsadm to materialise /dev nodes for a newly enumerated
                     # USB disk. `-C` only CLEANS stale nodes; a bare `devfsadm` CREATES the new ones —
                     # run both, every round (idempotent) until the disk shows up.
-                    self.run("/usr/sbin/devfsadm -C 2>/dev/null; /usr/sbin/devfsadm 2>/dev/null; true",
+                    self.run("/usr/sbin/devfsadm -C 2>/dev/null; /usr/sbin/devfsadm -c disk 2>/dev/null; true",
                              timeout=60)
                 now = set(self._guest_disk_list())
             except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)

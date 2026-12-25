@@ -254,7 +254,7 @@ func (e *Editor) discoverDevice(baseline map[string]bool) (string, error) {
 	for time.Now().Before(deadline) {
 		if !first && e.FS.OS == "illumos" {
 			// `devfsadm` creates the nodes; `-C` (clean) can hang while a USB disk is attached.
-			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm 2>/dev/null; true", 90*time.Second)
+			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm -c disk 2>/dev/null; true", 90*time.Second)
 		}
 		first = false
 		now := e.diskSet()
@@ -475,10 +475,12 @@ func (e *Editor) Mkfs(label, extra string) error {
 	case "ffs":
 		if e.FS.OS == "netbsd" {
 			raw := strings.Replace(dev, "/dev/", "/dev/r", 1)
-			cmd = fmt.Sprintf("disklabel -rw %s auto 2>/dev/null || true; newfs%s %sa%s", raw, lab, raw, x)
+			base := strings.TrimPrefix(dev, "/dev/")
+			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa 2>/dev/null || true); disklabel -rw %s auto 2>/dev/null || true; newfs%s %sa%s", base, base, raw, lab, raw, x)
 		} else { // openbsd
 			r := strings.Replace(dev, "/dev/sd", "/dev/rsd", 1)
-			cmd = fmt.Sprintf("disklabel -w -A %sc auto; newfs%s %sa%s", r, lab, r, x)
+			base := strings.TrimPrefix(dev, "/dev/")
+			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa %sc 2>/dev/null || true); disklabel -w -A %sc auto; newfs%s %sa%s", base, base, base, r, lab, r, x)
 		}
 	case "ufs", "ufs2":
 		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
