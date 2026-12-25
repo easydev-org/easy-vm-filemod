@@ -478,7 +478,8 @@ jobs:
               print("=== chroot PASSED ===")
               # fs: 用内存盘测 current root 上的 mkfs/mount/write 能力 (各 OS 原生)
               FS={
-               "linux":"dd if=/dev/zero of=/tmp/e.img bs=1M count=32 2>/dev/null; mkfs.ext4 -q -F /tmp/e.img && mkdir -p /mnt/t && mount -o loop /tmp/e.img /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; rm -f /tmp/e.img",
+               # musl util-linux mount -o loop does not auto-attach (needs losetup first)
+               "linux":"dd if=/dev/zero of=/tmp/e.img bs=1M count=32 2>/dev/null; /sbin/losetup /dev/loop0 /tmp/e.img && mkfs.ext4 -q -F /dev/loop0 && mkdir -p /mnt/t && mount /dev/loop0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && /sbin/losetup -d /dev/loop0 && echo FS_OK; rm -f /tmp/e.img",
                "netbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vndconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vndconfig -u vnd0; rm -f /tmp/e.img",
                "openbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vnconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vnconfig -u vnd0; rm -f /tmp/e.img",
                "freebsd":"dd if=/dev/zero of=/tmp/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /tmp/e.img >/dev/null 2>&1; newfs -U /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /tmp/e.img",

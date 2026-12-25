@@ -1147,7 +1147,8 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     (tree / "sbin/modload").chmod(0o755)
     _bsd_common_rc(tree, dev_mode="static", tmpfs="tmpfs", dhcp="dhcpcd", interface_guess="vioif0",
                    remount_rw=True,
-                   evcore_lines=["sleep 2",
+                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 2>/dev/null) || true",
+                                 "sleep 2",
                                  "/sbin/modload /usr/local/bin/evcore.kmod >/dev/console 2>&1 || true",
                                  "echo EVCORE_LOADED > /dev/console"])
     mffs = next((p for p in (support / "mount_ffs", work / "netbsd-mount_ffs-linux-amd64",
@@ -1300,7 +1301,9 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     # OpenBSD has no tmpfs: mount_mfs is only used for /tmp; /etc, /var and /root stay on the
     # writable FFS root. Static dev nodes (0,0 console, 2,2 null) come from the makefs spec.
     _bsd_common_rc(tree, dev_mode="static", tmpfs="mfs", dhcp="dhcpleased", interface_guess="vio0",
-                   remount_rw=True, evcore_lines=["echo EVCORE_BUILTIN > /dev/console"])
+                   remount_rw=True,
+                   evcore_lines=["(cd /dev && sh MAKEDEV vnd0 vnd1 2>/dev/null) || true",
+                                 "echo EVCORE_BUILTIN > /dev/console"])
     mffs = next((p for p in (support / "mount_ffs", work / "openbsd-mount_ffs-linux-amd64",
                              work.parent / "openbsd-mount_ffs-linux-amd64", work.parent.parent / "openbsd-mount_ffs-linux-amd64",
                              pathlib.Path("work/openbsd-mount_ffs-linux-amd64"),
@@ -1863,7 +1866,10 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
             q.write_text("")
     say("illumos ufs tree")
     _optimize_illumos_boot_archive(tree / "platform/i86pc/amd64/boot_archive")
-    _optimize_tree(tree)
+    # illumos ld.so resolves symbols via section headers (.SUNW_ldynsym/.dynsym); truncating
+    # ELF section headers (the Linux/BSD strip optimisation) breaks every dynamically linked
+    # binary in the guest (_umem_* / libmapmalloc failures), so keep illumos ELFs intact.
+    _optimize_tree(tree, strip=False)
     root_mib = 400
     rootimg = work / "illumos-root.ufs"
     # illumos struct direct / superblock differ from 4.4BSD; makefs UFS1 + patch works and
