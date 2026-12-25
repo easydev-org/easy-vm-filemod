@@ -202,7 +202,8 @@ jobs:
                          "-drive", "file=%s,if=none,format=raw,id=d" % disk,
                          "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0",
                          "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
-                         "-device", "ide-hd,drive=t,bus=ahci.1"] + evargs
+                         "-device", "ide-hd,drive=t,bus=ahci.1",
+                         "-device", "qemu-xhci,id=xhci"] + evargs
               elif osname == "haiku":
                   cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                          "-cpu", cpu, "-smp", "2", "-m", "1024", "-display", "none",
@@ -317,6 +318,29 @@ jobs:
                       sh("export PATH=/bin; echo scratch-persist > /root/marker && cat /root/marker")
                       o = sh("export PATH=/bin; ls /scheme/disk.pci-00-00-03.0_ahci")
                       assert "1" in o, "second AHCI disk not visible: %s" % o
+                      # USB hotplug: attach a RedoxFS image as usb-storage on the xHCI bus at
+                      # runtime; pcid loads xhcid -> usbscsid and exposes /scheme/disk.usb-... .
+                      hp = work / "hp.redoxfs"
+                      subprocess.run(["truncate", "-s", "64M", str(hp)], check=True)
+                      subprocess.run([str(pathlib.Path("tools/hostfs/redoxfs-tool").resolve()), "mkfs",
+                                      str(hp)], check=True)
+                      print("redox: attaching usb-storage on xhci", flush=True)
+                      qmp({"execute": "blockdev-add", "arguments": {"driver": "raw", "node-name": "hp0",
+                           "file": {"driver": "file", "filename": str(hp)}}})
+                      qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
+                           "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
+                      dev = ""
+                      for _ in range(20):
+                          o = sh("export PATH=/bin; ls /scheme 2>&1")
+                          for tok in o.split():
+                              if tok.startswith("disk.usb-"):
+                                  dev = "/scheme/" + tok
+                          if dev: break
+                          time.sleep(2)
+                      assert dev, "hotplug usb-storage scheme not found: %s" % o
+                      sh("export PATH=/bin; mkdir -p /mnt; /usr/bin/redoxfs %s/0 /mnt >/tmp/redoxfs.log 2>&1 & sleep 4; echo hotplug-persist > /mnt/marker.txt; cat /mnt/marker.txt; ls /mnt" % dev)
+                      sh("export PATH=/bin; cat /mnt/marker.txt")
+                      print("=== USB hotplug RedoxFS PASSED ===")
                   elif osname == "haiku":
                       sh("/boot/system/bin/sh -c 'export PATH=/boot/system/bin:$PATH; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
                       sh("export PATH=/boot/system/bin:$PATH; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
