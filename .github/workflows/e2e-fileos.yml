@@ -278,7 +278,10 @@ jobs:
                       print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
                       assert rc == 0, (c, o)
                       return o or ""
-                  o = sh("uname -a")
+                  if osname == "redox":
+                      o = sh("export PATH=/bin; uname -a")
+                  else:
+                      o = sh("uname -a")
                   expect = {"redox": "Redox", "haiku": "Haiku", "darwin": "Darwin"}[osname]
                   assert expect in o, "wrong OS (want %s): %s" % (expect, o)
                   print("=== EVRP OK (profile=%s cpu=%s) ===" % (os.environ.get("PROFILE"), os.environ.get("CPU")))
