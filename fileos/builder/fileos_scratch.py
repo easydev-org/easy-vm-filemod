@@ -1814,6 +1814,8 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         "ifconfig lo0 plumb\n"
         "ifconfig lo0 127.0.0.1 up\n"
         "echo FILEOS_RC_DAEMONS\n"
+        "/usr/sbin/modload /kernel/drv/amd64/zfs >/tmp/zfs.log 2>&1 || true\n"
+        "/usr/sbin/devfsadm -i zfs >>/tmp/zfs.log 2>&1 || true\n"
         "/usr/sbin/modload /kernel/drv/amd64/evcore >/tmp/evcore.log 2>&1 || true\n"
         "/usr/sbin/devfsadm -i evcore >>/tmp/evcore.log 2>&1 || true\n"
         "sleep 2\n"
@@ -1870,7 +1872,7 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     # ELF section headers (the Linux/BSD strip optimisation) breaks every dynamically linked
     # binary in the guest (_umem_* / libmapmalloc failures), so keep illumos ELFs intact.
     _optimize_tree(tree, strip=False)
-    root_mib = 400
+    root_mib = 560
     rootimg = work / "illumos-root.ufs"
     # illumos struct direct / superblock differ from 4.4BSD; makefs UFS1 + patch works and
     # the illumos kernel/loader can read it (verified in KVM).
