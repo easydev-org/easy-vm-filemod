@@ -1869,6 +1869,9 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         "ipadm create-addr -t -T static -a 10.0.2.15/24 $IF/v4 >>/tmp/net.log 2>&1\n"
         "route add default 10.0.2.2 >>/tmp/net.log 2>&1\n"
         "echo FILEOS_RC_NET\n"
+        # materialise /dev/dsk + /dev/rdsk nodes for the boot disk so the attached-target
+        # baseline is non-empty (hotplug discovery then only sees the new USB disk).
+        "/usr/sbin/devfsadm -c disk >/tmp/devfsadm.log 2>&1 || true\n"
         "while true; do sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)
     # UFS root can hold the real loader files, forth scripts and dev symlinks that the
