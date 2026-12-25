@@ -188,6 +188,14 @@ jobs:
               if osname == "redox":
                   varsfd = work / "ovmf_vars.fd"
                   shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+                  # USB RedoxFS disk attached at boot: the Redox 0.9 xhcid enumerates USB only at
+                  # probe time (rc.fileos starts pcid), so the disk must exist before pcid probes
+                  # xHCI. Avoids invoking EVRP EXEC to fork pcid at runtime (relibc panic on some
+                  # CPU models).
+                  hp = work / "hp.redoxfs"
+                  subprocess.run(["truncate", "-s", "64M", str(hp)], check=True)
+                  subprocess.run([str(pathlib.Path("tools/hostfs/redoxfs-tool").resolve()), "mkfs",
+                                  str(hp)], check=True)
                   cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                          "-cpu", cpu, "-smp", "2", "-m", "1024",
                          "-display", "none", "-vga", "std",
@@ -200,7 +208,9 @@ jobs:
                          "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0",
                          "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
                          "-device", "ide-hd,drive=t,bus=ahci.1",
-                         "-device", "qemu-xhci,id=xhci"] + evargs
+                         "-device", "qemu-xhci,id=xhci",
+                         "-drive", "file=%s,if=none,format=raw,id=hp0" % hp,
+                         "-device", "usb-storage,bus=xhci.0,drive=hp0,id=usb-hp0"] + evargs
               elif osname == "haiku":
                   cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
                          "-cpu", cpu, "-smp", "2", "-m", "1024", "-display", "none",
@@ -315,24 +325,11 @@ jobs:
                       sh("export PATH=/bin; echo scratch-persist > /root/marker && cat /root/marker")
                       o = sh("export PATH=/bin; ls /scheme/disk.pci-00-00-03.0_ahci")
                       assert "1" in o, "second AHCI disk not visible: %s" % o
-                      # USB storage on xHCI: the Redox 0.9 xhcid driver only enumerates USB
-                      # devices once at probe time (no Port Status Change hotplug handling), so
-                      # attach a RedoxFS image as usb-storage, then start the native pcid spawner
-                      # (pcid.d/xhcid.toml -> xhcid -> usbscsid), which exposes /scheme/disk.usb-... .
+                      # USB storage on xHCI: the Redox 0.9 xhcid driver enumerates USB devices
+                      # only at probe time; the usb-storage disk was attached at QEMU launch,
+                      # and rc.fileos already started pcid (xhcid -> usbscsid), so the scheme
+                      # /scheme/disk.usb-... is already present.
                       hp = work / "hp.redoxfs"
-                      subprocess.run(["truncate", "-s", "64M", str(hp)], check=True)
-                      subprocess.run([str(pathlib.Path("tools/hostfs/redoxfs-tool").resolve()), "mkfs",
-                                      str(hp)], check=True)
-                      print("redox: attaching usb-storage on xhci", flush=True)
-                      qmp({"execute": "blockdev-add", "arguments": {"driver": "raw", "node-name": "hp0",
-                           "file": {"driver": "file", "filename": str(hp)}}})
-                      qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
-                           "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
-                      time.sleep(2)
-                      # Start pcid without blocking the EVRP shell (a long `& sleep 8` job
-                      # raced with evcore's fork under Skylake/EPYC CPU models).
-                      sh("export PATH=/bin; /usr/bin/pcid /etc/pcid.d/ >/tmp/pcid.out 2>&1 &")
-                      time.sleep(8)
                       dev = ""
                       for _ in range(20):
                           o = sh("export PATH=/bin; ls /scheme 2>&1")
