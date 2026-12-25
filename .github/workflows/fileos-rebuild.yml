@@ -41,7 +41,7 @@ jobs:
           M=$(python3 - <<'PY'
           import json, os
           only = (os.environ.get("ONLY") or "").strip()
-          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos"]
+          all_os = ["linux", "netbsd", "openbsd", "freebsd", "dragonfly", "illumos", "redox", "haiku", "darwin"]
           sel = [only] if only else all_os
           if only and only not in all_os:
               raise SystemExit("unknown os: %s" % only)
@@ -56,7 +56,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 7
+      max-parallel: 9
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +66,7 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd mtools dosfstools e2fsprogs \
-            grub-efi-amd64-bin grub-common xorriso curl openssh-client
+            grub-efi-amd64-bin grub-common xorriso curl openssh-client gdisk makefs genisoimage apfsprogs
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
           [ -e /dev/kvm ] || { echo "::error::/dev/kvm 不存在"; exit 1; }
@@ -91,10 +91,14 @@ jobs:
             openbsd)   cp work/kernels/openbsd-bsd work/kernel ;;
             dragonfly) cp work/kernels/dragonfly-kernel work/kernel ;;
             illumos)   : ;;  # disk carries the self-built r151060 unix + matching modules
+            redox)     cp work/kernels/redox-redox-kernel work/kernel ;;
+            haiku)     cp work/kernels/haiku-haiku-kernel_x86_64 work/kernel ;;
+            darwin)    curl -fsSL -o work/kernel "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst" ;;
           esac
           ls -la work/kernel* 2>/dev/null || true
 
       - name: 拉取旧 FileOS 盘（作为原生工具 builder）
+        if: ${{ !contains(fromJson('["redox","haiku","darwin"]'), matrix.os) }}
         env:
           GH_TOKEN: ${{ github.token }}
           OS: ${{ matrix.os }}
@@ -117,6 +121,19 @@ jobs:
               got.rename(raw)
           print("old disk:", raw, raw.stat().st_size)
           PY
+
+      - name: 拉取 from-empty-disk support（redox/haiku）
+        if: ${{ matrix.os == 'redox' || matrix.os == 'haiku' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          mkdir -p work/support
+          gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p "$OS-support.tar.zst"
+          zstd -dc "work/support/$OS-support.tar.zst" | tar xf - -C work/support
+          rm -f "work/support/$OS-support.tar.zst"
+          ls -la work/support | head
 
       - name: FreeBSD toolchain（makefs，供 freebsd/netbsd 建 UFS2 根）
         if: ${{ matrix.os == 'freebsd' || matrix.os == 'netbsd' }}
@@ -155,6 +172,14 @@ jobs:
               # The old FileOS illumos disk already carries the self-built r151060 unix AND its
               # matching module set; replacing unix alone (without modules) breaks module loading.
               out = R.build_illumos(work, old, None)
+          elif osname in ("redox", "haiku", "darwin"):
+              # From-empty-disk builders: there is no mature appliance disk to reuse as a
+              # native-tool builder; fileos_scratch.py writes the OS's native root from its
+              # scratch-support-v2 bundle (+ the PureDarwin image for darwin).
+              from fileos.builder import fileos_scratch as S
+              out = S.build_one(osname, work, pathlib.Path("work/nonexistent"),
+                                pathlib.Path("work/kernel"),
+                                pathlib.Path("work/support") if osname != "darwin" else None)
           else:
               raise SystemExit("unknown os: %s" % osname)
           print("REBUILT:", out, out.stat().st_size)
@@ -174,7 +199,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 7
+      max-parallel: 9
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4

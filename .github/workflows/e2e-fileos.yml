@@ -64,6 +64,9 @@ jobs:
               ("freebsd", "disk-freebsd", "qemu-xhci"),
               ("dragonfly", "disk-dragonfly", "usb-ehci"),
               ("illumos", "disk-illumos", "qemu-xhci"),
+              ("redox", "disk-redox", "qemu-xhci"),
+              ("haiku", "disk-haiku", "qemu-xhci"),
+              ("darwin", "disk-darwin", "qemu-xhci"),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -86,7 +89,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 21
+      max-parallel: 30
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +98,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf apfsprogs
           python3 -m pip install --quiet -e .
 
       - name: 启用 KVM（无 /dev/kvm 直接失败，禁止 TCG 降级）
@@ -141,8 +144,13 @@ jobs:
           subprocess.run(["zstd","-d","-q","-f","--sparse",str(blob),"-o",str(raw)],check=True)
           blob.unlink(missing_ok=True)
           print("raw size:", raw.stat().st_size)
-          expect = 1073741824
-          assert raw.stat().st_size == expect, "size mismatch: %d (expect %d)" % (raw.stat().st_size, expect)
+          sz = raw.stat().st_size
+          if osname in ("redox", "haiku", "darwin"):
+              # from-empty-disk images: 386 MiB / 426 MiB / 531 MiB
+              assert sz >= 200 * 1048576 and sz % 512 == 0, "size mismatch: %d" % sz
+          else:
+              expect = 1073741824
+              assert sz == expect, "size mismatch: %d (expect %d)" % (sz, expect)
           PY
 
       - name: 端到端 ${{ matrix.os }} [${{ matrix.profile }}]
@@ -154,10 +162,160 @@ jobs:
         run: |
           set -eu
           python3 - <<'PY'
-          import os, pathlib, time, re
+          import os, pathlib, time, re, json, shutil, socket, subprocess
+          from fileos.evrp import EvrpClient
           from fileos.launch import Appliance
           osname=os.environ["OSNAME"]; usbc=os.environ["USBC"]
           disk="/tmp/e/%s/disk.raw"%osname
+
+          if osname in ("redox", "haiku", "darwin"):
+              # From-empty-disk FileOS images (Redox / Haiku / PureDarwin): they have no
+              # chroot/mkfs binaries in the trimmed native userland, and USB storage is not
+              # part of the runtime bundle; boot them with their own bootloader and verify
+              # EVRP + native userland + writable root + a second disk attached at boot.
+              work = pathlib.Path("/tmp/e/%s/run" % osname); work.mkdir(parents=True, exist_ok=True)
+              sock = work / "evrp.sock"
+              try: sock.unlink()
+              except FileNotFoundError: pass
+              ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              ls.bind(str(sock)); ls.listen(1); ls.setblocking(False)
+              qmp = work / "qmp.sock"
+              try: qmp.unlink()
+              except FileNotFoundError: pass
+              evargs = ["-chardev", "socket,id=evrp,path=%s,server=off" % sock,
+                        "-device", "virtio-serial-pci-non-transitional",
+                        "-device", "virtserialport,chardev=evrp,name=fileos"]
+              tgt = work / "target.raw"
+              with open(tgt, "wb") as f: f.truncate(64 * 1024 * 1024)
+              cpu = os.environ["CPU"]
+              if osname == "redox":
+                  varsfd = work / "ovmf_vars.fd"
+                  shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+                  cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                         "-cpu", cpu, "-smp", "2", "-m", "1024",
+                         "-display", "none", "-vga", "std",
+                         "-serial", "file:%s" % (work / "console.log"),
+                         "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                         "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                         "-drive", "if=pflash,format=raw,file=%s" % varsfd,
+                         "-device", "ich9-ahci,id=ahci",
+                         "-drive", "file=%s,if=none,format=raw,id=d" % disk,
+                         "-device", "ide-hd,drive=d,bus=ahci.0,bootindex=0",
+                         "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
+                         "-device", "ide-hd,drive=t,bus=ahci.1"] + evargs
+              elif osname == "haiku":
+                  cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                         "-cpu", cpu, "-smp", "2", "-m", "1024", "-display", "none",
+                         "-serial", "file:%s" % (work / "console.log"),
+                         "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                         "-drive", "file=%s,if=none,format=raw,id=target" % disk,
+                         "-device", "ide-hd,drive=target,bus=ide.0,bootindex=0",
+                         "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
+                         "-device", "ide-hd,drive=t,bus=ide.1"] + evargs
+              else:
+                  varsfd = work / "ovmf_vars.fd"
+                  shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
+                  # XNU keys early AppleAPIC setup off the GenuineIntel vendor string.
+                  dcpu = "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc"
+                  cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,vmport=off",
+                         "-cpu", dcpu, "-smp", "4", "-m", "4096", "-display", "none",
+                         "-serial", "file:%s" % (work / "console.log"),
+                         "-qmp", "unix:%s,server=on,wait=off" % qmp,
+                         "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                         "-drive", "if=pflash,format=raw,file=%s" % varsfd,
+                         "-drive", "file=%s,if=none,format=raw,id=d" % disk,
+                         "-device", "virtio-blk-pci,drive=d,bootindex=0",
+                         "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
+                         "-device", "virtio-blk-pci,drive=t",
+                         "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"] + evargs
+              p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+              conn = None; client = None
+              try:
+                  for _ in range(150):
+                      if qmp.exists(): break
+                      time.sleep(0.1)
+                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
+                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
+                  if osname == "redox": time.sleep(8)
+                  deadline = time.time() + 300
+                  while time.time() < deadline:
+                      if conn is None:
+                          try: conn, _ = ls.accept()
+                          except BlockingIOError: conn = None
+                      if conn is not None:
+                          if client is None:
+                              conn.settimeout(3); c = EvrpClient(conn)
+                              try:
+                                  if c.ping(): client = c
+                              except Exception: pass
+                          else:
+                              try:
+                                  if client.ping(): break
+                              except Exception: pass
+                      if osname == "redox":
+                          try:
+                              qf.write(b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n'); qf.flush()
+                          except Exception: pass
+                      time.sleep(1)
+                  if client is None:
+                      print(open(work / "console.log", errors="replace").read()[-3000:], flush=True)
+                      raise SystemExit("%s evcore never answered EVRP" % osname)
+                  a = client
+                  info = a.info()
+                  print("%s INFO:" % osname.upper(), info, flush=True)
+                  assert info.get("os") == osname, info
+                  if osname == "darwin":
+                      root_ok = False
+                      for _ in range(90):
+                          try:
+                              if a.ls("/"):
+                                  root_ok = True; break
+                          except Exception: pass
+                          time.sleep(1)
+                      assert root_ok, "darwin: root filesystem never became accessible"
+                  def sh(c, t=90):
+                      rc, o = a.exec(c, timeout=t)
+                      print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-400:]), flush=True)
+                      assert rc == 0, (c, o)
+                      return o or ""
+                  o = sh("uname -a")
+                  expect = {"redox": "Redox", "haiku": "Haiku", "darwin": "Darwin"}[osname]
+                  assert expect in o, "wrong OS (want %s): %s" % (expect, o)
+                  print("=== EVRP OK (profile=%s cpu=%s) ===" % (os.environ.get("PROFILE"), os.environ.get("CPU")))
+                  if osname == "redox":
+                      sh("export PATH=/bin; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x")
+                      sh("export PATH=/bin; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
+                      sh("export PATH=/bin; cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                      sh("export PATH=/bin; echo scratch-persist > /root/marker && cat /root/marker")
+                      o = sh("export PATH=/bin; ls /scheme/disk.pci-00-00-03.0_ahci")
+                      assert "1" in o, "second AHCI disk not visible: %s" % o
+                  elif osname == "haiku":
+                      sh("/boot/system/bin/sh -c 'export PATH=/boot/system/bin:$PATH; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
+                      sh("export PATH=/boot/system/bin:$PATH; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
+                      sh("export PATH=/boot/system/bin:$PATH; cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                      sh("echo scratch-persist > /boot/home/marker && sync && cat /boot/home/marker")
+                      o = sh("ls /dev/disk/scsi/0/1/0")
+                      assert "raw" in o, "second IDE disk not visible: %s" % o
+                      # chroot is available in the native Haiku userland
+                      sh("mkdir -p /tmp/cr/boot/system/bin /tmp/cr/boot/system/lib; cp /boot/system/runtime_loader /tmp/cr/boot/system/; cp /boot/system/bin/sh /tmp/cr/boot/system/bin/; cp /boot/system/lib/*.so* /tmp/cr/boot/system/lib/ 2>/dev/null; /boot/system/bin/chroot /tmp/cr /boot/system/bin/sh -c \"echo CHROOT_OK\"")
+                  else:
+                      sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
+                      sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/f")
+                      sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
+                      sh("echo scratch-persist > /tmp/marker; sync; cat /tmp/marker")
+                      o = sh("ls /dev/disk*")
+                      assert "/dev/disk1" in o, "second virtio disk not visible: %s" % o
+                  print("=== userland/root/disk PASSED ===")
+                  print("ALL PASSED for %s (from-empty-disk FileOS)" % osname)
+              finally:
+                  try: p.terminate(); p.wait(5)
+                  except Exception:
+                      try: p.kill()
+                      except Exception: pass
+                  try: ls.close()
+                  except Exception: pass
+              raise SystemExit(0)
+
           work=pathlib.Path("/tmp/e/%s/run"%osname); work.mkdir(parents=True, exist_ok=True)
           code=open("/usr/share/OVMF/OVMF_CODE_4M.fd","rb").read() if os.path.exists("/usr/share/OVMF/OVMF_CODE_4M.fd") else None
           # 用 ovmf 4M
