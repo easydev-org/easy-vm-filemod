@@ -145,12 +145,9 @@ jobs:
           blob.unlink(missing_ok=True)
           print("raw size:", raw.stat().st_size)
           sz = raw.stat().st_size
-          if osname in ("redox", "haiku", "darwin"):
-              # from-empty-disk images: 386 MiB / 426 MiB / 531 MiB
-              assert sz >= 200 * 1048576 and sz % 512 == 0, "size mismatch: %d" % sz
-          else:
-              expect = 1073741824
-              assert sz == expect, "size mismatch: %d (expect %d)" % (sz, expect)
+          # All 9 disks are additive from-empty-disk builds (fresh GPT/ESP + native root);
+          # the root partition is sized to the native filesystem, so only sanity-check the size.
+          assert sz >= 200 * 1048576 and sz % 512 == 0, "size mismatch: %d" % sz
           PY
 
       - name: 端到端 ${{ matrix.os }} [${{ matrix.profile }}]
