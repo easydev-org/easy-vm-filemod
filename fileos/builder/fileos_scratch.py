@@ -1419,10 +1419,9 @@ def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
     # evcore is a Redox userspace scheme service: it owns the virtio-serial function and serves
     # EVRP directly (no netstack, no DHCP, no guest agent).
     (tree / "etc/rc.fileos").write_text(
-        "# native Redox userland startup: PCI driver spawner (xHCI/USB storage) + evcore EVRP\n"
+        "# native Redox userland startup: evcore EVRP driver\n"
         "export PATH=/bin\n"
         "/usr/bin/mkdir -p /tmp /var/run /var/log\n"
-        "/usr/bin/pcid /etc/pcid.d/ >/var/log/pcid.log 2>&1 &\n"
         "/usr/local/bin/evcore >/var/log/evcore.log 2>&1 &\n"
         "while true; do /usr/bin/sleep 3600; done\n")
     (tree / "etc/rc.fileos").chmod(0o755)

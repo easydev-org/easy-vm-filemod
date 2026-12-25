@@ -318,8 +318,10 @@ jobs:
                       sh("export PATH=/bin; echo scratch-persist > /root/marker && cat /root/marker")
                       o = sh("export PATH=/bin; ls /scheme/disk.pci-00-00-03.0_ahci")
                       assert "1" in o, "second AHCI disk not visible: %s" % o
-                      # USB hotplug: attach a RedoxFS image as usb-storage on the xHCI bus at
-                      # runtime; pcid loads xhcid -> usbscsid and exposes /scheme/disk.usb-... .
+                      # USB storage on xHCI: the Redox 0.9 xhcid driver only enumerates USB
+                      # devices once at probe time (no Port Status Change hotplug handling), so
+                      # attach a RedoxFS image as usb-storage, then start the native pcid spawner
+                      # (pcid.d/xhcid.toml -> xhcid -> usbscsid), which exposes /scheme/disk.usb-... .
                       hp = work / "hp.redoxfs"
                       subprocess.run(["truncate", "-s", "64M", str(hp)], check=True)
                       subprocess.run([str(pathlib.Path("tools/hostfs/redoxfs-tool").resolve()), "mkfs",
@@ -329,6 +331,8 @@ jobs:
                            "file": {"driver": "file", "filename": str(hp)}}})
                       qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
                            "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
+                      time.sleep(2)
+                      sh("export PATH=/bin; /usr/bin/pcid /etc/pcid.d/ >/tmp/pcid.out 2>&1 & sleep 8")
                       dev = ""
                       for _ in range(20):
                           o = sh("export PATH=/bin; ls /scheme 2>&1")
@@ -337,10 +341,10 @@ jobs:
                                   dev = "/scheme/" + tok
                           if dev: break
                           time.sleep(2)
-                      assert dev, "hotplug usb-storage scheme not found: %s" % o
-                      sh("export PATH=/bin; mkdir -p /mnt; /usr/bin/redoxfs %s/0 /mnt >/tmp/redoxfs.log 2>&1 & sleep 4; echo hotplug-persist > /mnt/marker.txt; cat /mnt/marker.txt; ls /mnt" % dev)
+                      assert dev, "usb-storage scheme not found: %s" % o
+                      sh("export PATH=/bin; mkdir -p /mnt; /usr/bin/redoxfs %s/0 /mnt >/tmp/redoxfs.log 2>&1 & sleep 5; echo usb-persist > /mnt/marker.txt; cat /mnt/marker.txt; ls -la /mnt; sleep 1" % dev)
                       sh("export PATH=/bin; cat /mnt/marker.txt")
-                      print("=== USB hotplug RedoxFS PASSED ===")
+                      print("=== USB xHCI RedoxFS PASSED ===")
                   elif osname == "haiku":
                       sh("/boot/system/bin/sh -c 'export PATH=/boot/system/bin:$PATH; echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
                       sh("export PATH=/boot/system/bin:$PATH; echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && grep abc /tmp/g")
