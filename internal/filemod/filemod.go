@@ -257,6 +257,22 @@ func (e *Editor) discoverDevice(baseline map[string]bool) (string, error) {
 			_, _, _ = e.VM.Exec("/usr/sbin/devfsadm -c disk 2>/dev/null; true", 90*time.Second)
 		}
 		first = false
+		if e.FS.OS == "illumos" {
+			// The boot disk (c1t0d0) and its devfs nodes can materialise concurrently with the
+			// hotplugged USB target; pick only cXtYdZ whose /dev/dsk alias resolves to a
+			// USB mass-storage device (.../storage@N/...).
+			rc, o, _ := e.VM.Exec(
+				"for d in /dev/dsk/c*t*d*s2; do [ -e \"$d\" ] || continue; "+
+					"p=$(readlink -f \"$d\" 2>/dev/null); "+
+					"case \"$p\" in */storage@*) echo \"$d\";; esac; done 2>/dev/null", 60*time.Second)
+			_ = rc
+			re := regexp.MustCompile(`c[0-9]+t[0-9]+d[0-9]+`)
+			if m := re.FindString(o); m != "" {
+				return e.devicePath(m), nil
+			}
+			time.Sleep(1 * time.Second)
+			continue
+		}
 		now := e.diskSet()
 		for d := range now {
 			if !baseline[d] {
