@@ -1772,6 +1772,14 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
             (tree / "bin/sh").unlink()
         shutil.copy2(tree / "usr/bin/ksh93", tree / "bin/sh")
         (tree / "bin/sh").chmod(0o755)
+    # Use the 64-bit ksh93 for /sbin/sh (the support bundle's default symlink points at the
+    # 32-bit i86/ksh93, whose illumos libc requires the SEP hwcap that the qemu64 CPU model
+    # does not advertise: ld.so aborts with CA_SUNW_HW_1 unsupported 0x8 [SEP]).
+    sh = tree / "sbin/sh"
+    if (tree / "usr/bin/ksh93").is_file():
+        if sh.is_symlink() or sh.exists():
+            sh.unlink()
+        sh.symlink_to("../usr/bin/ksh93")
     (tree / "etc/rc.fileos").write_text(
         "#!/sbin/sh\n"
         "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/bin\n"
