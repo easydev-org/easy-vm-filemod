@@ -405,7 +405,7 @@ jobs:
                   # evcore.kext answers EVRP as soon as the kext starts, before launchd has
                   # mounted the root filesystem: wait until root lookups succeed.
                   root_ok = False
-                  for _ in range(90):
+                  for _ in range(120):
                       try:
                           if a.ls("/"):
                               root_ok = True
@@ -414,15 +414,25 @@ jobs:
                           pass
                       time.sleep(1)
                   assert root_ok, "root filesystem never became accessible"
+                  # Wait until launchd can actually execute a shell (PureDarwin's ext4 root can
+                  # log transient checkpoint failures while still settling).
+                  for _ in range(30):
+                      try:
+                          rc0, _ = a.exec("/bin/sh -c 'echo ready'", timeout=30)
+                          if rc0 == 0:
+                              break
+                      except Exception:
+                          pass
+                      time.sleep(2)
                   def sh(c, t=60):
                       # PureDarwin's ext4 root can log transient checkpoint failures while launchd
-                      # is still settling; retry once after a short settle delay on EVRP timeout.
-                      for attempt in range(3):
+                      # is still settling; retry after a short settle delay on EVRP timeout.
+                      for attempt in range(5):
                           try:
                               rc, o = a.exec(c, timeout=t)
                               break
                           except Exception as e:
-                              if attempt == 2 or "timeout" not in str(e):
+                              if attempt == 4 or "timeout" not in str(e):
                                   raise
                               print("exec timeout, retrying in 5s: %s" % c[:80], flush=True)
                               time.sleep(5)

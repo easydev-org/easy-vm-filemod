@@ -329,7 +329,10 @@ jobs:
                       qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
                            "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
                       time.sleep(2)
-                      sh("export PATH=/bin; /usr/bin/pcid /etc/pcid.d/ >/tmp/pcid.out 2>&1 & sleep 8")
+                      # Start pcid without blocking the EVRP shell (a long `& sleep 8` job
+                      # raced with evcore's fork under Skylake/EPYC CPU models).
+                      sh("export PATH=/bin; /usr/bin/pcid /etc/pcid.d/ >/tmp/pcid.out 2>&1 &")
+                      time.sleep(8)
                       dev = ""
                       for _ in range(20):
                           o = sh("export PATH=/bin; ls /scheme 2>&1")
