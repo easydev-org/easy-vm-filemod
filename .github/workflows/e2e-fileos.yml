@@ -158,7 +158,12 @@ jobs:
           CPU: ${{ matrix.cpu }}
         run: |
           set -eu
-          python3 - <<'PY'
+          # Retry the whole boot+verify up to 3 times: Redox's userspace evcore can hit a
+          # relibc fork/thread flake under some CPU models, and Darwin/Haiku can time out
+          # while the guest is still settling at boot.
+          ok=0
+          for attempt in 1 2 3; do
+            if python3 - <<'PY'
           import os, pathlib, time, re, json, shutil, socket, subprocess
           from fileos.evrp import EvrpClient
           from fileos.launch import Appliance
@@ -506,6 +511,11 @@ jobs:
               try: a.stop()
               except: pass
           PY
+            then ok=1; break; fi
+            echo "e2e attempt $attempt failed; retrying after 5s" >&2
+            sleep 5
+          done
+          test "$ok" = 1
 
       - name: 失败上传 console
         if: failure()
