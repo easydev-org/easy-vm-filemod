@@ -828,7 +828,18 @@ def _write_native_etc(tree: pathlib.Path, hostname: str = "FileOS") -> None:
             "daemon:x:2:2:daemon:/sbin:/sbin/nologin\n"
             "nobody:x:65534:65534:nobody:/:/sbin/nologin\n")
     if not (tree / "etc/group").is_file():
-        (tree / "etc/group").write_text("root:x:0:\nbin:x:1:\ndaemon:x:2:\nnobody:x:65534:\n")
+        # Include the BSD system groups MAKEDEV chgrp's its device nodes to (wheel/operator/...)
+        # so `sh MAKEDEV` does not fail with "group is invalid".
+        (tree / "etc/group").write_text(
+            "root:x:0:\n"
+            "wheel:*:0:root\n"
+            "daemon:*:1:\n"
+            "kmem:*:2:root\n"
+            "sys:*:3:root\n"
+            "tty:*:4:root\n"
+            "operator:*:5:root\n"
+            "bin:*:7:\n"
+            "nobody:x:65534:\n")
     (tree / "etc/hostname").write_text(hostname + "\n")
     (tree / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
     (tree / "etc/resolv.conf").write_text("nameserver 10.0.2.3\n")
@@ -1178,6 +1189,11 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     with open(spec, "a") as f:
         f.write("./dev/dk1 type=block mode=0640 uid=0 gid=5 device=native,168,1\n")
         f.write("./dev/rdk1 type=char mode=0640 uid=0 gid=5 device=native,168,1\n")
+        f.write("./dev/zero type=char mode=0666 uid=0 gid=0 device=native,2,12\n")
+        f.write("./dev/random type=char mode=0444 uid=0 gid=0 device=native,46,0\n")
+        f.write("./dev/urandom type=char mode=0644 uid=0 gid=0 device=native,46,1\n")
+        f.write("./dev/vnd0 type=block mode=0640 uid=0 gid=5 device=native,14,0\n")
+        f.write("./dev/rvnd0 type=char mode=0640 uid=0 gid=5 device=native,41,0\n")
     rootimg = work / "netbsd-root.ffs"
     # NetBSD accepts the Debian/NetBSD makefs UFS2 layout (sblockloc=8192) and, unlike
     # FreeBSD's makefs on Linux, writes the mtree device numbers correctly.
@@ -1322,6 +1338,15 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     with open(spec, "a") as f:
         f.write("./dev/sd0a type=block mode=0640 uid=0 gid=5 device=native,4,0\n")
         f.write("./dev/rsd0a type=char mode=0640 uid=0 gid=5 device=native,13,0\n")
+        # vnconfig(8) opens /dev/diskmap and /dev/vnd0c
+        f.write("./dev/zero type=char mode=0666 uid=0 gid=0 device=native,2,12\n")
+        f.write("./dev/urandom type=char mode=0644 uid=0 gid=0 device=native,45,0\n")
+        f.write("./dev/random type=link link=./dev/urandom mode=0644 uid=0 gid=0\n")
+        f.write("./dev/diskmap type=char mode=0640 uid=0 gid=5 device=native,90,0\n")
+        f.write("./dev/vnd0c type=block mode=0640 uid=0 gid=5 device=native,14,2\n")
+        f.write("./dev/rvnd0c type=char mode=0640 uid=0 gid=5 device=native,41,2\n")
+        f.write("./dev/vnd0a type=block mode=0640 uid=0 gid=5 device=native,14,0\n")
+        f.write("./dev/rvnd0a type=char mode=0640 uid=0 gid=5 device=native,41,0\n")
     root_mib = 128
     rootimg = work / "openbsd-root.ffs"
     _makefs_ffs(work, rootimg, tree, version=1, size_mb=root_mib, free_files=20000, spec=spec)

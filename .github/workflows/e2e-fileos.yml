@@ -484,7 +484,9 @@ jobs:
                "openbsd":"dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; vnconfig vnd0 /tmp/e.img; printf 'a a\\n0\\n*\\n4.2BSD\\nw\\nq\\n'|disklabel -E vnd0 >/dev/null 2>&1; newfs /dev/rvnd0a >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/vnd0a /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; vnconfig -u vnd0; rm -f /tmp/e.img",
                "freebsd":"dd if=/dev/zero of=/tmp/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /tmp/e.img >/dev/null 2>&1; newfs -U /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /tmp/e.img",
                "dragonfly":"dd if=/dev/zero of=/root/e.img bs=1m count=32 2>/dev/null; mdconfig -a -t vnode -f /root/e.img >/dev/null 2>&1; newfs /dev/md0 >/dev/null 2>&1; mkdir -p /mnt/t && mount /dev/md0 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; mdconfig -d -u 0 2>/dev/null; rm -f /root/e.img",
-               "illumos":"newfs /dev/rdsk/c1t0d0s8 2>&1|tail -2; mkdir -p /mnt/t; if mount /dev/dsk/c1t0d0s8 /mnt/t 2>/tmp/merr; then echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; else echo MOUNT_FAIL: $(cat /tmp/merr); fi",
+               # illumos: an image file via lofi (the scratch disk has no spare slice; do not
+               # touch the root disk). Requires lofi driver + mkfs/newfs in the support bundle.
+               "illumos":"modload /kernel/drv/amd64/lofi 2>/dev/null; devfsadm -i lofi 2>/dev/null; dd if=/dev/zero of=/tmp/e.img bs=1048576 count=32 2>/dev/null; lofiadm -a /tmp/e.img >/dev/null && newfs /dev/lofi/1 >/dev/null 2>&1 && mkdir -p /mnt/t && mount /dev/lofi/1 /mnt/t && echo FSW > /mnt/t/x && umount /mnt/t && echo FS_OK; lofiadm -d /dev/lofi/1 2>/dev/null; rm -f /tmp/e.img",
               }
               rc,o=run(FS[osname],400)
               assert "FS_OK" in o, "FS FAILED: "+o
