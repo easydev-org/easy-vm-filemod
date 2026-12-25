@@ -140,12 +140,12 @@ jobs:
         run: |
           set -eu
           # sudo: the NetBSD/OpenBSD/Redox/Haiku/Darwin roots need static device nodes / ownership
-          sudo -E env EASYFSMOD_EVCORE_DIR="$PWD/work/evcore" \
-            python3 - <<'PY'
+          sudo env OS="$OS" EASYFSMOD_EVCORE_DIR="$PWD/work/evcore" \
+            python3 - "$OS" <<'PY'
           import os, pathlib, sys
           sys.path.insert(0, ".")
           from fileos.builder import fileos_scratch as S
-          osname = os.environ["OS"]
+          osname = sys.argv[1]
           work = pathlib.Path("work") / osname
           out = S.build_one(osname, work, pathlib.Path("work/nonexistent"),
                             pathlib.Path("work/kernel"), pathlib.Path("work/support"))
