@@ -211,7 +211,8 @@ jobs:
                          "-drive", "file=%s,if=none,format=raw,id=target" % disk,
                          "-device", "ide-hd,drive=target,bus=ide.0,bootindex=0",
                          "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
-                         "-device", "ide-hd,drive=t,bus=ide.1"] + evargs
+                         "-device", "ide-hd,drive=t,bus=ide.1",
+                         "-device", "qemu-xhci,id=xhci"] + evargs
               else:
                   varsfd = work / "ovmf_vars.fd"
                   shutil.copy2("/usr/share/OVMF/OVMF_VARS_4M.fd", varsfd)
@@ -236,8 +237,20 @@ jobs:
                   for _ in range(150):
                       if qmp.exists(): break
                       time.sleep(0.1)
-                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); qf = q.makefile("rwb")
-                  qf.readline(); qf.write(b'{"execute":"qmp_capabilities"}\n'); qf.flush(); qf.readline()
+                  q = socket.socket(socket.AF_UNIX); q.connect(str(qmp)); q.settimeout(60)
+                  qf = q.makefile("rwb")
+                  qf.readline()
+                  def qmp(obj):
+                      qf.write((json.dumps(obj) + "\n").encode()); qf.flush()
+                      while True:
+                          ln = qf.readline()
+                          if not ln:
+                              raise SystemExit("QMP connection closed")
+                          m = json.loads(ln)
+                          if "return" in m or "error" in m:
+                              assert "return" in m, m
+                              return m
+                  qmp({"execute": "qmp_capabilities"})
                   if osname == "redox": time.sleep(8)
                   deadline = time.time() + 300
                   while time.time() < deadline:
@@ -313,6 +326,30 @@ jobs:
                       assert "raw" in o, "second IDE disk not visible: %s" % o
                       # chroot is available in the native Haiku userland
                       sh("mkdir -p /tmp/cr/boot/system/bin /tmp/cr/boot/system/lib; cp /boot/system/runtime_loader /tmp/cr/boot/system/; cp /boot/system/bin/sh /tmp/cr/boot/system/bin/; cp /boot/system/lib/*.so* /tmp/cr/boot/system/lib/ 2>/dev/null; /boot/system/bin/chroot /tmp/cr /boot/system/bin/sh -c \"echo CHROOT_OK\"")
+                      # USB hotplug: attach a BFS image as usb-storage on the xHCI bus at runtime.
+                      hp = work / "hp.bfs"
+                      subprocess.run(["truncate", "-s", "128M", str(hp)], check=True)
+                      bfs_dir = pathlib.Path("tools/hostfs").resolve()
+                      env = dict(os.environ, LD_LIBRARY_PATH=str(bfs_dir))
+                      subprocess.run([str(bfs_dir / "bfs_shell"), "--initialize", str(hp), "FILEOSBFS",
+                                      "block_size 2048"], check=True, capture_output=True, env=env)
+                      print("haiku: attaching usb-storage on xhci", flush=True)
+                      qmp({"execute": "blockdev-add", "arguments": {"driver": "raw", "node-name": "hp0",
+                           "file": {"driver": "file", "filename": str(hp)}}})
+                      qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
+                           "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
+                      time.sleep(10)
+                      sh("ls /dev/disk/usb/0/0")
+                      sh("mkdir -p /mnt")
+                      ok = False
+                      for _ in range(10):
+                          o = sh("mount /dev/disk/usb/0/0/raw /mnt 2>&1; echo mrc=$?")
+                          if "mrc=0" in o: ok = True; break
+                          time.sleep(2)
+                      assert ok, "hotplug USB BFS mount failed: %s" % o
+                      sh("echo hotplug-persist > /mnt/marker.txt && sync && cat /mnt/marker.txt")
+                      sh("sync; unmount /mnt 2>&1; echo urc=$?")
+                      print("=== USB hotplug BFS PASSED ===")
                   else:
                       sh("/bin/sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; x=5; echo var=$x'")
                       sh("echo abcdef > /tmp/f && cp /tmp/f /tmp/g && cat /tmp/g && md5sum /tmp/g && sed -n 's/abc/XYZ/p' /tmp/f && grep abc /tmp/f")
@@ -322,13 +359,14 @@ jobs:
                       assert "/dev/disk0" in o, "root disk missing: %s" % o
                       # USB hotplug: attach an APFS image as usb-storage on the xHCI bus at runtime.
                       hp = work / "hp.img"
+                      print("darwin: creating APFS usb-storage image", flush=True)
                       subprocess.run(["truncate", "-s", "128M", str(hp)], check=True)
-                      subprocess.run(["mkapfs", "-L", "FILEOSAPFS", str(hp)], check=True)
-                      qf.write(b'{"execute":"blockdev-add","arguments":{"driver":"raw","node-name":"hp0","file":{"driver":"file","filename":"' + str(hp).encode() + b'"}}\n'); qf.flush(); qf.readline()
-                      qf.write(b'{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"hp0","id":"usb-hp0"}}\n'); qf.flush()
-                      while True:
-                          ln = qf.readline()
-                          if b'"return"' in ln or b'"error"' in ln: break
+                      subprocess.run(["mkapfs", "-L", "FILEOSAPFS", str(hp)], check=True, timeout=120)
+                      print("darwin: attaching usb-storage on xhci", flush=True)
+                      qmp({"execute": "blockdev-add", "arguments": {"driver": "raw", "node-name": "hp0",
+                           "file": {"driver": "file", "filename": str(hp)}}})
+                      qmp({"execute": "device_add", "arguments": {"driver": "usb-storage",
+                           "bus": "xhci.0", "drive": "hp0", "id": "usb-hp0"}})
                       time.sleep(8)
                       sh("mkdir -p /mnt")
                       vol = ""
