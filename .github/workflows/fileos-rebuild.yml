@@ -1,13 +1,19 @@
 name: fileos-rebuild
 
-# Rebuild the FileOS appliance disks from scratch, on GitHub Actions:
+# Build ALL 9 FileOS appliance disks additively "from scratch", on GitHub Actions:
 #
 #   kernels-v1 release (self-built kernels)
-#     + old FileOS appliance disk (ghcr easy-vm-filemod:disk-<os>) as the native-tool builder
-#     -> fetch the mature distro rootfs -> slim -> 64 MiB ESP + 1 GiB empty disk
-#     -> import files, inject the NEW kernel + evcore EVRP driver, install bootloader
+#     + evcore-serial-v1 release (EVRP drivers + PureDarwin prelinked kernel)
+#     + scratch-support-v2 release (native bootstrap/loader/userland support bundles)
+#     -> fileos_scratch.build_one(<os>, ...) creates an EMPTY disk and adds every file:
+#        fresh GPT/ESP (GRUB / loader.efi / BOOTX64.EFI / xnu-loader) + native writable root
+#        (ext4/UFS2/FFS/UFS1/RedoxFS/BFS/ext4) built on the host with each OS's native userland
+#     -> inject the NEW kernel + evcore EVRP driver, install bootloader
 #     -> zstd -> ghcr easy-vm-filemod:disk-<os>
 #     -> e2e-fileos (qemu64 / Skylake-Client-v4 / EPYC-Rome-v3)
+#
+# No existing appliance image is unpacked, slashed or reused: every byte on every published
+# disk is written by the builder (no subtractive rootfs slimming, no old disk as a builder).
 #
 # Manual trigger, optionally for a single OS.
 on:
@@ -74,56 +80,31 @@ jobs:
           echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
           echo "EASYFSMOD_CPU=qemu64" >> "$GITHUB_ENV"
 
-      - name: 拉取自编内核（kernels-v1）
+      - name: 拉取自编内核（kernels-v1）+ EVRP（evcore-serial-v1）
         env:
           GH_TOKEN: ${{ github.token }}
           OS: ${{ matrix.os }}
         run: |
           set -eu
-          mkdir -p work/kernels
+          mkdir -p work/kernels work/evcore
           gh release download kernels-v1 -R "${{ github.repository }}" -D work/kernels --clobber
-          ls -la work/kernels
-          # map the release assets to the per-OS names the builders expect
+          gh release download evcore-serial-v1 -R "${{ github.repository }}" -D work/evcore --clobber
+          ls -la work/kernels work/evcore
+          # map the release assets to the per-OS kernel names the builders expect
           case "$OS" in
-            linux)     cp work/kernels/linux-microvm-vmlinux work/kernel.elf; cp work/kernels/linux-microvm-bzImage work/kernel.bzImage ;;
+            linux)     cp work/kernels/linux-microvm-bzImage work/kernel ;;
             netbsd)    cp work/kernels/netbsd-netbsd-MICROVM work/kernel ;;
-            freebsd)   cp work/kernels/freebsd-freebsd-kern.bin work/kernel ;;
+            freebsd)   cp work/kernels/freebsd-freebsd-GENERIC work/kernel ;;
             openbsd)   cp work/kernels/openbsd-bsd work/kernel ;;
             dragonfly) cp work/kernels/dragonfly-kernel work/kernel ;;
-            illumos)   : ;;  # disk carries the self-built r151060 unix + matching modules
+            illumos)   cp work/kernels/illumos-unix work/kernel ;;
             redox)     cp work/kernels/redox-redox-kernel work/kernel ;;
             haiku)     cp work/kernels/haiku-haiku-kernel_x86_64 work/kernel ;;
-            darwin)    curl -fsSL -o work/kernel "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst" ;;
+            darwin)    cp work/evcore/puredarwin-kernel-evrp.zst work/kernel ;;
           esac
           ls -la work/kernel* 2>/dev/null || true
 
-      - name: 拉取旧 FileOS 盘（作为原生工具 builder）
-        if: ${{ !contains(fromJson('["redox","haiku","darwin"]'), matrix.os) }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OS: ${{ matrix.os }}
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import os, pathlib, subprocess
-          from easyvm.oci import Registry
-          osname = os.environ["OS"]
-          d = pathlib.Path("work"); d.mkdir(parents=True, exist_ok=True)
-          reg = Registry("ghcr.io", "easydev-org/easy-vm-filemod", token=os.environ["GH_TOKEN"])
-          got = pathlib.Path(reg.pull("disk-%s" % osname, d / ("old-%s.raw.zst" % osname)))
-          raw = d / ("old-%s.raw" % osname)
-          with open(got, "rb") as f:
-              magic = f.read(4)
-          if magic == b"\x28\xb5\x2f\xfd":
-              subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(got), "-o", str(raw)], check=True)
-              got.unlink(missing_ok=True)
-          else:
-              got.rename(raw)
-          print("old disk:", raw, raw.stat().st_size)
-          PY
-
-      - name: 拉取 from-empty-disk support（redox/haiku）
-        if: ${{ matrix.os == 'redox' || matrix.os == 'haiku' }}
+      - name: 拉取 from-empty-disk support（native userland/loader 支持包）
         env:
           GH_TOKEN: ${{ github.token }}
           OS: ${{ matrix.os }}
@@ -133,57 +114,44 @@ jobs:
           gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p "$OS-support.tar.zst"
           zstd -dc "work/support/$OS-support.tar.zst" | tar xf - -C work/support
           rm -f "work/support/$OS-support.tar.zst"
-          ls -la work/support | head
+          # host bootstrap tools used by the UFS/FFS builders
+          case "$OS" in
+            freebsd|netbsd)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'freebsd-makefs-linux-amd64'
+              chmod +x work/support/freebsd-makefs-linux-amd64 ;;
+          esac
+          case "$OS" in
+            netbsd)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'netbsd-mount_ffs-linux-amd64'
+              chmod +x work/support/netbsd-mount_ffs-linux-amd64 ;;
+            openbsd)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'openbsd-mount_ffs-linux-amd64'
+              chmod +x work/support/openbsd-mount_ffs-linux-amd64 ;;
+            dragonfly)
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'dragonfly-mount_ufs-linux-amd64'
+              chmod +x work/support/dragonfly-mount_ufs-linux-amd64 ;;
+          esac
+          ls -la work/support | head -30
 
-      - name: FreeBSD toolchain（makefs，供 freebsd/netbsd 建 UFS2 根）
-        if: ${{ matrix.os == 'freebsd' || matrix.os == 'netbsd' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          EASYVM_PUBLISH_REPOSITORY: easydev-org/easy-vm-filemod
-        run: |
-          set -eu
-          python3 fileos/builder/freebsd-toolchain.py --work "$PWD/work" --pull
-
-      - name: 重建 FileOS ${{ matrix.os }} 盘（拉 rootfs → 裁剪 → 64MiB ESP + 1GiB 空盘 → 导入 → 注入内核+agent）
+      - name: 重建 FileOS ${{ matrix.os }} 盘（空盘 → 加全部文件：GPT/ESP + 原生可写根 + 内核 + evcore）
         env:
           OS: ${{ matrix.os }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          python3 - <<'PY'
+          # sudo: the NetBSD/OpenBSD/Redox/Haiku/Darwin roots need static device nodes / ownership
+          sudo -E env EASYFSMOD_EVCORE_DIR="$PWD/work/evcore" \
+            python3 - <<'PY'
           import os, pathlib, sys
           sys.path.insert(0, ".")
-          from fileos.builder import fileos_rebuild as R
+          from fileos.builder import fileos_scratch as S
           osname = os.environ["OS"]
           work = pathlib.Path("work") / osname
-          old = pathlib.Path("work") / ("old-%s.raw" % osname)
-          if osname == "linux":
-              out = R.build_linux(work, old, kernel_vmlinux=pathlib.Path("work/kernel.elf"),
-                                  kernel_bzimage=pathlib.Path("work/kernel.bzImage"))
-          elif osname == "netbsd":
-              out = R.build_netbsd(work, old, pathlib.Path("work/kernel"))
-          elif osname == "freebsd":
-              out = R.build_freebsd(work, old, pathlib.Path("work/kernel"))
-          elif osname == "openbsd":
-              out = R.build_openbsd(work, old, pathlib.Path("work/kernel"))
-          elif osname == "dragonfly":
-              out = R.build_dragonfly(work, old, pathlib.Path("work/kernel"))
-          elif osname == "illumos":
-              # The old FileOS illumos disk already carries the self-built r151060 unix AND its
-              # matching module set; replacing unix alone (without modules) breaks module loading.
-              out = R.build_illumos(work, old, None)
-          elif osname in ("redox", "haiku", "darwin"):
-              # From-empty-disk builders: there is no mature appliance disk to reuse as a
-              # native-tool builder; fileos_scratch.py writes the OS's native root from its
-              # scratch-support-v2 bundle (+ the PureDarwin image for darwin).
-              from fileos.builder import fileos_scratch as S
-              out = S.build_one(osname, work, pathlib.Path("work/nonexistent"),
-                                pathlib.Path("work/kernel"),
-                                pathlib.Path("work/support") if osname != "darwin" else None)
-          else:
-              raise SystemExit("unknown os: %s" % osname)
+          out = S.build_one(osname, work, pathlib.Path("work/nonexistent"),
+                            pathlib.Path("work/kernel"), pathlib.Path("work/support"))
           print("REBUILT:", out, out.stat().st_size)
           PY
+          sudo chmod -R a+rX "work/$OS"
 
       - name: 上传重建盘 artifact
         uses: actions/upload-artifact@v4

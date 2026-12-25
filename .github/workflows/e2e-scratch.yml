@@ -138,8 +138,10 @@ jobs:
               zstd -dc work/support/haiku-support.tar.zst | tar xf - -C work/support
               rm -f work/support/haiku-support.tar.zst ;;
             darwin)
-              curl -fsSL -o work/kernel \
-                "https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst" ;;
+              cp work/evcore/puredarwin-kernel-evrp.zst work/kernel
+              gh release download scratch-support-v2 -R "${{ github.repository }}" -D work/support --clobber -p 'darwin-support.tar.zst'
+              zstd -dc work/support/darwin-support.tar.zst | tar xf - -C work/support
+              rm -f work/support/darwin-support.tar.zst ;;
           esac
       - name: Build from-empty-disk FileOS ${{ matrix.os }} (native writable root)
         env:

@@ -13,12 +13,17 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 - `fileos/` — FileOS disk/kernel builders: 9 OS native-userland from-scratch builders, rootfs import, closure trimming, ESP/root disks,
   kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
 - `.github/workflows/` — `e2e.yml`, `e2e-fileos.yml`, `e2e-scratch.yml`,
-  `fileos-rebuild.yml`, `fileos-kernels.yml`, `publish-disks.yml`.
+  `fileos-rebuild.yml` (all 9 additive builds + ghcr publish), `fileos-kernels.yml`, `publish-disks.yml`.
 
 ## From-scratch FileOS (9 OS)
 
-`fileos/builder/fileos_scratch.py <os>` builds a disk for any of the 9 OSes from an empty disk
-using each OS's **native userland** (init, shell, coreutils). There is no self-written FileOS
+`fileos/builder/fileos_scratch.py <os>` builds a disk for any of the 9 OSes **additively from
+scratch**: it starts from an empty disk and explicitly adds every file (GPT/ESP bootloader +
+kernel, and a native writable root built on the host from the support bundle with each OS's
+native userland: init, shell, coreutils). No published or upstream OS image is unpacked,
+trimmed, slimmed or reused — the builder writes every byte. This is also the pipeline used by
+`fileos-rebuild.yml` to publish `disk-<os>` (the older subtractive `fileos_rebuild.py` path is
+legacy/unused). There is no self-written FileOS
 userland and no guest agent: the only FileOS component in the guest is the easy-vm-virtio
 `evcore` EVRP driver (kernel module / add-on / userspace scheme, plus `evcore.kext` on Darwin),
 and the host talks EVRP over a virtio-serial port with no guest network. Each OS uses its own
@@ -37,7 +42,7 @@ overlay of those directories.
 | illumos | native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dladm/dlmgmtd/ipmgmtd/dhcpagent, devfsadm, soconfig | GRUB2 standalone (multiboot2 unix + boot_archive); UFS1 root |
 | redox | native Redox initfs init + bash/coreutils/applets/ion, pcid/smolnetd/dnsd/dhcpd | FAT12 ESP (`BOOTX64.EFI`) + RedoxFS v6 root at LBA 4096 |
 | haiku | native launch_daemon/net_server + bash/coreutils/sed/grep/awk/tar from r1beta5 packages | BIOS MBR + BFS v2 root at LBA 12288 (stage1 in block 0) |
-| darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | PureDarwin GPT image (ESP + ext4 root); only a LaunchDaemon plist is added |
+| darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | fresh GPT: FAT ESP (`BOOTX64.EFI`/`BOOTIA32.EFI` xnu-loader + `kernel` + `boot-args.txt`) + ext4 root built with `mke2fs -d` |
 
 Each OS loads `evcore` with its native mechanism: `insmod` in `/etc/rc.fileos` (Linux),
 `evcore_load="YES"` in the FreeBSD loader.conf, `modload` (NetBSD, illumos `modload` +
@@ -55,8 +60,8 @@ files are hardlinked so the ISO stores shared extents, illumos `boot_archive` ha
 deduplicated, and the final raw disk is compressed with `zstd --ultra -22 --long=27` (fast
 decompression; xz is not used).
 
-Measured `.raw.zst` sizes: linux ~16 MB, freebsd ~13 MB, netbsd ~12 MB, openbsd ~14 MB,
-dragonfly ~8 MB, illumos ~43 MB, redox ~7 MB, haiku ~17 MB, darwin ~64 MB.
+Measured `.raw.zst` sizes: linux ~12.7 MB, freebsd ~15 MB, netbsd ~7.4 MB, openbsd ~8.8 MB,
+dragonfly ~6.5 MB, illumos ~43 MB, redox ~7 MB, haiku ~26.6 MB, darwin ~64 MB.
 
 Kernels (release `kernels-v1`, all built from source unless noted): `linux` keeps its PVH
 microvm kernel (`linux-microvm-vmlinux`/`linux-microvm-bzImage`) and adds a full default-config
@@ -76,7 +81,8 @@ illumos, redox, haiku, darwin]`). Native runtime support bundles live in release
 `illumos-support.tar.zst` (OmniOS r151060 bloated userland + kernel modules),
 `redox-support.tar.zst` (bootloader/bootstrap/kernel + native Redox root tree + initfs +
 host `redoxfs-ar`/`redox-initfs-ar`), `haiku-support.tar.zst` (stage1/MBR + `bfs_shell` +
-native Haiku runtime tree, shell/tools, ICU/OpenSSL/libcurl libs). Kernels come from
+native Haiku runtime tree, shell/tools, ICU/OpenSSL/libcurl libs), `darwin-support.tar.zst`
+(PureDarwin root tree + `BOOTX64.EFI`/`BOOTIA32.EFI`/`boot-args.txt`). Kernels come from
 `kernels-v1`; the EVRP drivers (`evcore-*`, `puredarwin-kernel-evrp.zst`) come from
 `evcore-serial-v1` (all shims match virtio-serial 1af4:1043 only; native block/NIC drivers stay). The scratch builders use the kernels matching the drivers: `linux-microvm-bzImage`
 (matches the `evcore-linux-amd64.ko` vermagic), `netbsd-netbsd-MICROVM` (MODULAR),
@@ -133,26 +139,29 @@ Measured `.raw.zst`: ~17 MB.
 
 ### Darwin (PureDarwin x86_64 minimal, MPL-2.0 OR BSD-2-Clause)
 
-`fileos_scratch.py darwin` builds a FileOS Darwin disk from the open-source PureDarwin
-(`PureDarwin/PureDarwin` v2026.12.1) x86_64 minimal image (`puredarwin-minimal-*.img.zst`,
-passed as `--kernel`). PureDarwin is a full Darwin userland with XNU, `launchd`, `libSystem`
-and its own kernel-extension/userland packages; its own code is dual-licensed
-MPL-2.0 OR BSD-2-Clause and its NOTICE explicitly allows forks/modifications with attribution,
-so the resulting disk is freely redistributable (unlike Apple's macOS Recovery image).
+`fileos_scratch.py darwin` builds a FileOS Darwin disk **additively** from the open-source
+PureDarwin (`PureDarwin/PureDarwin` v2026.12.1) support bundle (`darwin-support.tar.zst`:
+root tree + `BOOTX64.EFI`/`BOOTIA32.EFI`/`boot-args.txt`) and the `puredarwin-kernel-evrp.zst`
+prelinked kernel collection from `evcore-serial-v1` (`--kernel`). PureDarwin is a full Darwin
+userland with XNU, `launchd`, `libSystem` and its own kernel-extension/userland packages; its
+own code is dual-licensed MPL-2.0 OR BSD-2-Clause and its NOTICE explicitly allows
+forks/modifications with attribution, so the resulting disk is freely redistributable (unlike
+Apple's macOS Recovery image).
 
-The image is a GPT disk: a FAT ESP with `EFI/BOOT/BOOTX64.EFI` (`xnu-loader`) + `EFI/BOOT/kernel`
-(XNU kernel collection) + `boot-args.txt`, and an ext4 root (`darwin-ext4`) with
-`/sbin/launchd` as PID 1. The builder keeps the kernel, bootloader and PureDarwin userland
-unchanged, and injects into the ext4 root with `debugfs` (no mount, no Nix):
+The builder creates a fresh GPT disk (64 MiB FAT ESP + 469 MiB ext4 root) and writes every
+file itself; no PureDarwin image is unpacked or edited:
 
-- the ESP `EFI/BOOT/kernel` (prelinked XNU kernel collection) is replaced with the
-  `puredarwin-kernel-evrp.zst` asset from `evcore-serial-v1`, which is the same PureDarwin minimal
-  kernel/kext set plus `evcore.kext` (`IOPCIPrimaryMatch` broad 1af4:1040..107f so the existing
-  `IOVirtIOBlock` still binds the root disk; the kext only claims 1af4:1043 for EVRP);
+- the ext4 root (`darwin-ext4`, UUID `cc946954-07e6-4f68-8786-4c884d1080bf`, matching the
+  xnu-loader ext4 UUID scan) is built with `mke2fs -d` from the support root tree, with
+  `/sbin/launchd` as PID 1 and the PureDarwin userland unchanged;
+- the evcore-prelinked XNU kernel collection is the ESP `EFI/BOOT/kernel`
+  (`puredarwin-kernel-evrp.zst`: same PureDarwin minimal kernel/kext set plus `evcore.kext`,
+  which only claims 1af4:1043 for EVRP; existing `IOVirtIOBlock` still binds the root disk);
 - `/bin/fileos-evrp-runner` + `/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist` —
   a `RunAtLoad`+`KeepAlive` LaunchDaemon running native `/bin/sh` that executes the
   `/tmp/evcore-todo-*` script markers written by `evcore.kext` (PureDarwin's launchd registers
-  no UND server, so the kernel's `KUNCExecute` fails). No agent binary or starter plist.
+  no UND server, so the kernel's `KUNCExecute` fails), plus `/etc/hostname`. No agent binary
+  or starter plist.
 
 USB storage works out of the box: the PureDarwin kernel collection already contains
 `AppleUSBEHCI`/`RavynXHCIPort`/`IOUSBMassStorageClass`, so a `usb-storage` disk hotplugged on

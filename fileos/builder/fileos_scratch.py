@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """easyfsmod — build a FileOS disk FROM AN EMPTY DISK using each OS's NATIVE userland.
 
-Unlike ``fileos_rebuild.py`` (which slims a mature distro rootfs), this builder starts from a
-blank GPT disk and writes:
+This builder is purely additive: it starts from an empty disk and writes EVERY file itself.
+Unlike ``fileos_rebuild.py`` (legacy: slims a mature distro rootfs), no published or upstream OS
+image is unpacked, trimmed or reused. Host-side tools (mke2fs/mkfs.vfat/mtools/makefs/bfs_shell/
+redoxfs-ar) create the native filesystems, and the builder writes:
 
   * the OS's own native userland (init, shell, coreutils, DHCP client) from its official
     release sets / package files:
@@ -13,8 +15,9 @@ blank GPT disk and writes:
         devfsadm and soconfig from OmniOS r151060 packages;
       - redox: native Redox initfs init + ion/bash/coreutils from the official RedoxFS image;
       - haiku: native launch_daemon/net_server + Haiku r1beta5 bash/coreutils from the hpkg;
-      - darwin: PureDarwin (launchd, zsh, toybox, configd/ipconfig) — evcore.kext is added to
-        the prelinked kernel plus a tiny launchd runner for EXEC;
+      - darwin: PureDarwin root tree from the support bundle (launchd, zsh, toybox, configd/
+        ipconfig) written to a fresh ext4 root; evcore.kext is in the prelinked kernel plus a
+        tiny launchd runner for EXEC;
   * the easy-vm-virtio ``evcore`` EVRP driver (kernel module / add-on / userspace scheme), the
     only FileOS component in the guest: the host talks EVRP over virtio-serial with no guest
     agent and no network;
@@ -1937,115 +1940,94 @@ _DARWIN_EVRP_RUNNER_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 
 def build_darwin_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib.Path,
                          support: pathlib.Path | None = None, userland: pathlib.Path | None = None) -> pathlib.Path:
-    """FileOS Darwin: PureDarwin x86_64 minimal image (all-native userland) with EVRP.
+    """FileOS Darwin: fresh GPT disk built additively from the PureDarwin support bundle.
 
-    PureDarwin (PureDarwin/PureDarwin, MPL-2.0 OR BSD-2-Clause) already ships XNU, launchd,
-    libSystem, zsh, toybox, configd and ipconfig. The builder injects the easy-vm-virtio
-    evcore.kext into the prelinked kernel on the ESP (matched to 1af4:1043 only), installs the
-    tiny launchd runner that evcore.kext uses for EXEC/FS_DELETE/KILL (PureDarwin launchd has
-    no UND server), and removes any agent/starter files from earlier images. No FileOS binary
-    or daemon is added.
+    The support bundle carries the PureDarwin root tree (native XNU/Darwin userland: launchd,
+    libSystem, zsh, toybox, configd, ipconfig, kexts, ...) and the xnu-loader EFI files
+    (BOOTX64.EFI, BOOTIA32.EFI, boot-args.txt).  The builder creates the ext4 root with
+    mke2fs -d (preserving the original root UUID so the loader/XNU find it), adds the tiny
+    launchd runner that evcore.kext uses for EXEC/FS_DELETE/KILL (PureDarwin launchd has no
+    UND server), writes /etc/hostname, and puts the evcore-prelinked XNU kernel collection
+    (evcore-serial-v1 puredarwin-kernel-evrp.zst) on a fresh FAT ESP.
+
+    PureDarwin is MPL-2.0 OR BSD-2-Clause; no Apple macOS image is used.
     """
     work = pathlib.Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    src = pathlib.Path(kernel).resolve() if kernel else None
-    if src is None or not src.exists():
-        raise SystemExit("fileos_scratch: darwin needs --kernel <puredarwin minimal .img[.zst]>")
-    disk = work / "darwin-scratch.raw"
-    disk.unlink(missing_ok=True)
-    zst = src.read_bytes()[:4] == b"\x28\xb5\x2f\xfd"
-    if zst:
-        subprocess.run(["zstd", "-q", "-d", "-f", str(src), "-o", str(disk)], check=True)
-    else:
-        shutil.copy2(src, disk)
-    # Verify the image is the expected PureDarwin minimal layout (GPT: ESP + ext4 root).
-    r = subprocess.run(["sgdisk", "-i", "2", str(disk)], capture_output=True, text=True)
-    info = (r.stdout or "") + "\n" + (r.stderr or "")
-    import re as _re
-    m1 = _re.search(r"First sector:\s*(\d+)", info)
-    m2 = _re.search(r"Last sector:\s*(\d+)", info)
-    if not m1 or not m2:
-        with open(disk, "rb") as f:
-            f.seek(512)
-            hdr = f.read(92)
-            plba = struct.unpack_from("<Q", hdr, 72)[0]
-            n = struct.unpack_from("<I", hdr, 80)[0]
-            esz = struct.unpack_from("<I", hdr, 84)[0]
-            f.seek(plba * 512)
-            for _ in range(n):
-                e = f.read(esz)
-                if e[:16] == b"\0" * 16:
-                    continue
-                first, last = struct.unpack_from("<QQ", e, 32)
-                if last - first > 4096:
-                    break
-            else:
-                raise SystemExit("fileos_scratch: could not parse darwin root partition")
-    else:
-        first, last = int(m1.group(1)), int(m2.group(1))
-    root = work / "darwin-root.img"
-    with open(disk, "rb") as f:
-        f.seek(first * 512)
-        root.write_bytes(f.read((last - first + 1) * 512))
+    if support is None:
+        raise SystemExit("fileos_scratch: darwin needs --support (PureDarwin root+boot support bundle)")
+    support = pathlib.Path(support)
+    root_src = _need(support / "root", "PureDarwin support root tree")
+    boot_src = _need(support / "boot", "PureDarwin xnu-loader boot files")
+    kc_src = _need(pathlib.Path(kernel) if kernel else support / "boot/kernel", "Darwin prelinked kernel")
 
-    def dbg(*cmd: str) -> None:
-        subprocess.run(["debugfs", "-w", "-R", " ".join(cmd), str(root)],
-                       check=False, capture_output=True)
-
-    for d in ("/usr/local", "/usr/local/bin", "/var/run", "/var/log", "/etc/fileos", "/tmp"):
-        dbg("mkdir", d)
-    dbg("set_inode_field", "/tmp", "mode", "041777")
-    for p in ("/usr/local/bin/fileos-userland", "/usr/local/bin/easy-hypervisor-agent",
-              "/System/Library/LaunchDaemons/org.fileos.starter.plist",
-              "/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist",
-              "/bin/fileos-evrp-runner", "/etc/hostname"):
-        dbg("rm", p)
-
-    runner = work / "fileos-evrp-runner"
-    runner.write_text(_DARWIN_EVRP_RUNNER)
-    runner.chmod(0o755)
-    subprocess.run(["debugfs", "-w", "-R",
-                    "write %s /bin/fileos-evrp-runner" % runner, str(root)],
-                   check=True, capture_output=True)
-    plist = work / "org.fileos.evrp-runner.plist"
-    plist.write_text(_DARWIN_EVRP_RUNNER_PLIST)
-    subprocess.run(["debugfs", "-w", "-R",
-                    "write %s /System/Library/LaunchDaemons/org.fileos.evrp-runner.plist" % plist,
-                    str(root)], check=True, capture_output=True)
-    hostname = work / "darwin-hostname"
-    hostname.write_text("darwin\n")
-    subprocess.run(["debugfs", "-w", "-R", "write %s /etc/hostname" % hostname, str(root)],
-                   check=True, capture_output=True)
-    for p, mode in (("/bin/fileos-evrp-runner", "0100755"),
-                    ("/System/Library/LaunchDaemons/org.fileos.evrp-runner.plist", "0100644"),
-                    ("/etc/hostname", "0100644")):
-        subprocess.run(["debugfs", "-w", "-R", "set_inode_field %s mode %s" % (p, mode), str(root)],
-                       check=False, capture_output=True)
-    with open(disk, "r+b") as f:
-        f.seek(first * 512)
-        f.write(root.read_bytes())
-
-    # ESP: replace the prelinked kernel with the evcore-enabled PureDarwin KC (XNU + kexts +
-    # evcore.kext).  The prelinked kernel is an evcore-v1 release asset built from the same
-    # PureDarwin minimal kernel/kext set (only evcore.kext + the boot KC UUID differ).
-    kc_zst = _evcore_file(work, "puredarwin-kernel-evrp.zst")
     kc = work / "puredarwin-kernel-evrp"
-    if not kc.exists() or kc.stat().st_size < 1000000:
-        subprocess.run(["zstd", "-q", "-d", "-f", str(kc_zst), "-o", str(kc)], check=True)
-    esp_part = work / "darwin-esp.img"
-    esp_part.unlink(missing_ok=True)
-    with open(disk, "rb") as f:
-        f.seek(2048 * 512)
-        esp_part.write_bytes(f.read(ESP_MIB * 1048576))
-    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-    subprocess.run(["mcopy", "-o", "-i", str(esp_part), str(kc), "::/EFI/BOOT/kernel"],
-                   check=True, env=env)
-    with open(disk, "r+b") as f:
-        f.seek(2048 * 512)
-        f.write(esp_part.read_bytes())
-    total_sectors = disk.stat().st_size // 512
-    return _zst(disk, "darwin", total_sectors // 2048,
-                "PureDarwin ext4 root + FAT ESP (Darwin %s, native userland + evcore.kext)" % src.name)
+    kc.unlink(missing_ok=True)
+    if kc_src.read_bytes()[:4] == b"\x28\xb5\x2f\xfd":
+        subprocess.run(["zstd", "-q", "-d", "-f", str(kc_src), "-o", str(kc)], check=True)
+    else:
+        shutil.copy2(kc_src, kc)
+
+    tree = work / "scratch-root"
+    if tree.exists():
+        shutil.rmtree(tree)
+    shutil.copytree(root_src, tree, symlinks=True)
+    # Empty runtime directories and the launchd runner (native /bin/sh script).
+    for d in ("usr/local/bin", "var/run", "var/log", "etc/fileos", "tmp", "private/tmp"):
+        (tree / d).mkdir(parents=True, exist_ok=True)
+    (tree / "tmp").chmod(0o1777)
+    (tree / "private/tmp").chmod(0o1777)
+    (tree / "bin/fileos-evrp-runner").write_text(_DARWIN_EVRP_RUNNER)
+    (tree / "bin/fileos-evrp-runner").chmod(0o755)
+    (tree / "System/Library/LaunchDaemons/org.fileos.evrp-runner.plist").write_text(
+        _DARWIN_EVRP_RUNNER_PLIST)
+    (tree / "System/Library/LaunchDaemons/org.fileos.evrp-runner.plist").chmod(0o644)
+    (tree / "etc/hostname").write_text("darwin\n")
+    (tree / "etc/hostname").chmod(0o644)
+    # mke2fs -d records the on-disk owner; the build runner may be unprivileged, so normalise
+    # to the original ownership (root:root, with the PureDarwin /Users/user account 501:20).
+    if os.geteuid() == 0:
+        for dirpath, dirnames, filenames in os.walk(tree):
+            p = pathlib.Path(dirpath)
+            rel = p.relative_to(tree).as_posix()
+            uid, gid = (501, 20) if (rel == "Users/user" or rel.startswith("Users/user/")) else (0, 0)
+            os.chown(p, uid, gid, follow_symlinks=False)
+            for n in filenames:
+                q = p / n
+                if not q.is_symlink():
+                    os.chown(q, uid, gid)
+
+    # Fresh ext4 root (same UUID/label/features as the PureDarwin minimal root so xnu-loader's
+    # ext4 UUID scan and XNU's root mount find it).
+    rootimg = work / "darwin-root.ext4"
+    rootimg.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "469M", str(rootimg)], check=True)
+    r = subprocess.run(
+        ["mke2fs", "-q", "-t", "ext4", "-F", "-b", "4096", "-I", "256", "-i", "4096",
+         "-L", "darwin-ext4", "-U", "cc946954-07e6-4f68-8786-4c884d1080bf",
+         "-O", "has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,"
+               "metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,^orphan_file",
+         "-d", str(tree), str(rootimg)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("mke2fs failed: %s" % ((r.stdout or "") + (r.stderr or ""))[-1200:])
+    say("darwin ext4 root: %d bytes" % rootimg.stat().st_size)
+
+    disk, p1s, p2s, disk_mib = _new_gpt(work, "darwin-scratch.raw", rootimg.stat().st_size,
+                                        "8300", "Darwin ext4 Root")
+    _put_root(disk, p2s, rootimg)
+
+    esp = work / "darwin-esp.img"
+    esp.unlink(missing_ok=True)
+    subprocess.run(["truncate", "-s", "%dM" % ESP_MIB, str(esp)], check=True)
+    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "EFI", str(esp)], check=True, capture_output=True)
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    for name in ("BOOTX64.EFI", "BOOTIA32.EFI", "boot-args.txt"):
+        mcopy(_need(boot_src / name, "PureDarwin boot file"), "::/EFI/BOOT/" + name)
+    mcopy(kc, "::/EFI/BOOT/kernel")
+    _put_esp(disk, p1s, esp)
+    return _zst(disk, "darwin", disk_mib,
+                "ext4 (PureDarwin native userland + evcore.kext)")
 
 
 BUILDERS = {
