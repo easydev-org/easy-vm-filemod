@@ -412,13 +412,13 @@ func mountZFS(ed *filemod.Editor) error {
 	cmd := fmt.Sprintf("zpool import -f -N tank 2>/dev/null || zpool import -f -N $(zpool import 2>/dev/null | awk '/pool:/{print $2; exit}') 2>/dev/null; " +
 		"zfs list 2>/dev/null | head; zfs set mountpoint=/mnt tank 2>/dev/null || zfs set mountpoint=/mnt $(zfs list -H -o name 2>/dev/null | head -1) 2>/dev/null; zfs mount -a 2>/dev/null; true")
 	_, _, _ = ed.Run(cmd, 2*time.Minute)
-	if _, o, _ := ed.Run("ls /mnt 2>/dev/null | head -3", time.Minute); strings.TrimSpace(o) == "" {
+	// An empty pool root at /mnt also makes `ls /mnt` empty, so probe the pool itself
+	// rather than the mountpoint contents.
+	if code, o, _ := ed.Run("zpool list -H -o name tank 2>/dev/null", time.Minute); code != 0 || strings.TrimSpace(o) == "" {
 		// create a fresh pool if none exists
 		if code, out, err := ed.Run("zpool create -f tank "+base+" && zfs set mountpoint=/mnt tank", 2*time.Minute); err != nil || code != 0 {
 			return fmt.Errorf("zpool create: %v %s", err, out)
 		}
-		ed.Mounted = true
-		return nil
 	}
 	ed.Mounted = true
 	return nil
