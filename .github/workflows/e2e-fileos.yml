@@ -225,8 +225,9 @@ jobs:
                          "-drive", "if=pflash,format=raw,file=%s" % varsfd,
                          "-drive", "file=%s,if=none,format=raw,id=d" % disk,
                          "-device", "virtio-blk-pci,drive=d,bootindex=0",
-                         "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
-                         "-device", "virtio-blk-pci,drive=t",
+                         # A second virtio-blk at boot confuses PureDarwin's root-device
+                         # selection (it probes the extra disk as root and then hits ext4
+                         # I/O errors); the hotplug target is attached over xHCI instead.
                          "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet",
                          "-device", "qemu-xhci,id=xhci"] + evargs
               p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -308,7 +309,7 @@ jobs:
                       sh("cd /tmp && tar cf t.tar f g && mkdir -p x && cd x && tar xf ../t.tar && cat f")
                       sh("echo scratch-persist > /tmp/marker; sync; cat /tmp/marker")
                       o = sh("ls /dev/disk*")
-                      assert "/dev/disk1" in o, "second virtio disk not visible: %s" % o
+                      assert "/dev/disk0" in o, "root disk missing: %s" % o
                       # USB hotplug: attach an APFS image as usb-storage on the xHCI bus at runtime.
                       hp = work / "hp.img"
                       subprocess.run(["truncate", "-s", "128M", str(hp)], check=True)
