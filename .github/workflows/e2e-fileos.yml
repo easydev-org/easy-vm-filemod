@@ -227,7 +227,8 @@ jobs:
                          "-device", "virtio-blk-pci,drive=d,bootindex=0",
                          "-drive", "file=%s,if=none,format=raw,id=t" % tgt,
                          "-device", "virtio-blk-pci,drive=t",
-                         "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet"] + evargs
+                         "-netdev", "user,id=agentnet", "-device", "e1000,netdev=agentnet",
+                         "-device", "qemu-xhci,id=xhci"] + evargs
               p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
               conn = None; client = None
               try:
@@ -308,6 +309,36 @@ jobs:
                       sh("echo scratch-persist > /tmp/marker; sync; cat /tmp/marker")
                       o = sh("ls /dev/disk*")
                       assert "/dev/disk1" in o, "second virtio disk not visible: %s" % o
+                      # USB hotplug: attach an APFS image as usb-storage on the xHCI bus at runtime.
+                      hp = work / "hp.img"
+                      subprocess.run(["truncate", "-s", "128M", str(hp)], check=True)
+                      subprocess.run(["mkapfs", "-L", "FILEOSAPFS", str(hp)], check=True)
+                      qf.write(b'{"execute":"blockdev-add","arguments":{"driver":"raw","node-name":"hp0","file":{"driver":"file","filename":"' + str(hp).encode() + b'"}}\n'); qf.flush(); qf.readline()
+                      qf.write(b'{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"hp0","id":"usb-hp0"}}\n'); qf.flush()
+                      while True:
+                          ln = qf.readline()
+                          if b'"return"' in ln or b'"error"' in ln: break
+                      time.sleep(8)
+                      sh("mkdir -p /mnt")
+                      vol = ""
+                      for _ in range(20):
+                          o = sh("ls /dev/disk* /dev/disk*s* 2>&1")
+                          for tok in o.split():
+                              tail = tok.rsplit("/", 1)[-1]
+                              if re.match(r"disk[1-9]\d*s\d+$", tail):
+                                  vol = "/dev/" + tail
+                          if vol: break
+                          time.sleep(2)
+                      assert vol, "hotplug usb-storage APFS volume node not found"
+                      ok = False
+                      for _ in range(10):
+                          o = sh("mount -t apfs %s /mnt 2>&1; echo mrc=$?" % vol)
+                          if "mrc=0" in o: ok = True; break
+                          time.sleep(2)
+                      assert ok, "hotplug APFS mount failed: %s" % o
+                      sh("echo hotplug-persist > /mnt/marker.txt && sync && cat /mnt/marker.txt")
+                      sh("sync; umount /mnt")
+                      print("=== USB hotplug APFS PASSED ===")
                   print("=== userland/root/disk PASSED ===")
                   print("ALL PASSED for %s (from-empty-disk FileOS)" % osname)
               finally:
