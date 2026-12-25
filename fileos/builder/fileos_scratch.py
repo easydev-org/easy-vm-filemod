@@ -880,6 +880,12 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
         if p.exists() or p.is_symlink():
             p.unlink()
         p.symlink_to(target)
+    # Native filesystem tools (e2fsprogs/xfsprogs/btrfs-progs/util-linux/dosfstools from
+    # Alpine packages) shipped in the support bundle's extra/ tree; overlay them after the
+    # busybox applet symlinks so the real mount/losetup/blkid/mkfs tools win.
+    extra = support / "extra" if support is not None else None
+    if extra is not None and extra.is_dir():
+        _copy_support(tree, extra)
     shutil.copy2(evcore, tree / "usr/local/bin/evcore.ko")
     (tree / "usr/local/bin/evcore.ko").chmod(0o644)
     _write_native_etc(tree, "linux")

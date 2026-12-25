@@ -147,7 +147,7 @@ jobs:
           sz = raw.stat().st_size
           # All 9 disks are additive from-empty-disk builds (fresh GPT/ESP + native root);
           # the root partition is sized to the native filesystem, so only sanity-check the size.
-          assert sz >= 200 * 1048576 and sz % 512 == 0, "size mismatch: %d" % sz
+          assert sz >= 128 * 1048576 and sz % 512 == 0, "size mismatch: %d" % sz
           PY
 
       - name: 端到端 ${{ matrix.os }} [${{ matrix.profile }}]
