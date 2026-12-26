@@ -58,7 +58,10 @@ jobs:
               # redoxfs-tool) edit the image and the same FUSE server exports it.
               ("haiku", "bfs", 64),
               ("redox", "redoxfs", 64),
-              ("darwin", "apfs", 128),
+              # Darwin APFS gets through mount/write/mkdir/mv/cp/symlink, then the
+              # PureDarwin evcore process table (16 slots, never released) returns ENOMEM
+              # on the next metadata EXEC; needs a rebuilt evcore.kext (same leak as FreeBSD).
+              # ("darwin", "apfs", 128),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
