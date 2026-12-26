@@ -6,7 +6,7 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 
 - `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot/mount).
 - `internal/evrp` — EVRP client over virtio-serial (the only guest control channel; no agent, no guest network).
-- `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage / blockdev-del).
+- `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage or virtio-blk-pci / blockdev-del).
 - `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`), per-OS profile, hot-plug/detach.
 - `internal/filemod` — `Editor` API: `Open`/`Mkfs`/`Mount`/`Ls`/`Read`/`Write`/`Chroot`/`Close`.
 - `internal/fusefs` — minimal pure-Go Linux FUSE (low-level `/dev/fuse` protocol, no libfuse)
@@ -164,7 +164,7 @@ own code is dual-licensed MPL-2.0 OR BSD-2-Clause and its NOTICE explicitly allo
 forks/modifications with attribution, so the resulting disk is freely redistributable (unlike
 Apple's macOS Recovery image).
 
-The builder creates a fresh GPT disk (64 MiB FAT ESP + 469 MiB ext4 root) and writes every
+The builder creates a fresh GPT disk (64 MiB FAT ESP + 448 MiB ext4 root) and writes every
 file itself; no PureDarwin image is unpacked or edited:
 
 - the ext4 root (`darwin-ext4`, UUID `cc946954-07e6-4f68-8786-4c884d1080bf`, matching the
@@ -195,7 +195,7 @@ Published as single-layer OCI artifacts `ghcr.io/easydev-org/easy-vm-filemod:dis
 | linux | ext4, xfs, btrfs, vfat |
 | netbsd | ffs |
 | openbsd | ffs2 |
-| freebsd | ufs, ufs2 |
+| freebsd | ufs, ufs2, zfs |
 | dragonfly | hammer2, dragonfly-ufs |
 | illumos | illumos-ufs, illumos-zfs |
 | darwin | apfs (read/write via PureDarwin; new containers created on host with `mkapfs`) |
