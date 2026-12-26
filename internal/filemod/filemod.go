@@ -306,7 +306,10 @@ func (e *Editor) diskSet() map[string]bool {
 	case "openbsd":
 		cmd = "sysctl -n hw.disknames 2>/dev/null"
 	case "freebsd":
-		cmd = "ls -1 /dev/da[0-9]* /dev/vtbd[0-9]* 2>/dev/null"
+		// Exclude the appliance root disk (always vtbd0: ufs:/dev/vtbd0p2): EVRP can answer
+		// before rc(8) mounts devfs, so a baseline taken early may be empty and the newly
+		// attached target would then be confused with the root disk.
+		cmd = "for d in /dev/da[0-9] /dev/vtbd[0-9]; do [ \"$d\" = /dev/vtbd0 ] && continue; [ -e \"$d\" ] && echo \"$d\"; done"
 	case "dragonfly":
 		// `ls` in the slim DragonFly appliance is a broken ncurses-linked binary; use the shell's
 		// own glob expansion instead.
