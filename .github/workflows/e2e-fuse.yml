@@ -144,7 +144,7 @@ jobs:
             exit 1
           fi
           echo "MOUNTED: $(grep " /tmp/mnt-$FS " /proc/mounts)"
-          echo "--- mount log tail"; tail -5 /tmp/mount-$FS.log
+          echo "--- mount log tail"; tail -20 /tmp/mount-$FS.log
           # sanity: ls root
           ls -la "$mnt"
           # 1) write a new file from host
