@@ -6,13 +6,9 @@ name: e2e-fuse
 # host commands (write/append/mkdir/mv/symlink/chmod/truncate/rm/cp in+out/df), unmount,
 # and verify the resulting image is clean.
 
+# Manual-only: the FUSE mount code lives on the serial-only branch; dispatch with
+#   gh workflow run e2e-fuse.yml --ref serial-only
 on:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/e2e-fuse.yml"
-      - "cmd/vmfilemod/**"
-      - "internal/**"
   workflow_dispatch:
     inputs:
       os:
