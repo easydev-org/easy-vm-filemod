@@ -161,6 +161,8 @@ jobs:
           raws = list(pathlib.Path("work/scratch").glob("%s-scratch.raw" % osname))
           assert raws, "no %s-scratch.raw built" % osname
           raw = raws[0]
+          assert raw.stat().st_size == 512 * 1048576, \
+              "expected uniform 512 MiB disk, got %d" % raw.stat().st_size
           roots = list(pathlib.Path("work/scratch").glob("%s-root.*" % osname))
           if osname in ("redox", "haiku", "darwin"):
               print("SCRATCH %s DISK OK:" % osname.upper(), raw)

@@ -32,17 +32,21 @@ native, non-COW, writable root filesystem
 RedoxFS, BFS, ext4); `/etc`, `/var` and `/root` stay on the writable root, with no tmpfs/mfs
 overlay of those directories.
 
+All 9 disks share one uniform geometry: **exactly 512 MiB = 64 MiB boot region
+(FAT ESP on the UEFI OSes, BIOS boot area on Haiku) + 448 MiB native root** (the root
+filesystem image is 446 MiB so it fits the GPT partition after alignment/backup headers).
+
 | OS | native userland | boot layout |
 |---|---|---|
-| linux | static busybox (init + ash + applets) | 64 MiB ESP: GRUB2 standalone + bzImage; ext4 root |
-| freebsd | native /sbin/init, /bin/sh, ifconfig, dhclient, awk/sed/bsdtar | loader.efi + kernel on ESP; UFS2 root |
-| netbsd | native /sbin/init, /bin/sh, ifconfig, dhcpcd, tar | bootx64.efi on ESP; FFSv2/UFS2 root (`/netbsd` + `boot.cfg` on root) |
-| openbsd | native /sbin/init, ksh, ifconfig, dhcpleased, tar | BOOTX64.EFI on ESP; OpenBSD FFS/UFS1 root with disklabel in its system area |
-| dragonfly | native /sbin/init, /bin/sh, ifconfig, dhclient, bsdtar | loader.efi + `/boot` on ESP; UFS1 root |
-| illumos | native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dladm/dlmgmtd/ipmgmtd/dhcpagent, devfsadm, soconfig | GRUB2 standalone (multiboot2 unix + boot_archive); UFS1 root |
-| redox | native Redox initfs init + bash/coreutils/applets/ion, pcid/smolnetd/dnsd/dhcpd | FAT12 ESP (`BOOTX64.EFI`) + RedoxFS v6 root at LBA 4096 |
-| haiku | native launch_daemon/net_server + bash/coreutils/sed/grep/awk/tar from r1beta5 packages | BIOS MBR + BFS v2 root at LBA 12288 (stage1 in block 0) |
-| darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | fresh GPT: FAT ESP (`BOOTX64.EFI`/`BOOTIA32.EFI` xnu-loader + `kernel` + `boot-args.txt`) + ext4 root built with `mke2fs -d` |
+| linux | static busybox (init + ash + applets) | 64 MiB ESP: GRUB2 standalone + bzImage; 448 MiB ext4 root |
+| freebsd | native /sbin/init, /bin/sh, ifconfig, dhclient, awk/sed/bsdtar | 64 MiB ESP: loader.efi + kernel; 448 MiB UFS2 root |
+| netbsd | native /sbin/init, /bin/sh, ifconfig, dhcpcd, tar | 64 MiB ESP: bootx64.efi; 448 MiB FFSv2/UFS2 root (`/netbsd` + `boot.cfg` on root) |
+| openbsd | native /sbin/init, ksh, ifconfig, dhcpleased, tar | 64 MiB ESP: BOOTX64.EFI; 448 MiB OpenBSD FFS/UFS1 root with disklabel in its system area |
+| dragonfly | native /sbin/init, /bin/sh, ifconfig, dhclient, bsdtar | 64 MiB ESP: loader.efi + `/boot`; 448 MiB UFS1 root |
+| illumos | native /sbin/init (Solaris init), ksh93, OI coreutils, ipadm/dladm/dlmgmtd/ipmgmtd/dhcpagent, devfsadm, soconfig | 64 MiB ESP: GRUB2 standalone (multiboot2 unix + boot_archive); 448 MiB UFS1 root |
+| redox | native Redox initfs init + bash/coreutils/applets/ion, pcid/smolnetd/dnsd/dhcpd | 64 MiB FAT32 ESP (`BOOTX64.EFI`) + 448 MiB RedoxFS v6 root at LBA 133120 |
+| haiku | native launch_daemon/net_server + bash/coreutils/sed/grep/awk/tar from r1beta5 packages | 64 MiB BIOS boot area (MBR + stage1) + 448 MiB BFS v2 root at LBA 131072 |
+| darwin | PureDarwin (launchd, zsh, toybox, configd/ipconfig) | fresh GPT: 64 MiB FAT ESP (`BOOTX64.EFI`/`BOOTIA32.EFI` xnu-loader + `kernel` + `boot-args.txt`) + 448 MiB ext4 root built with `mke2fs -d` |
 
 Each OS loads `evcore` with its native mechanism: `insmod` in `/etc/rc.fileos` (Linux),
 `evcore_load="YES"` in the FreeBSD loader.conf, `modload` (NetBSD, illumos `modload` +
@@ -60,8 +64,8 @@ files are hardlinked so the ISO stores shared extents, illumos `boot_archive` ha
 deduplicated, and the final raw disk is compressed with `zstd --ultra -22 --long=27` (fast
 decompression; xz is not used).
 
-Measured `.raw.zst` sizes: linux ~12.7 MB, freebsd ~15 MB, netbsd ~7.4 MB, openbsd ~8.8 MB,
-dragonfly ~6.5 MB, illumos ~43 MB, redox ~7 MB, haiku ~26.6 MB, darwin ~64 MB.
+Measured `.raw.zst` sizes: linux ~15 MB, freebsd ~16 MB, netbsd ~8 MB, openbsd ~9 MB,
+dragonfly ~7 MB, illumos ~56 MB, redox ~9 MB, haiku ~26 MB, darwin ~64 MB.
 
 Kernels (release `kernels-v1`, all built from source unless noted): `linux` keeps its PVH
 microvm kernel (`linux-microvm-vmlinux`/`linux-microvm-bzImage`) and adds a full default-config

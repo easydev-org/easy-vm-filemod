@@ -43,8 +43,13 @@ import shutil
 import struct
 import subprocess
 
+# Uniform published disk geometry: every OS disk is exactly 512 MiB =
+# 64 MiB boot region (FAT ESP for UEFI OSes, BIOS boot area for Haiku) + 448 MiB root.
+# GPT places the ESP at LBA 2048 (1 MiB) and the root partition after it, so the root
+# filesystem image itself is capped at 446 MiB to leave room for GPT alignment + backup table.
+DISK_MIB = 512
 ESP_MIB = 64
-ROOT_MIB = 24
+ROOT_MIB = 446
 ESP_SECTORS = ESP_MIB * 2048
 
 
@@ -643,16 +648,19 @@ def _patch_illumos_ufs(path: pathlib.Path) -> None:
 
 def _new_gpt(work: pathlib.Path, name: str, root_bytes: int, root_type: str = "8300",
              label: str = "root") -> tuple[pathlib.Path, int, int, int]:
-    """Create a GPT disk: 64 MiB ESP at 2048 + root partition sized to fit root_bytes.
+    """Create a fixed 512 MiB GPT disk: 64 MiB ESP at 2048 + root partition filling the rest.
 
     Returns (disk, p1_start_sector, p2_start_sector, disk_mib).
     """
-    root_mib = max(ROOT_MIB, (root_bytes + 1048575) // 1048576 + 4)
-    disk_mib = ESP_MIB + root_mib + 4
+    disk_mib = DISK_MIB
     total = disk_mib * 1024 * 1024 // 512
     p1s, p1e = 2048, 2048 + ESP_SECTORS - 1
     p2s = (p1e + 1 + 2047) // 2048 * 2048
     p2e = total - 34
+    root_sectors = (root_bytes + 511) // 512
+    if root_sectors > p2e - p2s + 1:
+        raise SystemExit("fileos_scratch: %s root image %d bytes does not fit 448 MiB partition"
+                         % (name, root_bytes))
     disk = work / name
     disk.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "%dM" % disk_mib, str(disk)], check=True)
@@ -937,7 +945,7 @@ def build_linux_scratch(work: pathlib.Path, agent: pathlib.Path, kernel_bzImage:
     _mknod(tree / "dev/null", 0o666 | 0o20000, 1, 3)
     say("linux ext4 tree: %d busybox applets" % len(applets))
     # Native writable ext4 root via mke2fs -d (host-side, no ISO9660, no /etc.ro).
-    root_mib = 128
+    root_mib = ROOT_MIB
     rootimg = work / "linux-root.ext4"
     rootimg.unlink(missing_ok=True)
     r = subprocess.run(["truncate", "-s", "%dM" % root_mib, str(rootimg)], check=True)
@@ -1099,7 +1107,7 @@ def build_freebsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     say("freebsd ufs2 tree")
     _optimize_tree(tree, strip=False)
     rootimg = work / "freebsd-root.ufs"
-    _makefs_ffs(work, rootimg, tree, version=2, size_mb=128, free_files=20000, freebsd=True)
+    _makefs_ffs(work, rootimg, tree, version=2, size_mb=ROOT_MIB, free_files=20000, freebsd=True)
     disk, p1s, p2s, disk_mib = _new_gpt(work, "freebsd-scratch.raw", rootimg.stat().st_size, "a503", "root")
     _put_root(disk, p2s, rootimg)
     esp = _new_esp(work, "freebsd-esp.img")
@@ -1197,7 +1205,7 @@ def build_netbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     rootimg = work / "netbsd-root.ffs"
     # NetBSD accepts the Debian/NetBSD makefs UFS2 layout (sblockloc=8192) and, unlike
     # FreeBSD's makefs on Linux, writes the mtree device numbers correctly.
-    _makefs_ffs(work, rootimg, tree, version=2, size_mb=128, free_files=20000, spec=spec, freebsd=False)
+    _makefs_ffs(work, rootimg, tree, version=2, size_mb=ROOT_MIB, free_files=20000, spec=spec, freebsd=False)
     disk, p1s, p2s, disk_mib = _new_gpt(work, "netbsd-scratch.raw", rootimg.stat().st_size, "A902", "root")
     _put_root(disk, p2s, rootimg)
     esp = _new_esp(work, "netbsd-esp.img")
@@ -1268,7 +1276,7 @@ def build_dragonfly_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pat
     spec = _spec_mtree(work, "dragonfly-devs.spec",
                        [("console", "0600", 0, 0), ("null", "0666", 2, 2)])
     rootimg = work / "dragonfly-root.ufs"
-    _makefs_ffs(work, rootimg, tree, version=1, size_mb=128, free_files=20000, spec=spec)
+    _makefs_ffs(work, rootimg, tree, version=1, size_mb=ROOT_MIB, free_files=20000, spec=spec)
     disk, p1s, p2s, disk_mib = _new_gpt(work, "dragonfly-scratch.raw", rootimg.stat().st_size, "bf01", "root")
     _put_root(disk, p2s, rootimg)
     esp = _new_esp(work, "dragonfly-esp.img")
@@ -1347,11 +1355,11 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         f.write("./dev/rvnd0c type=char mode=0640 uid=0 gid=5 device=native,41,2\n")
         f.write("./dev/vnd0a type=block mode=0640 uid=0 gid=5 device=native,14,0\n")
         f.write("./dev/rvnd0a type=char mode=0640 uid=0 gid=5 device=native,41,0\n")
-    root_mib = 128
+    root_mib = ROOT_MIB
     rootimg = work / "openbsd-root.ffs"
     _makefs_ffs(work, rootimg, tree, version=1, size_mb=root_mib, free_files=20000, spec=spec)
     _patch_openbsd_ffs_oldformat(rootimg)
-    disk_mib = ESP_MIB + root_mib + 4
+    disk_mib = DISK_MIB
     total = disk_mib * 1024 * 1024 // 512
     p1s = 2048
     p1e = p1s + ESP_MIB * 2048 - 1
@@ -1517,34 +1525,31 @@ def build_redox_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
 
     part = work / "scratch-redoxfs.img"
     part.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "384M", str(part)], check=True)
+    subprocess.run(["truncate", "-s", "%dM" % ROOT_MIB, str(part)], check=True)
     subprocess.run([str(arfs), str(part), str(tree)], check=True, capture_output=True)
     part_bytes = part.stat().st_size
     p2sectors = (part_bytes + 511) // 512
-    p2s, p2e = 4096, 4096 + p2sectors - 1
-    total_sectors = p2e + 2048
+    total_sectors = DISK_MIB * 1024 * 1024 // 512
+    p1s, p1e = 2048, 2048 + ESP_SECTORS - 1
+    p2s, p2e = p1e + 1, total_sectors - 34
+    if p2sectors > p2e - p2s + 1:
+        raise SystemExit("fileos_scratch: redox root image does not fit 448 MiB partition")
     disk = work / "redox-scratch.raw"
     disk.unlink(missing_ok=True)
     subprocess.run(["truncate", "-s", "%d" % (total_sectors * 512), str(disk)], check=True)
     subprocess.run(["sgdisk", "-o", str(disk)], check=True, capture_output=True)
     subprocess.run(["sgdisk", "--set-alignment=2048",
-                    "-n", "1:2048:4095", "-t", "1:ef00", "-c", "1:EFI",
+                    "-n", "1:%d:%d" % (p1s, p1e), "-t", "1:ef00", "-c", "1:EFI",
                     "-n", "2:%d:%d" % (p2s, p2e), "-t", "2:8300", "-c", "2:REDOX",
                     str(disk)], check=True, capture_output=True)
     with open(disk, "r+b") as d, open(part, "rb") as p:
         d.seek(p2s * 512)
         shutil.copyfileobj(p, d)
-    esp = work / "redox-esp.img"
-    esp.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "1M", str(esp)], check=True)
-    subprocess.run(["mkfs.vfat", "-F", "12", "-n", "EFI", str(esp)], check=True, capture_output=True)
-    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-    subprocess.run(["mmd", "-i", str(esp), "::/EFI", "::/EFI/BOOT"], check=True, env=env)
-    subprocess.run(["mcopy", "-o", "-i", str(esp), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"],
-                   check=True, env=env)
-    with open(disk, "r+b") as d, open(esp, "rb") as e:
-        d.seek(2048 * 512)
-        d.write(e.read())
+    esp = _new_esp(work, "redox-esp.img")
+    mmd, mcopy = _mtools(esp)
+    mmd("::/EFI", "::/EFI/BOOT")
+    mcopy(bootx64, "::/EFI/BOOT/BOOTX64.EFI")
+    _put_esp(disk, p1s, esp)
     return _zst(disk, "redox", total_sectors // 2048, "RedoxFS v6 root (native Redox userland)")
 
 
@@ -1629,7 +1634,7 @@ def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
 
     p0 = work / "scratch-haiku-bfs.img"
     p0.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "420M", str(p0)], check=True)
+    subprocess.run(["truncate", "-s", "%dM" % (DISK_MIB - ESP_MIB), str(p0)], check=True)
     attr_dir = pathlib.Path("/tmp/haiku-attrs")
     attr_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -1649,22 +1654,24 @@ def build_haiku_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathlib
         cmds = ["cp -r --ignore-attributes :%s /myfs/home" % (tree / "home"), "sync", "quit"]
         subprocess.run([str(bfs), str(p0)], input="\n".join(cmds) + "\n", text=True,
                        capture_output=True, env=env)
+    # 64 MiB boot area (BIOS MBR + stage1) followed by the 448 MiB BFS partition = 512 MiB.
+    boot_sectors = ESP_MIB * 2048
     s1 = stage1.read_bytes()
     with open(p0, "r+b") as f:
         f.seek(0); f.write(s1[:512])
         f.seek(676); f.write(s1[676:1024])
-        f.seek(506); f.write(struct.pack("<I", 12288))
+        f.seek(506); f.write(struct.pack("<I", boot_sectors))
     disk = work / "haiku-scratch.raw"
     disk.unlink(missing_ok=True)
-    total_sectors = 12288 + p0.stat().st_size // 512
+    total_sectors = boot_sectors + p0.stat().st_size // 512
     with open(disk, "wb") as d:
         d.write(mbr.read_bytes()[:440])
         d.write(b"\0" * 6)
         d.write(struct.pack("<BBBBBBBBII", 0x80, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff,
-                            12288, p0.stat().st_size // 512))
+                            boot_sectors, p0.stat().st_size // 512))
         d.write(b"\0" * 48)
         d.write(b"\x55\xaa")
-        d.seek(12288 * 512)
+        d.seek(boot_sectors * 512)
         shutil.copyfileobj(open(p0, "rb"), d)
     return _zst(disk, "haiku", total_sectors // 2048, "BFS v2 root (native Haiku userland)")
 
@@ -1902,7 +1909,7 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     # ELF section headers (the Linux/BSD strip optimisation) breaks every dynamically linked
     # binary in the guest (_umem_* / libmapmalloc failures), so keep illumos ELFs intact.
     _optimize_tree(tree, strip=False)
-    root_mib = 560
+    root_mib = ROOT_MIB
     rootimg = work / "illumos-root.ufs"
     # illumos struct direct / superblock differ from 4.4BSD; makefs UFS1 + patch works and
     # the illumos kernel/loader can read it (verified in KVM).
@@ -2049,7 +2056,7 @@ def build_darwin_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathli
     # ext4 UUID scan and XNU's root mount find it).
     rootimg = work / "darwin-root.ext4"
     rootimg.unlink(missing_ok=True)
-    subprocess.run(["truncate", "-s", "469M", str(rootimg)], check=True)
+    subprocess.run(["truncate", "-s", "%dM" % ROOT_MIB, str(rootimg)], check=True)
     r = subprocess.run(
         ["mke2fs", "-q", "-t", "ext4", "-F", "-b", "4096", "-I", "256", "-i", "4096",
          "-L", "darwin-ext4", "-U", "cc946954-07e6-4f68-8786-4c884d1080bf",
