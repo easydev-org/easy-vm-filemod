@@ -50,6 +50,7 @@ jobs:
               ("openbsd", "ffs2", 512),
               ("dragonfly", "hammer2", 512),
               ("illumos", "illumos-ufs", 512),
+              ("illumos", "illumos-zfs", 512),
               # Host-edited filesystems: no appliance VM; the host tools (bfs_shell /
               # redoxfs-tool) edit the image and the same FUSE server exports it.
               ("haiku", "bfs", 64),
