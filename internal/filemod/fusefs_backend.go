@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/easydev-org/easy-vm-filemod/internal/evrp"
 	"github.com/easydev-org/easy-vm-filemod/internal/fusefs"
 )
 
@@ -14,23 +15,36 @@ import (
 // File data uses the native EVRP FS_READ/FS_WRITE offset ops; metadata uses EVRP EXEC
 // (busybox/BSD coreutils) until the EVRP protocol grows native POSIX metadata operations.
 type evrpBackend struct {
-	ed *Editor
+	c       *evrp.Client
+	mountPt string
 }
 
 // FUSEBackend returns a FUSE backend for the currently mounted target (after Mount).
 func (e *Editor) FUSEBackend() (fusefs.Backend, error) {
-	if e.VM == nil || !e.Mounted {
+	if e.VM == nil || !e.Mounted || e.VM.EVRP() == nil {
 		return nil, fmt.Errorf("FUSE backend requires a mounted appliance target")
 	}
-	return &evrpBackend{ed: e}, nil
+	return NewEVRPBackend(e.VM.EVRP(), e.MountPt), nil
+}
+
+// NewEVRPBackend builds a FUSE backend over an EVRP connection whose guest mount point is
+// mountPt. File data uses FS_READ/FS_WRITE; metadata uses EXEC in the guest.
+func NewEVRPBackend(c *evrp.Client, mountPt string) fusefs.Backend {
+	if mountPt == "" {
+		mountPt = "/mnt"
+	}
+	return &evrpBackend{c: c, mountPt: mountPt}
 }
 
 func (b *evrpBackend) guestPath(p string) string {
-	return b.ed.targetPath(p)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimRight(b.mountPt, "/") + p
 }
 
 func (b *evrpBackend) run(cmd string) (string, error) {
-	code, out, err := b.ed.VM.Exec(cmd, 2*time.Minute)
+	code, out, err := b.c.Exec(cmd, 2*time.Minute)
 	if err != nil {
 		return out, err
 	}
@@ -42,7 +56,7 @@ func (b *evrpBackend) run(cmd string) (string, error) {
 
 func (b *evrpBackend) Stat(path string) (fusefs.Attr, error) {
 	gp := b.guestPath(path)
-	st, err := b.ed.VM.EVRP().StatRaw(gp)
+	st, err := b.c.StatRaw(gp)
 	if err != nil {
 		return fusefs.Attr{}, err
 	}
@@ -79,7 +93,7 @@ func (b *evrpBackend) Readlink(path string) (string, error) {
 }
 
 func (b *evrpBackend) List(path string) ([]fusefs.Entry, error) {
-	names, err := b.ed.VM.EVRP().List(b.guestPath(path))
+	names, err := b.c.List(b.guestPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +117,7 @@ func (b *evrpBackend) ReadAt(path string, off int64, size int) ([]byte, error) {
 		if want > 32768 {
 			want = 32768
 		}
-		chunk, err := b.ed.VM.EVRP().ReadAt(b.guestPath(path), cur, uint32(want))
+		chunk, err := b.c.ReadAt(b.guestPath(path), cur, uint32(want))
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +145,7 @@ func (b *evrpBackend) WriteAt(path string, off int64, data []byte) (int, error) 
 		if len(chunk) > 32768 {
 			chunk = chunk[:32768]
 		}
-		n, err := b.ed.VM.EVRP().WriteAt(b.guestPath(path), cur, chunk)
+		n, err := b.c.WriteAt(b.guestPath(path), cur, chunk)
 		if err != nil {
 			return total, err
 		}
