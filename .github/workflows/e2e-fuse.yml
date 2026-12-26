@@ -44,14 +44,14 @@ jobs:
           # Darwin/APFS is not in this matrix: the PureDarwin guest shell (zsh/toybox) does not
           # provide all metadata helpers used by the EXEC fallback yet.
           OSS = [
-              ("linux", "ext4", 64),
-              ("linux", "xfs", 64),
-              ("linux", "btrfs", 64),
-              ("freebsd", "ufs2", 64),
-              ("netbsd", "ffs", 64),
-              ("openbsd", "ffs2", 64),
-              ("dragonfly", "hammer2", 64),
-              ("illumos", "illumos-ufs", 64),
+              ("linux", "ext4", 512),
+              ("linux", "xfs", 512),
+              ("linux", "btrfs", 512),
+              ("freebsd", "ufs2", 512),
+              ("netbsd", "ffs", 512),
+              ("openbsd", "ffs2", 512),
+              ("dragonfly", "hammer2", 512),
+              ("illumos", "illumos-ufs", 512),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -124,11 +124,11 @@ jobs:
           truncate -s "${MIB}M" "$img"
           mkdir -p "$mnt" "$work"
           echo "=== mount $OSNAME/$FS ==="
-          sudo -E /tmp/vmfilemod mount \
+          sudo /tmp/vmfilemod mount \
             --fs "$FS" --source "$img" --source-format raw \
             --appliance "/tmp/cache/disk-$OSNAME.raw" \
             --mountpoint "$mnt" --work "$work" \
-            --mkfs --label E2EFUSE --timeout 600 --debug \
+            --mkfs --timeout 600 --debug \
             > /tmp/mount-$FS.log 2>&1 &
           MPID=$!
           for i in $(seq 1 240); do

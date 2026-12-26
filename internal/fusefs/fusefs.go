@@ -346,6 +346,16 @@ func errnoOf(err error) int32 {
 	if errors.As(err, &e) {
 		return -int32(e)
 	}
+	var se interface{ ErrnoCode() int }
+	if errors.As(err, &se) {
+		c := se.ErrnoCode()
+		if c < 0 {
+			return int32(c)
+		}
+		if c > 0 {
+			return -int32(c)
+		}
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return -int32(syscall.ENOENT)
 	}

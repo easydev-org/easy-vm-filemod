@@ -489,27 +489,30 @@ func (e *Editor) Mkfs(label, extra string) error {
 	case "vfat":
 		cmd = fmt.Sprintf("mkfs.vfat%s %s%s", lab, dev, x)
 	case "ffs":
+		// NetBSD/OpenBSD newfs have no -L label flag.
 		if e.FS.OS == "netbsd" {
 			raw := strings.Replace(dev, "/dev/", "/dev/r", 1)
 			base := strings.TrimPrefix(dev, "/dev/")
-			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa 2>/dev/null || true); disklabel -rw %s auto 2>/dev/null || true; newfs%s %sa%s", base, base, raw, lab, raw, x)
+			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa 2>/dev/null || true); disklabel -rw %s auto 2>/dev/null || true; newfs %sa%s", base, base, raw, raw, x)
 		} else { // openbsd
 			r := strings.Replace(dev, "/dev/sd", "/dev/rsd", 1)
 			base := strings.TrimPrefix(dev, "/dev/")
-			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa %sc 2>/dev/null || true); disklabel -w -A %sc auto; newfs%s %sa%s", base, base, base, r, lab, r, x)
+			cmd = fmt.Sprintf("cd /dev && (sh MAKEDEV %s %sa %sc 2>/dev/null || true); disklabel -w -A %sc auto; newfs %sa%s", base, base, base, r, r, x)
 		}
 	case "ufs", "ufs2":
 		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
 	case "hammer2":
-		cmd = fmt.Sprintf("newfs_hammer2%s %s%s", lab, dev, x)
+		// newfs_hammer2 has no label option.
+		cmd = fmt.Sprintf("newfs_hammer2 %s%s", dev, x)
 	case "dragonfly-ufs":
-		cmd = fmt.Sprintf("newfs -U%s %s%s", lab, dev, x)
+		cmd = fmt.Sprintf("newfs -U %s%s", dev, x)
 	case "illumos-ufs":
+		// illumos newfs has no -L flag.
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
 		if !strings.Contains(base, "s") {
 			base += "s2"
 		}
-		cmd = fmt.Sprintf("newfs%s /dev/rdsk/%s%s", lab, base, x)
+		cmd = fmt.Sprintf("newfs /dev/rdsk/%s%s", base, x)
 	case "illumos-zfs":
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
 		// The slim appliances carry a stale pool named "tank" in their ZFS cache from build

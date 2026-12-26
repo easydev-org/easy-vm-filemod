@@ -286,6 +286,9 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("evrp %s %s: status %d", e.Op, e.Path, e.Code)
 }
 
+// ErrnoCode returns the raw negative errno-like status from the guest.
+func (e *StatusError) ErrnoCode() int { return e.Code }
+
 // List returns directory entry names.
 func (c *Client) List(path string) ([]string, error) {
 	b, err := c.roundtrip(KindFSList, putBlob(nil, []byte(path)), 60*time.Second)
