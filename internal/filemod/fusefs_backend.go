@@ -2,6 +2,7 @@ package filemod
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,9 +47,11 @@ func (b *evrpBackend) guestPath(p string) string {
 func (b *evrpBackend) run(cmd string) (string, error) {
 	code, out, err := b.c.Exec(cmd, 2*time.Minute)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "vmfilemod: guest exec error: %s: %v\n", cmd, err)
 		return out, err
 	}
 	if code != 0 {
+		fmt.Fprintf(os.Stderr, "vmfilemod: guest command failed (%d): %s\n  output: %s\n", code, cmd, strings.TrimSpace(out))
 		return out, fmt.Errorf("guest command failed (%d): %s", code, strings.TrimSpace(out))
 	}
 	return out, nil
