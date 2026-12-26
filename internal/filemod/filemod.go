@@ -306,7 +306,7 @@ func (e *Editor) diskSet() map[string]bool {
 	case "openbsd":
 		cmd = "sysctl -n hw.disknames 2>/dev/null"
 	case "freebsd":
-		cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
+		cmd = "ls -1 /dev/da[0-9]* /dev/vtbd[0-9]* 2>/dev/null"
 	case "dragonfly":
 		// `ls` in the slim DragonFly appliance is a broken ncurses-linked binary; use the shell's
 		// own glob expansion instead.
@@ -335,10 +335,10 @@ func (e *Editor) diskSet() map[string]bool {
 		// freebsd: `ls -1` gives one per line; dragonfly: shell glob gives one space-separated line.
 		// Only whole disks (daN): the glob also matches slices (da0s4) and GPT partitions (da0p1),
 		// which must not be mistaken for the newly attached disk.
-		daRe := regexp.MustCompile(`^da[0-9]+$`)
+		daRe := regexp.MustCompile(`^(da|vtbd)[0-9]+$`)
 		for _, nm := range strings.Fields(o) {
 			base := strings.TrimPrefix(nm, "/dev/")
-			if strings.HasPrefix(nm, "/dev/da") && !strings.Contains(nm, "*") && daRe.MatchString(base) {
+			if strings.HasPrefix(nm, "/dev/") && !strings.Contains(nm, "*") && daRe.MatchString(base) {
 				out[base] = true
 			}
 		}

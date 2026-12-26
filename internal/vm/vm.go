@@ -198,6 +198,11 @@ func Start(cfg Config) (*VM, error) {
 		)
 	}
 	args = append(args, "-device", prof.UsbCtrl+",id="+strings.TrimSuffix(prof.UsbBus, ".0"))
+	if prof.OS == "freebsd" {
+		// A PCIe root port gives the FreeBSD target disk a hot-plug slot for virtio-blk-pci
+		// (q35's pcie.0 root bus itself does not support hotplug).
+		args = append(args, "-device", "pcie-root-port,id=hpbus,chassis=1")
+	}
 	// QEMU dials our unix listener (server=off) and bridges the bytes to the guest port.
 	args = append(args,
 		"-chardev", "socket,id=evrp,path="+evSock+",server=off",
@@ -334,7 +339,23 @@ func (v *VM) Attach(path, format string) (*Attached, error) {
 		return nil, fmt.Errorf("blockdev-add %s (%s): %w", path, format, err)
 	}
 	devID := "usb-" + node
-	if _, err := v.qmp.Execute("device_add", map[string]any{
+	// FreeBSD: hot-plug the target as a second virtio-blk-pci disk (/dev/vtbd1) instead of
+	// usb-storage. Its xhci(4)+umass(4) path caps bulk transfers at 64 KiB in practice (larger
+	// WRITE(10) CDBs fail with a CAM CCB error and retry for minutes), which breaks ZFS pool
+	// label/vdev writes (128 KiB+). The appliance kernel already has native virtio_blk for
+	// its root disk, so a second virtio-blk is both faster and avoids the USB path entirely.
+	if v.prof.OS == "freebsd" {
+		devID = "vblk-" + node
+		if _, err := v.qmp.Execute("device_add", map[string]any{
+			"driver": "virtio-blk-pci",
+			"bus":    "hpbus",
+			"drive":  node,
+			"id":     devID,
+		}); err != nil {
+			_, _ = v.qmp.Execute("blockdev-del", map[string]any{"node-name": node})
+			return nil, fmt.Errorf("device_add virtio-blk-pci: %w", err)
+		}
+	} else if _, err := v.qmp.Execute("device_add", map[string]any{
 		"driver": "usb-storage",
 		"bus":    v.prof.UsbBus,
 		"drive":  node,
