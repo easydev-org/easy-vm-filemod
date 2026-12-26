@@ -58,6 +58,7 @@ jobs:
               # redoxfs-tool) edit the image and the same FUSE server exports it.
               ("haiku", "bfs", 64),
               ("redox", "redoxfs", 64),
+              ("darwin", "apfs", 128),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -144,14 +145,20 @@ jobs:
           mkdir -p "$mnt" "$work"
           echo "=== mount $OSNAME/$FS ==="
           APPLIANCE=""
+          MKFS_ARG="--mkfs"
+          if [ "$FS" = "apfs" ]; then MKFS_ARG=""; fi
           if [ "$FS" != "bfs" ] && [ "$FS" != "redoxfs" ]; then
             APPLIANCE="--appliance /tmp/cache/disk-$OSNAME.raw"
+          fi
+          if [ "$FS" = "apfs" ]; then
+            # PureDarwin has no mkfs_apfs; create the APFS container on the host (apfsprogs).
+            mkapfs -L FILEOSFUSE "$img"
           fi
           sudo /tmp/vmfilemod mount \
             --fs "$FS" --source "$img" --source-format raw \
             $APPLIANCE \
             --mountpoint "$mnt" --work "$work" \
-            --mkfs --timeout 600 --debug \
+            $MKFS_ARG --timeout 600 --debug \
             > /tmp/mount-$FS.log 2>&1 &
           MPID=$!
           for i in $(seq 1 240); do
