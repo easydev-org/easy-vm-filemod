@@ -279,8 +279,14 @@ func Start(cfg Config) (*VM, error) {
 	// illumos's net0 waits for DHCP and PureDarwin's boot waits for its e1000 network to come up
 	// (configd) before IOKit quiesces; keep the NIC (no guestfwd) for those two.
 	nic := cfg.NIC
-	if nic == "" && prof.NIC != "" && (prof.OS == "illumos" || prof.OS == "darwin") {
-		nic = prof.NIC
+	if nic == "" {
+		if prof.NIC != "" && (prof.OS == "illumos" || prof.OS == "darwin") {
+			nic = prof.NIC
+		} else if cfg.BootMode == "firmware" {
+			// Firmware-booted appliances (illumos especially) expect a NIC at boot; the old
+			// Python launcher always added virtio-net-pci in firmware mode.
+			nic = "virtio-net-pci"
+		}
 	}
 	if nic == "-" {
 		nic = ""
