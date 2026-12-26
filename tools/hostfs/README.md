@@ -23,7 +23,6 @@ the 0.9 images.
 ## How the editors use them
 
 * `internal/filemod/hostfs.go` (Go, `--fs bfs|redoxfs`)
-* `fileos/hostfs.py` (Python `fileos.Editor`)
 
 Both auto-detect the partition slice from an MBR/GPT partition table (RedoxFS: the partition whose
 first sector is `RedoxFS\0`; BFS: the non-EFI partition, e.g. Haiku's `0xeb` partition), and fall

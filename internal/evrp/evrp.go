@@ -184,6 +184,12 @@ func (c *Client) Ping() error {
 	return err
 }
 
+// PingTimeout checks liveness with an explicit timeout (used while polling a booting guest).
+func (c *Client) PingTimeout(d time.Duration) error {
+	_, err := c.roundtrip(KindPing, nil, d)
+	return err
+}
+
 // Info describes the guest driver.
 type Info struct {
 	OS         string

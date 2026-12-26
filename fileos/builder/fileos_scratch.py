@@ -2,8 +2,7 @@
 """easyfsmod — build a FileOS disk FROM AN EMPTY DISK using each OS's NATIVE userland.
 
 This builder is purely additive: it starts from an empty disk and writes EVERY file itself.
-Unlike ``fileos_rebuild.py`` (legacy: slims a mature distro rootfs), no published or upstream OS
-image is unpacked, trimmed or reused. Host-side tools (mke2fs/mkfs.vfat/mtools/makefs/bfs_shell/
+No published or upstream OS image is unpacked, trimmed or reused. Host-side tools (mke2fs/mkfs.vfat/mtools/makefs/bfs_shell/
 redoxfs-ar) create the native filesystems, and the builder writes:
 
   * the OS's own native userland (init, shell, coreutils, DHCP client) from its official

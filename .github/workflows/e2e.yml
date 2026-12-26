@@ -110,7 +110,6 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat apfsprogs
-          python3 -m pip install --quiet -e .
 
       - name: Require KVM
         run: |
@@ -193,30 +192,6 @@ jobs:
             test "$(cat /tmp/nested-$fs)" = "$want" || { echo "::error::nested mismatch"; exit 1; }
             echo "PASS $fs (go)"
           done
-
-      - name: Host-edited filesystems (bfs, redoxfs) — Python fileos.Editor
-        run: |
-          set -eu
-          python3 -m pip install --quiet -e .
-          python3 - <<'PY'
-          import pathlib, tempfile
-          from fileos import Editor
-          for fs in ("bfs", "redoxfs"):
-              d = pathlib.Path(tempfile.mkdtemp())
-              img = d / "disk.raw"
-              img.write_bytes(b"\0" * (32 * 1024 * 1024))
-              with Editor(d / "work", fs=fs) as ed:
-                  ed.open(img, format="raw")
-                  ed.mkfs(label="PY" + fs.upper())
-                  ed.mount()
-                  ed.write("/hello.txt", "hello-" + fs + "\n")
-                  ed.write("/sub/n.txt", "nested\n")
-                  assert ed.ls("/sub") == ["n.txt"], ed.ls("/sub")
-                  assert ed.read("/hello.txt") == ("hello-" + fs + "\n").encode()
-                  ed.close(d / "out.raw", format="raw")
-              assert (d / "out.raw").exists()
-              print("PASS", fs, "(python)")
-          PY
 
   e2e:
     needs: plan

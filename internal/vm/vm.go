@@ -37,6 +37,13 @@ var Profiles = map[string]Profile{
 	// has no virtio-net driver wired to configd). XNU's early AppleAPIC setup requires the
 	// GenuineIntel vendor string; the caller (filemod) pins the CPU model when OS == "darwin".
 	"darwin": {OS: "darwin", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0", NIC: "e1000"},
+	// redox/haiku are only booted directly by the e2e drivers (their target filesystems are
+	// host-edited); they still have an EVRP channel and a USB controller for hotplug tests.
+	"redox": {OS: "redox", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0"},
+	"haiku": {OS: "haiku", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0"},
+	// "scratch": generic profile for the e2e-scratch boot tests (OS is selected by the disk's
+	// own bootloader, not by the profile).
+	"scratch": {OS: "scratch", UsbCtrl: "qemu-xhci", UsbBus: "xhci.0"},
 }
 
 // DefaultCPU is the vendor-neutral x86-64 baseline (QEMU's generic model, no Intel-only SEP/TSX).
@@ -56,8 +63,44 @@ type Config struct {
 	OVMFVars    string
 	BootTimeout time.Duration
 	Quiet       bool
-	// EvpioSocket: override the EVRP chardev socket path (default <WorkDir>/evrp.sock).
+	// EvrpSocket: override the EVRP chardev socket path (default <WorkDir>/evrp.sock).
 	EvrpSocket string
+
+	// Machine overrides the default "-machine q35,accel=<Accel>,vmport=off".
+	Machine string
+	// BootMode: "firmware" (default, OVMF pflash), "bios" (no firmware pflash, e.g. Haiku),
+	// or "direct" (-kernel <Kernel> -append <Append>, no firmware).
+	BootMode string
+	Kernel   string
+	Append   string
+	// ExtraArgs are appended to the QEMU command line.
+	ExtraArgs []string
+	// UsbCtrl overrides the profile's USB controller (e.g. "usb-ehci" for DragonFly).
+	UsbCtrl string
+	// NoUSB omits the USB controller device entirely.
+	NoUSB bool
+	// RootBus: "virtio" (default), "ahci" (ide-hd on ahci.0) or "ide" (ide-hd on ide.0).
+	RootBus string
+	// NoSnapshot disables snapshot=on on the appliance root disk.
+	NoSnapshot bool
+	// ExtraDisks are attached at QEMU launch (used by the e2e drivers).
+	ExtraDisks []DiskSpec
+	// BootKey is a QMP qcode key sent every second while waiting for EVRP (e.g. "ret" to
+	// dismiss a bootloader menu on Redox/Haiku).
+	BootKey      string
+	BootKeyDelay time.Duration
+	// NIC overrides the NIC: "" = profile default (only illumos/darwin have one), "-" = no NIC,
+	// anything else = device model with a user netdev (e.g. "virtio-net-pci").
+	NIC string
+}
+
+// DiskSpec describes a disk attached at QEMU launch.
+type DiskSpec struct {
+	Path      string
+	Format    string // default raw
+	Bus       string // "usb" | "ahci" | "ide" | "virtio"
+	Index     int    // bus index for ahci/ide (default 1)
+	BootIndex int    // for virtio
 }
 
 // VM is a running appliance.
@@ -125,9 +168,14 @@ func Start(cfg Config) (*VM, error) {
 	if cfg.BootTimeout == 0 {
 		cfg.BootTimeout = 600 * time.Second
 	}
-	ovmfDefaults(&cfg)
-	if cfg.OVMFCode == "" || cfg.OVMFVars == "" {
-		return nil, fmt.Errorf("OVMF firmware not found; set VMFILEMOD_OVMF_CODE / VMFILEMOD_OVMF_VARS")
+	if cfg.BootMode == "" {
+		cfg.BootMode = "firmware"
+	}
+	if cfg.BootMode == "firmware" {
+		ovmfDefaults(&cfg)
+		if cfg.OVMFCode == "" || cfg.OVMFVars == "" {
+			return nil, fmt.Errorf("OVMF firmware not found; set VMFILEMOD_OVMF_CODE / VMFILEMOD_OVMF_VARS")
+		}
 	}
 	if cfg.WorkDir == "" {
 		d, err := os.MkdirTemp("", "vmfilemod-")
@@ -150,10 +198,13 @@ func Start(cfg Config) (*VM, error) {
 	}
 	_ = cleanup // keep decompressed cache in workdir
 
-	vars := filepath.Join(cfg.WorkDir, "OVMF_VARS.fd")
-	if _, err := os.Stat(vars); err != nil {
-		if err := copyFile(cfg.OVMFVars, vars); err != nil {
-			return nil, err
+	var vars string
+	if cfg.BootMode == "firmware" {
+		vars = filepath.Join(cfg.WorkDir, "OVMF_VARS.fd")
+		if _, err := os.Stat(vars); err != nil {
+			if err := copyFile(cfg.OVMFVars, vars); err != nil {
+				return nil, err
+			}
 		}
 	}
 	qmpPath := filepath.Join(cfg.WorkDir, "qmp.sock")
@@ -174,35 +225,124 @@ func Start(cfg Config) (*VM, error) {
 		return nil, fmt.Errorf("evrp listen %s: %w", evSock, err)
 	}
 
+	machine := cfg.Machine
+	if machine == "" {
+		machine = "q35,accel=" + cfg.Accel + ",vmport=off"
+	}
 	args := []string{
-		"-machine", "q35,accel=" + cfg.Accel + ",vmport=off",
+		"-machine", machine,
 		"-cpu", cfg.CPU,
 		"-smp", fmt.Sprint(cfg.SMP),
 		"-m", fmt.Sprint(cfg.MemMiB),
 		"-serial", "file:" + console,
 		"-display", "none",
 		"-qmp", "unix:" + qmpPath + ",server=on,wait=off",
-		"-drive", "if=pflash,format=raw,readonly=on,file=" + cfg.OVMFCode,
-		"-drive", "if=pflash,format=raw,file=" + vars,
-		// snapshot=on: each VM gets a private writable qcow2 overlay on top of the shared read-only
-		// appliance raw, so several appliance instances can share one cached image concurrently.
-		"-drive", "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl,snapshot=on",
-		"-device", "virtio-blk-pci,drive=appl,bootindex=0",
+	}
+	switch cfg.BootMode {
+	case "firmware":
+		args = append(args,
+			"-drive", "if=pflash,format=raw,readonly=on,file="+cfg.OVMFCode,
+			"-drive", "if=pflash,format=raw,file="+vars)
+	case "direct":
+		if cfg.Kernel == "" {
+			evrpListener.Close()
+			return nil, fmt.Errorf("boot-mode direct requires --kernel")
+		}
+		args = append(args, "-kernel", cfg.Kernel)
+		if cfg.Append != "" {
+			args = append(args, "-append", cfg.Append)
+		}
+	case "bios":
+		// no firmware pflash
+	default:
+		evrpListener.Close()
+		return nil, fmt.Errorf("unknown boot-mode %q", cfg.BootMode)
+	}
+	rootDrive := "file=" + raw + ",if=none,format=raw,discard=unmap,id=appl"
+	if !cfg.NoSnapshot {
+		rootDrive += ",snapshot=on"
+	}
+	args = append(args, "-drive", rootDrive)
+	switch cfg.RootBus {
+	case "", "virtio":
+		args = append(args, "-device", "virtio-blk-pci,drive=appl,bootindex=0")
+	case "ahci":
+		args = append(args,
+			"-device", "ich9-ahci,id=ahci",
+			"-device", "ide-hd,drive=appl,bus=ahci.0,bootindex=0")
+	case "ide":
+		args = append(args, "-device", "ide-hd,drive=appl,bus=ide.0,bootindex=0")
+	default:
+		evrpListener.Close()
+		return nil, fmt.Errorf("unknown root-bus %q", cfg.RootBus)
 	}
 	// illumos's net0 waits for DHCP and PureDarwin's boot waits for its e1000 network to come up
 	// (configd) before IOKit quiesces; keep the NIC (no guestfwd) for those two.
-	if prof.OS == "illumos" || prof.OS == "darwin" {
+	nic := cfg.NIC
+	if nic == "" && prof.NIC != "" && (prof.OS == "illumos" || prof.OS == "darwin") {
+		nic = prof.NIC
+	}
+	if nic == "-" {
+		nic = ""
+	}
+	if nic != "" {
 		args = append(args,
 			"-netdev", "user,id=agentnet",
-			"-device", prof.NIC+",netdev=agentnet",
+			"-device", nic+",netdev=agentnet",
 		)
 	}
-	args = append(args, "-device", prof.UsbCtrl+",id="+strings.TrimSuffix(prof.UsbBus, ".0"))
+	usbCtrl := prof.UsbCtrl
+	if cfg.UsbCtrl != "" {
+		usbCtrl = cfg.UsbCtrl
+	}
+	usbBus := prof.UsbBus
+	if strings.Contains(usbCtrl, "ehci") {
+		usbBus = "ehci.0"
+	} else if strings.Contains(usbCtrl, "xhci") {
+		usbBus = "xhci.0"
+	}
+	if !cfg.NoUSB {
+		args = append(args, "-device", usbCtrl+",id="+strings.TrimSuffix(usbBus, ".0"))
+	}
 	if prof.OS == "freebsd" {
 		// A PCIe root port gives the FreeBSD target disk a hot-plug slot for virtio-blk-pci
 		// (q35's pcie.0 root bus itself does not support hotplug).
 		args = append(args, "-device", "pcie-root-port,id=hpbus,chassis=1")
 	}
+	for i, d := range cfg.ExtraDisks {
+		fmtName := d.Format
+		if fmtName == "" {
+			fmtName = "raw"
+		}
+		node := fmt.Sprintf("ex%d", i)
+		args = append(args, "-drive", "file="+d.Path+",if=none,format="+fmtName+",discard=unmap,id="+node)
+		switch d.Bus {
+		case "usb":
+			args = append(args, "-device", "usb-storage,bus="+usbBus+",drive="+node+",id=usb-"+node)
+		case "ahci":
+			idx := d.Index
+			if idx == 0 {
+				idx = 1
+			}
+			args = append(args, "-device", fmt.Sprintf("ide-hd,drive=%s,bus=ahci.%d", node, idx))
+		case "ide":
+			idx := d.Index
+			if idx == 0 {
+				idx = 1
+			}
+			args = append(args, "-device", fmt.Sprintf("ide-hd,drive=%s,bus=ide.%d", node, idx))
+		case "virtio":
+			dev := "virtio-blk-pci,drive=" + node
+			if d.BootIndex > 0 {
+				dev += fmt.Sprintf(",bootindex=%d", d.BootIndex)
+			}
+			args = append(args, "-device", dev)
+		default:
+			evrpListener.Close()
+			return nil, fmt.Errorf("unknown extra-disk bus %q", d.Bus)
+		}
+	}
+	args = append(args, cfg.ExtraArgs...)
 	// QEMU dials our unix listener (server=off) and bridges the bytes to the guest port.
 	args = append(args,
 		"-chardev", "socket,id=evrp,path="+evSock+",server=off",
@@ -218,66 +358,129 @@ func Start(cfg Config) (*VM, error) {
 		evrpListener.Close()
 		return nil, fmt.Errorf("start qemu: %w", err)
 	}
-	{
-		// Accept QEMU's chardev connection, then wait for the guest driver to answer EVRP PING.
-		ln := evrpListener
-		type acceptRes struct {
-			c   net.Conn
-			err error
-		}
-		ch := make(chan acceptRes, 1)
-		go func() {
-			c, err := ln.Accept()
-			ch <- acceptRes{c, err}
-		}()
-		var conn net.Conn
+
+	type acceptRes struct {
+		c   net.Conn
+		err error
+	}
+	ach := make(chan acceptRes, 1)
+	go func() {
+		c, err := evrpListener.Accept()
+		ach <- acceptRes{c, err}
+	}()
+	type qmpRes struct {
+		c   *qmp.Client
+		err error
+	}
+	qch := make(chan qmpRes, 1)
+	go func() {
+		c, err := qmp.Dial(qmpPath, 30*time.Second)
+		qch <- qmpRes{c, err}
+	}()
+
+	startedAt := time.Now()
+	var conn net.Conn
+	var ev *evrp.Client
+	var qc *qmp.Client
+	var qerr error
+	deadline := time.Now().Add(cfg.BootTimeout)
+	lastKey := time.Time{}
+	var lastErr error
+	for time.Now().Before(deadline) {
 		select {
-		case ar := <-ch:
+		case ar := <-ach:
 			if ar.err != nil {
-				ln.Close()
-				v.Stop()
-				return nil, ar.err
+				lastErr = ar.err
+			} else {
+				conn = ar.c
 			}
-			conn = ar.c
-		case <-time.After(min(cfg.BootTimeout, 60*time.Second)):
-			ln.Close()
-			v.Stop()
-			return nil, fmt.Errorf("evrp chardev never connected")
+		case qr := <-qch:
+			qc, qerr = qr.c, qr.err
+		default:
 		}
-		ev := evrp.NewClient(conn)
-		deadline := time.Now().Add(cfg.BootTimeout)
-		var lastErr error
-		for time.Now().Before(deadline) {
+		if conn != nil && ev == nil {
+			ev = evrp.NewClient(conn)
+		}
+		if ev != nil {
 			if err := ev.Ping(); err == nil {
 				lastErr = nil
 				break
 			} else {
 				lastErr = err
 			}
-			time.Sleep(500 * time.Millisecond)
 		}
-		if lastErr != nil {
-			tail := v.ConsoleTail(4000)
+		if cfg.BootKey != "" && qc != nil && time.Since(startedAt) >= cfg.BootKeyDelay && time.Since(lastKey) >= time.Second {
+			_ = v.sendKeyOn(qc, cfg.BootKey)
+			lastKey = time.Now()
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if lastErr != nil || ev == nil {
+		tail := v.ConsoleTail(4000)
+		if ev != nil {
 			ev.Close()
-			ln.Close()
-			v.Stop()
-			return nil, fmt.Errorf("evrp guest never answered within %s: %w\n%s", cfg.BootTimeout, lastErr, tail)
 		}
-		v.evrp = ev
-		v.evrpListener = ln
-	}
-	// Wait for QMP
-	qc, err := qmp.Dial(qmpPath, 30*time.Second)
-	if err != nil {
+		evrpListener.Close()
+		if qc != nil {
+			qc.Close()
+		}
 		v.Stop()
-		return nil, err
+		return nil, fmt.Errorf("evrp guest never answered within %s: %v\n%s", cfg.BootTimeout, lastErr, tail)
 	}
+	if qc == nil {
+		// QMP socket can appear a moment after QEMU starts; wait for the dial goroutine.
+		select {
+		case qr := <-qch:
+			qc, qerr = qr.c, qr.err
+		case <-time.After(30 * time.Second):
+			qerr = fmt.Errorf("qmp socket %s never appeared", qmpPath)
+		}
+	}
+	if qerr != nil || qc == nil {
+		ev.Close()
+		evrpListener.Close()
+		v.Stop()
+		return nil, fmt.Errorf("qmp: %v", qerr)
+	}
+	v.evrp = ev
+	v.evrpListener = evrpListener
 	v.qmp = qc
 	return v, nil
 }
 
 // EVRP returns the connected EVRP client.
 func (v *VM) EVRP() *evrp.Client { return v.evrp }
+
+// sendKeyOn sends a QMP send-key event using an explicit client.
+func (v *VM) sendKeyOn(c *qmp.Client, key string) error {
+	_, err := c.Execute("send-key", map[string]any{
+		"keys": []any{map[string]any{"type": "qcode", "data": key}},
+	})
+	return err
+}
+
+// SendKey sends one key press (QKeyCode name, e.g. "ret") to the guest.
+func (v *VM) SendKey(key string) error {
+	if v.qmp == nil {
+		return fmt.Errorf("qmp not connected")
+	}
+	return v.sendKeyOn(v.qmp, key)
+}
+
+// QMP executes one raw QMP command on the running VM.
+func (v *VM) QMP(cmd string, args map[string]any) error {
+	if v.qmp == nil {
+		return fmt.Errorf("qmp not connected")
+	}
+	_, err := v.qmp.Execute(cmd, args)
+	return err
+}
+
+// ConsolePath returns the path of the serial console log.
+func (v *VM) ConsolePath() string { return v.console }
+
+// WorkDir returns the VM work directory.
+func (v *VM) WorkDir() string { return v.work }
 
 // IsEVRP reports whether this VM uses the virtio-serial EVRP channel (always true).
 func (v *VM) IsEVRP() bool { return v.evrp != nil }
@@ -317,6 +520,39 @@ func (v *VM) MustExec(line string, timeout time.Duration) (string, error) {
 		return out, fmt.Errorf("command failed (%d): %s", code, out)
 	}
 	return out, nil
+}
+
+// AttachUSB hot-plugs a disk image as usb-storage on the profile's USB bus (used by tests and
+// generic callers that want the USB path on every OS, including FreeBSD).
+func (v *VM) AttachUSB(path, format string) (*Attached, error) {
+	if format == "" {
+		format = "raw"
+	}
+	v.seq++
+	node := fmt.Sprintf("hp%d", v.seq)
+	if _, err := v.qmp.Execute("blockdev-add", map[string]any{
+		"driver":    format,
+		"node-name": node,
+		"file":      map[string]any{"driver": "file", "filename": path},
+	}); err != nil {
+		return nil, fmt.Errorf("blockdev-add %s (%s): %w", path, format, err)
+	}
+	devID := "usb-" + node
+	if _, err := v.qmp.Execute("device_add", map[string]any{
+		"driver": "usb-storage",
+		"bus":    v.prof.UsbBus,
+		"drive":  node,
+		"id":     devID,
+	}); err != nil {
+		_, _ = v.qmp.Execute("blockdev-del", map[string]any{"node-name": node})
+		return nil, fmt.Errorf("device_add usb-storage: %w", err)
+	}
+	a := &Attached{vm: v, Path: path, Format: format, node: node, devID: devID}
+	if err := a.waitDevice(); err != nil {
+		_ = a.Detach()
+		return nil, err
+	}
+	return a, nil
 }
 
 // Attach hot-plugs a disk image into the running VM as USB mass storage and returns a handle.

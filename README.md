@@ -4,7 +4,7 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 
 ## Layout
 
-- `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot/mount).
+- `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot/mount) — the only disk-editing SDK/CLI (Go).
 - `internal/evrp` — EVRP client over virtio-serial (the only guest control channel; no agent, no guest network).
 - `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage or virtio-blk-pci / blockdev-del).
 - `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`), per-OS profile, hot-plug/detach.
@@ -12,8 +12,8 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 - `internal/fusefs` — minimal pure-Go Linux FUSE (low-level `/dev/fuse` protocol, no libfuse)
   server; `vmfilemod mount` exposes the mounted target filesystem as a normal host directory.
 - `internal/oci` — pull appliance disks (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
-- `fileos/` — FileOS disk/kernel builders: 9 OS native-userland from-scratch builders, rootfs import, closure trimming, ESP/root disks,
-  kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
+- `cmd/fileos-e2e` — Go e2e drivers (boot + EVRP verify + QMP hotplug) used by `e2e-fileos.yml` and `e2e-scratch.yml`.
+- `fileos/` — FileOS disk/kernel builders: 9 OS native-userland from-scratch builders (`fileos_scratch.py`), kernel build scripts.
 - `.github/workflows/` — `e2e.yml`, `e2e-fileos.yml`, `e2e-scratch.yml`,
   `fileos-rebuild.yml` (all 9 additive builds + ghcr publish), `fileos-kernels.yml`, `publish-disks.yml`.
 
@@ -24,8 +24,7 @@ scratch**: it starts from an empty disk and explicitly adds every file (GPT/ESP 
 kernel, and a native writable root built on the host from the support bundle with each OS's
 native userland: init, shell, coreutils). No published or upstream OS image is unpacked,
 trimmed, slimmed or reused — the builder writes every byte. This is also the pipeline used by
-`fileos-rebuild.yml` to publish `disk-<os>` (the older subtractive `fileos_rebuild.py` path is
-legacy/unused). There is no self-written FileOS
+`fileos-rebuild.yml` to publish `disk-<os>`. There is no self-written FileOS
 userland and no guest agent: the only FileOS component in the guest is the easy-vm-virtio
 `evcore` EVRP driver (kernel module / add-on / userspace scheme, plus `evcore.kext` on Darwin),
 and the host talks EVRP over a virtio-serial port with no guest network. Each OS uses its own

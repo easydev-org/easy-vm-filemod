@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fileos"
 version = "0.1.0"
-description = "FileOS appliance disk builders (7 OS) and the Python appliance launcher used by vmfilemod CI."
+description = "FileOS appliance disk builders (9 OS) and kernel build scripts (the disk editor/launcher/e2e are Go)."
 requires-python = ">=3.11"
 dependencies = []
 
