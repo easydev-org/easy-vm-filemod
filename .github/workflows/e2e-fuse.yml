@@ -46,6 +46,7 @@ jobs:
               ("linux", "xfs", 512),
               ("linux", "btrfs", 512),
               ("freebsd", "ufs2", 512),
+              ("freebsd", "zfs", 512),
               ("netbsd", "ffs", 512),
               ("openbsd", "ffs2", 512),
               ("dragonfly", "hammer2", 512),

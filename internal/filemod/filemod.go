@@ -19,23 +19,26 @@ import (
 
 // FS describes how a target filesystem is made and mounted by an appliance OS.
 type FS struct {
-	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, apfs, redoxfs, bfs, illumos-ufs, illumos-zfs
+	Name      string // ext4, xfs, btrfs, vfat, ffs, ufs, hammer2, apfs, redoxfs, bfs, zfs, illumos-ufs, illumos-zfs
 	OS        string // appliance OS: linux, netbsd, openbsd, freebsd, dragonfly, illumos, darwin, redox, haiku
 	Partition bool   // mount a disklabel/partition 'a' node rather than the whole disk
 }
 
 // Supported maps filesystem names to the appliance OS and mkfs/mount rules.
 var Supported = map[string]FS{
-	"ext4":          {Name: "ext4", OS: "linux"},
-	"xfs":           {Name: "xfs", OS: "linux"},
-	"btrfs":         {Name: "btrfs", OS: "linux"},
-	"vfat":          {Name: "vfat", OS: "linux"},
-	"fat":           {Name: "vfat", OS: "linux"},
-	"msdos":         {Name: "vfat", OS: "linux"},
-	"ffs":           {Name: "ffs", OS: "netbsd", Partition: true},
-	"ffs2":          {Name: "ffs", OS: "openbsd", Partition: true},
-	"ufs":           {Name: "ufs", OS: "freebsd"},
-	"ufs2":          {Name: "ufs2", OS: "freebsd"},
+	"ext4":  {Name: "ext4", OS: "linux"},
+	"xfs":   {Name: "xfs", OS: "linux"},
+	"btrfs": {Name: "btrfs", OS: "linux"},
+	"vfat":  {Name: "vfat", OS: "linux"},
+	"fat":   {Name: "vfat", OS: "linux"},
+	"msdos": {Name: "vfat", OS: "linux"},
+	"ffs":   {Name: "ffs", OS: "netbsd", Partition: true},
+	"ffs2":  {Name: "ffs", OS: "openbsd", Partition: true},
+	"ufs":   {Name: "ufs", OS: "freebsd"},
+	"ufs2":  {Name: "ufs2", OS: "freebsd"},
+	// FreeBSD native ZFS (the FreeBSD appliance kernel has ZFS built in; zpool/zfs are in the
+	// native support bundle). A pool is created/imported and its root dataset mounted at /mnt.
+	"zfs":           {Name: "zfs", OS: "freebsd"},
 	"hammer2":       {Name: "hammer2", OS: "dragonfly"},
 	"dragonfly-ufs": {Name: "dragonfly-ufs", OS: "dragonfly"},
 	// APFS: mounted read-write by the PureDarwin (Darwin/XNU) appliance, which ships Apple's
@@ -223,6 +226,9 @@ func (e *Editor) Close() {
 	if e.att != nil {
 		if e.FS.OS == "illumos" {
 			_, _, _ = e.VM.Exec("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; done; true", 60*time.Second)
+		}
+		if e.FS.Name == "zfs" {
+			_, _, _ = e.VM.Exec("zpool export -f tank 2>/dev/null || true", 60*time.Second)
 		}
 		if e.FS.Name == "apfs" {
 			// diskarbitrationd may have auto-mounted the APFS volume under /Volumes; release
@@ -514,6 +520,11 @@ func (e *Editor) Mkfs(label, extra string) error {
 			base += "s2"
 		}
 		cmd = fmt.Sprintf("newfs /dev/rdsk/%s%s", base, x)
+	case "zfs":
+		// FreeBSD ZFS: create the pool over the whole target disk and mount its root dataset at
+		// /mnt (the appliance's EVRP mount point). A stale pool named "tank" may be in the ZFS
+		// cache; destroy/clear it first.
+		cmd = fmt.Sprintf("zpool destroy -f tank 2>/dev/null; zpool labelclear -f %s 2>/dev/null; mkdir -p /mnt; zpool create -f tank %s && zfs set mountpoint=/mnt tank", dev, dev)
 	case "illumos-zfs":
 		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
 		// The slim appliances carry a stale pool named "tank" in their ZFS cache from build
@@ -650,8 +661,8 @@ func (e *Editor) Umount() error {
 	}
 	// ZFS datasets are unmounted/exported by pool, not by mountpoint; a plain umount of /mnt fails
 	// with "not in mnttab" when the pool was only imported without mounting (or already exported).
-	if e.FS.Name == "illumos-zfs" {
-		_, _, _ = e.VM.Exec("zfs unmount -f /mnt 2>/dev/null; umount /mnt 2>/dev/null; true", time.Minute)
+	if e.FS.Name == "illumos-zfs" || e.FS.Name == "zfs" {
+		_, _, _ = e.VM.Exec("zfs unmount -f /mnt 2>/dev/null; umount /mnt 2>/dev/null; zpool export -f tank 2>/dev/null; true", time.Minute)
 		e.Mounted = false
 		return nil
 	}

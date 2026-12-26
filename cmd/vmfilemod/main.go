@@ -55,7 +55,7 @@ Common options:
 
 edit options:
   --fs <name>           ext4|xfs|btrfs|vfat|ffs|ffs2|ufs|ufs2|hammer2|dragonfly-ufs|
-                        illumos-ufs|illumos-zfs|redoxfs|bfs|apfs
+                        zfs|illumos-ufs|illumos-zfs|redoxfs|bfs|apfs
   --source <file>       target disk (raw/qcow2/vmdk/vdi)
   --source-format <f>   default raw (or inferred from extension)
   --output <file>       copy edited source here (raw/qcow2) on close
@@ -308,7 +308,7 @@ func runEdit(args []string, scriptMode bool) {
 			fatal("mount: %v", err)
 		}
 	} else if needMount {
-		if fsInfo.Name == "illumos-zfs" {
+		if fsInfo.Name == "illumos-zfs" || fsInfo.Name == "zfs" {
 			// import/create and use dataset mount
 			if err := mountZFS(ed); err != nil {
 				fatal("mount zfs: %v", err)
@@ -418,17 +418,22 @@ func mountWithPartition(ed *filemod.Editor, partition, subvol string) error {
 }
 
 func mountZFS(ed *filemod.Editor) error {
-	// target device base name
-	base := strings.TrimPrefix(strings.TrimPrefix(ed.Device, "/dev/rdsk/"), "/dev/dsk/")
-	base = strings.TrimPrefix(strings.TrimPrefix(base, "/dev/"), "/dev/")
-	cmd := fmt.Sprintf("zpool import -f -N tank 2>/dev/null || zpool import -f -N $(zpool import 2>/dev/null | awk '/pool:/{print $2; exit}') 2>/dev/null; " +
+	// target device path
+	dev := ed.Device
+	if strings.HasPrefix(dev, "/dev/rdsk/") || strings.HasPrefix(dev, "/dev/dsk/") {
+		// illumos: zpool accepts the short raw-device name (cXtYdZ)
+		base := strings.TrimPrefix(strings.TrimPrefix(dev, "/dev/rdsk/"), "/dev/dsk/")
+		base = strings.TrimPrefix(strings.TrimPrefix(base, "/dev/"), "/dev/")
+		dev = base
+	}
+	cmd := fmt.Sprintf("mkdir -p /mnt; zpool import -f -N tank 2>/dev/null || zpool import -f -N $(zpool import 2>/dev/null | awk '/pool:/{print $2; exit}') 2>/dev/null; " +
 		"zfs list 2>/dev/null | head; zfs set mountpoint=/mnt tank 2>/dev/null || zfs set mountpoint=/mnt $(zfs list -H -o name 2>/dev/null | head -1) 2>/dev/null; zfs mount -a 2>/dev/null; true")
 	_, _, _ = ed.Run(cmd, 2*time.Minute)
 	// An empty pool root at /mnt also makes `ls /mnt` empty, so probe the pool itself
 	// rather than the mountpoint contents.
 	if code, o, _ := ed.Run("zpool list -H -o name tank 2>/dev/null", time.Minute); code != 0 || strings.TrimSpace(o) == "" {
 		// create a fresh pool if none exists
-		if code, out, err := ed.Run("zpool create -f tank "+base+" && zfs set mountpoint=/mnt tank", 2*time.Minute); err != nil || code != 0 {
+		if code, out, err := ed.Run("zpool create -f tank "+dev+" && zfs set mountpoint=/mnt tank", 2*time.Minute); err != nil || code != 0 {
 			return fmt.Errorf("zpool create: %v %s", err, out)
 		}
 	}
@@ -659,7 +664,7 @@ func runMount(args []string) {
 		if err := mountWithPartition(ed, *partition, *label); err != nil {
 			fatal("mount: %v", err)
 		}
-	} else if fsInfo.Name == "illumos-zfs" {
+	} else if fsInfo.Name == "illumos-zfs" || fsInfo.Name == "zfs" {
 		if err := mountZFS(ed); err != nil {
 			fatal("mount zfs: %v", err)
 		}

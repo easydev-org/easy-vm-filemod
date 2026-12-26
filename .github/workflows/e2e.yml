@@ -59,7 +59,7 @@ jobs:
               ("linux", ["ext4", "xfs", "btrfs"]),
               ("netbsd", ["ffs"]),
               ("openbsd", ["ffs2"]),
-              ("freebsd", ["ufs2"]),
+              ("freebsd", ["ufs2", "zfs"]),
               ("dragonfly", ["hammer2"]),
               ("illumos", ["illumos-ufs", "illumos-zfs"]),
               # PureDarwin appliance: APFS read/write via Apple's APFS kext in XNU.
