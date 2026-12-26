@@ -698,8 +698,13 @@ func runMount(args []string) {
 	fmt.Fprintf(os.Stderr, "vmfilemod: %s mounted at %s (Ctrl-C to unmount)\n", fsInfo.Name, *mountpoint)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	if err := srv.Unmount(); err != nil {
-		fmt.Fprintf(os.Stderr, "vmfilemod: unmount: %v\n", err)
+	select {
+	case <-sig:
+		if err := srv.Unmount(); err != nil {
+			fmt.Fprintf(os.Stderr, "vmfilemod: unmount: %v\n", err)
+		}
+	case <-srv.Done():
+		// The filesystem was unmounted externally (e.g. `umount`/`fusermount -u`); the kernel
+		// closed /dev/fuse, so just exit and let the deferred Close/Stop flush the guest.
 	}
 }

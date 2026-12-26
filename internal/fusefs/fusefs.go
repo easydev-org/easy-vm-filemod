@@ -171,6 +171,7 @@ type Server struct {
 	nextID  uint64
 	handles map[uint64]*handle
 	nextFH  uint64
+	done    chan struct{}
 }
 
 type handle struct {
@@ -223,6 +224,7 @@ func Mount(backend Backend, mnt string, opts Options) (*Server, error) {
 		nextID:  2,
 		handles: map[uint64]*handle{},
 		nextFH:  1,
+		done:    make(chan struct{}),
 	}
 	go s.serve()
 	return s, nil
@@ -252,7 +254,12 @@ func (s *Server) logf(format string, args ...any) {
 	}
 }
 
+// Done is closed when the FUSE session ends (e.g. the filesystem was unmounted externally
+// and the kernel closed /dev/fuse).
+func (s *Server) Done() <-chan struct{} { return s.done }
+
 func (s *Server) serve() {
+	defer close(s.done)
 	buf := make([]byte, outBufSize)
 	for {
 		n, err := syscall.Read(s.fd, buf)
