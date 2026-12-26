@@ -513,7 +513,7 @@ func runScratchDarwin(disk, work string) {
 		OS: "scratch", Appliance: disk, WorkDir: filepath.Join(work, "vm"),
 		CPU: "Skylake-Client-v4,vendor=GenuineIntel,-pdpe1gb,+invtsc", MemMiB: 4096, SMP: 4,
 		Accel: "kvm", BootTimeout: 300 * time.Second, Machine: "q35,accel=kvm,vmport=off",
-		NoSnapshot: true, UsbCtrl: "qemu-xhci", BootMode: "firmware", NIC: "e1000",
+		NoSnapshot: true, NoUSB: true, BootMode: "firmware", NIC: "e1000",
 	}
 	v, err := vm.Start(cfg)
 	if err != nil {
