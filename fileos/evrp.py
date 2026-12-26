@@ -197,6 +197,24 @@ class EvrpClient:
             if len(data) < MAX_DATA:
                 return out
 
+    def read_at(self, path: str, off: int, size: int = MAX_DATA) -> bytes:
+        req = _blob(path.encode()) + struct.pack("<QI", off, min(size, MAX_DATA))
+        b = self.call(FS_READ, req, timeout=300)
+        rc = struct.unpack_from("<i", b, 0)[0]
+        if rc < 0:
+            raise EvrpError("evrp read %s: status %d" % (path, rc))
+        data, _ = _dec_blob(b, 4)
+        return data
+
+    def write_at(self, path: str, off: int, data: bytes) -> int:
+        chunk = data[:MAX_DATA]
+        req = _blob(path.encode()) + struct.pack("<Q", off) + _blob(chunk)
+        b = self.call(FS_WRITE, req, timeout=300)
+        rc = struct.unpack_from("<i", b, 0)[0]
+        if rc < 0:
+            raise EvrpError("evrp write %s: status %d" % (path, rc))
+        return struct.unpack_from("<I", b, 4)[0]
+
     def write(self, path: str, data: bytes) -> None:
         off = 0
         while True:

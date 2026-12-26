@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/easydev-org/easy-vm-filemod/internal/filemod"
+	"github.com/easydev-org/easy-vm-filemod/internal/fusefs"
 	"github.com/easydev-org/easy-vm-filemod/internal/oci"
 	"github.com/easydev-org/easy-vm-filemod/internal/vm"
 )
@@ -69,6 +72,11 @@ edit options:
 
 script:
   vmfilemod script --fs ext4 --source disk.raw --script ops.json [--output out.raw]
+
+mount (FUSE: expose the mounted target filesystem as a host directory):
+  vmfilemod mount --fs <fs> --source <disk> --mountpoint <dir> [--partition N|auto]
+                   [--mkfs] [--ro] [--allow-other] [--keep]
+  Requires root (CAP_SYS_ADMIN) and /dev/fuse on the host.
 `)
 }
 
@@ -156,6 +164,9 @@ func main() {
 		return
 	case "boot":
 		runBoot(args)
+		return
+	case "mount":
+		runMount(args)
 		return
 	default:
 		usage()
@@ -553,4 +564,122 @@ func runBoot(args []string) {
 	defer os.Remove(tmp.Name())
 	rest = append(rest, "--script", tmp.Name())
 	runEval(rest)
+}
+
+func runMount(args []string) {
+	fs := flag.NewFlagSet("mount", flag.ExitOnError)
+	fsName := fs.String("fs", "", "target filesystem")
+	source := fs.String("source", "", "target disk image")
+	sourceFormat := fs.String("source-format", "", "raw|qcow2|vmdk|vdi (default: by extension)")
+	partition := fs.String("partition", "", "N or auto")
+	mkfs := fs.Bool("mkfs", false, "mkfs the target first")
+	label := fs.String("label", "", "mkfs label")
+	mountpoint := fs.String("mountpoint", "", "host directory to mount on")
+	work := fs.String("work", envOr("VMFILEMOD_WORK", ""), "work dir")
+	cache := fs.String("cache", envOr("VMFILEMOD_CACHE", "/var/cache/easy-vm-filemod"), "appliance cache dir")
+	appliance := fs.String("appliance", "", "local appliance raw or .zst")
+	cpu := fs.String("cpu", envOr("VMFILEMOD_CPU", ""), "CPU model")
+	mem := fs.Int("mem", 2048, "memory MiB")
+	smp := fs.Int("smp", 1, "vCPUs")
+	accel := fs.String("accel", envOr("VMFILEMOD_ACCEL", "kvm"), "kvm|tcg")
+	ovmfCode := fs.String("ovmf-code", os.Getenv("VMFILEMOD_OVMF_CODE"), "OVMF code pflash")
+	ovmfVars := fs.String("ovmf-vars", os.Getenv("VMFILEMOD_OVMF_VARS"), "OVMF vars pflash")
+	timeout := fs.Int("timeout", 600, "boot timeout seconds")
+	ro := fs.Bool("ro", false, "mount read-only")
+	allowOther := fs.Bool("allow-other", false, "allow other users to access the mount")
+	debug := fs.Bool("debug", false, "log FUSE requests to stderr")
+	keep := fs.Bool("keep", false, "keep the appliance VM running after unmount")
+	fs.Parse(args)
+	if *fsName == "" || *source == "" || *mountpoint == "" {
+		fatal("mount requires --fs, --source and --mountpoint")
+	}
+	fsLower := strings.ToLower(*fsName)
+	fsInfo, ok := filemod.Supported[fsLower]
+	if !ok {
+		fatal("unknown fs %q", *fsName)
+	}
+	workDir := *work
+	if workDir == "" {
+		d, err := os.MkdirTemp("", "vmfilemod-mount-")
+		if err != nil {
+			fatal("%v", err)
+		}
+		workDir = d
+	}
+	rawAppliance := *appliance
+	hostFS := filemod.IsHostFS(fsInfo.Name)
+	if !hostFS {
+		var err error
+		rawAppliance, err = ensureAppliance(*cache, fsInfo.OS, *appliance)
+		if err != nil {
+			fatal("%v", err)
+		}
+	}
+	format := *sourceFormat
+	if format == "" {
+		format = inferFormat(*source)
+	}
+	ed, err := filemod.New(fsLower, vm.Config{
+		OS: fsInfo.OS, Appliance: rawAppliance, WorkDir: workDir, CPU: *cpu, MemMiB: *mem,
+		SMP: *smp, Accel: *accel, OVMFCode: *ovmfCode, OVMFVars: *ovmfVars,
+		BootTimeout: time.Duration(*timeout) * time.Second,
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	if hostFS {
+		ed.Partition = *partition
+	}
+	if err := ed.Open(*source, format); err != nil {
+		fatal("open: %v", err)
+	}
+	defer func() {
+		ed.Close()
+		if !*keep {
+			ed.Stop()
+		}
+	}()
+	if *mkfs {
+		fmt.Fprintf(os.Stderr, "vmfilemod: mkfs %s on %s\n", fsInfo.Name, ed.Device)
+		if err := ed.Mkfs(*label, ""); err != nil {
+			fatal("mkfs: %v", err)
+		}
+	}
+	if *partition != "" && !hostFS {
+		if err := mountWithPartition(ed, *partition, *label); err != nil {
+			fatal("mount: %v", err)
+		}
+	} else if fsInfo.Name == "illumos-zfs" {
+		if err := mountZFS(ed); err != nil {
+			fatal("mount zfs: %v", err)
+		}
+	} else if err := ed.Mount("", *label); err != nil {
+		fatal("mount: %v", err)
+	}
+	var backend fusefs.Backend
+	if hostFS {
+		// Host-edited filesystems are not exposed through the appliance EVRP backend.
+		fatal("mount --fs %s is not supported yet (hostFS backend has no FUSE adapter)", fsInfo.Name)
+	}
+	backend, err = ed.FUSEBackend()
+	if err != nil {
+		fatal("%v", err)
+	}
+	srv, err := fusefs.Mount(backend, *mountpoint, fusefs.Options{
+		ReadOnly:    *ro,
+		AllowOther:  *allowOther,
+		DefaultPerm: false,
+		Debug:       *debug,
+		Logger:      func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) },
+	})
+	if err != nil {
+		fatal("fuse mount: %v", err)
+	}
+	fmt.Fprintf(os.Stderr, "vmfilemod: %s mounted at %s (Ctrl-C to unmount)\n", fsInfo.Name, *mountpoint)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	if err := srv.Unmount(); err != nil {
+		fmt.Fprintf(os.Stderr, "vmfilemod: unmount: %v\n", err)
+	}
 }

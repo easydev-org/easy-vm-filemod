@@ -139,8 +139,10 @@ func Start(cfg Config) (*VM, error) {
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat("/dev/kvm"); err != nil {
-		return nil, fmt.Errorf("/dev/kvm not available: %v (KVM is required; TCG fallback is forbidden)", err)
+	if cfg.Accel == "kvm" {
+		if _, err := os.Stat("/dev/kvm"); err != nil {
+			return nil, fmt.Errorf("/dev/kvm not available: %v (KVM is required for accel=kvm; pass --accel tcg to allow TCG)", err)
+		}
 	}
 	raw, cleanup, err := resolveAppliance(cfg.Appliance, cfg.WorkDir)
 	if err != nil {

@@ -4,11 +4,13 @@ Go libguestfs-style disk editor plus the FileOS appliance disk builders.
 
 ## Layout
 
-- `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot).
+- `cmd/vmfilemod` — CLI (edit/script/pull/info/eval/boot/mount).
 - `internal/evrp` — EVRP client over virtio-serial (the only guest control channel; no agent, no guest network).
 - `internal/qmp` — minimal QMP client (blockdev-add / device_add usb-storage / blockdev-del).
 - `internal/vm` — QEMU launch (q35 + OVMF, `-cpu qemu64`), per-OS profile, hot-plug/detach.
 - `internal/filemod` — `Editor` API: `Open`/`Mkfs`/`Mount`/`Ls`/`Read`/`Write`/`Chroot`/`Close`.
+- `internal/fusefs` — minimal pure-Go Linux FUSE (low-level `/dev/fuse` protocol, no libfuse)
+  server; `vmfilemod mount` exposes the mounted target filesystem as a normal host directory.
 - `internal/oci` — pull appliance disks (`ghcr.io/easydev-org/easy-vm-filemod:disk-<os>`).
 - `fileos/` — FileOS disk/kernel builders: 9 OS native-userland from-scratch builders, rootfs import, closure trimming, ESP/root disks,
   kernel build scripts, `fileos_trimdata/`, Go trimmer `fileos-trim/`.
@@ -77,6 +79,16 @@ keeps `netbsd-netbsd-MICROVM` and adds `netbsd-netbsd-GENERIC`; `freebsd` keeps
 r151060 source; `redox` builds `redox-redox-kernel` from redox-os/kernel 0.9.0 (rev 9673fa26);
 `haiku` builds `haiku-haiku-kernel_x86_64` from Haiku r1beta5 source. The scratch disks boot the
 full default-config kernels.
+
+### Mounting a target filesystem on the host (FUSE)
+
+`vmfilemod mount --fs <fs> --source <raw/qcow2/...> --mountpoint <dir>` boots the appliance,
+mounts the target filesystem inside it and exports it to the host via FUSE (`/dev/fuse` +
+`CAP_SYS_ADMIN` required on the host). File data uses EVRP `FS_READ`/`FS_WRITE`; metadata
+(`mkdir`/`mv`/`rm`/`chmod`/`truncate`/symlinks/`df`) uses EVRP `EXEC` in the appliance until
+the EVRP protocol grows native POSIX metadata operations. The FUSE layer (`internal/fusefs`)
+was validated in a KVM Linux guest against a raw ext4 image (write/append/copy/mv/symlink/
+chmod/truncate/rm/df, image clean under `e2fsck -fn`).
 
 CI: `.github/workflows/e2e-scratch.yml` (matrix `[linux, freebsd, netbsd, openbsd, dragonfly,
 illumos, redox, haiku, darwin]`). Native runtime support bundles live in release

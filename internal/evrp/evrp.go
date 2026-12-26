@@ -400,6 +400,77 @@ func (c *Client) WriteFile(path string, data []byte) error {
 	}
 }
 
+// ReadAt reads up to max bytes at offset from a guest file. Returns the bytes read
+// (empty at EOF).
+func (c *Client) ReadAt(path string, off uint64, max uint32) ([]byte, error) {
+	if max == 0 || max > MaxData {
+		max = MaxData
+	}
+	req := putBlob(nil, []byte(path))
+	req = putU64(req, off)
+	req = putU32(req, max)
+	b, err := c.roundtrip(KindFSRead, req, 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	rc, ro, err := getI32(b, 0)
+	if err != nil {
+		return nil, err
+	}
+	if rc < 0 {
+		return nil, &StatusError{Op: "read", Path: path, Code: int(rc)}
+	}
+	data, _, err := getBlob(b, ro)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// WriteAt writes data at offset and returns the number of bytes written.
+func (c *Client) WriteAt(path string, off uint64, data []byte) (int, error) {
+	if len(data) > MaxData {
+		data = data[:MaxData]
+	}
+	req := putBlob(nil, []byte(path))
+	req = putU64(req, off)
+	req = putBlob(req, data)
+	b, err := c.roundtrip(KindFSWrite, req, 5*time.Minute)
+	if err != nil {
+		return 0, err
+	}
+	rc, ro, err := getI32(b, 0)
+	if err != nil {
+		return 0, err
+	}
+	if rc < 0 {
+		return 0, &StatusError{Op: "write", Path: path, Code: int(rc)}
+	}
+	n, _, err := getU32(b, ro)
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// StatRaw returns the FS_STAT fields for a guest path.
+func (c *Client) StatRaw(path string) (StatInfo, error) {
+	st, err := c.statRaw(path)
+	if err != nil {
+		return StatInfo{}, err
+	}
+	return StatInfo{Size: st.Size, Mode: st.Mode, Mtime: st.Mtime, IsDir: st.IsDir, Symlink: st.Symlink}, nil
+}
+
+// StatInfo is the exported form of FS_STAT.
+type StatInfo struct {
+	Size    uint64
+	Mode    uint32
+	Mtime   uint64
+	IsDir   bool
+	Symlink bool
+}
+
 // Remove deletes a path (recursive when recursive).
 func (c *Client) Remove(path string, recursive bool) error {
 	req := putBlob(nil, []byte(path))
