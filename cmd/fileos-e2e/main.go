@@ -318,7 +318,7 @@ func runFileosNative(osname, cpu, usbc, disk, work string) {
 	cfg := vm.Config{
 		OS: osname, Appliance: disk, WorkDir: work, CPU: cpu, MemMiB: 2048, SMP: 1,
 		Accel: "kvm", BootTimeout: 600 * time.Second, Machine: "q35,accel=kvm,vmport=off",
-		NoSnapshot: true, UsbCtrl: usbc, BootMode: "firmware", NIC: "-",
+		NoSnapshot: true, UsbCtrl: usbc, BootMode: "firmware",
 	}
 	v, err := vm.Start(cfg)
 	if err != nil {
@@ -479,7 +479,7 @@ func runScratch() {
 		OS: "scratch", Appliance: disk, WorkDir: filepath.Join(work, "vm"),
 		CPU: "qemu64", MemMiB: 1024, SMP: 1, Accel: "kvm", BootTimeout: 300 * time.Second,
 		Machine: "q35,accel=kvm,vmport=off", NoSnapshot: true, UsbCtrl: usbc,
-		BootMode: "firmware", NIC: "-",
+		BootMode: "firmware",
 	}
 	v, err := vm.Start(cfg)
 	if err != nil {
