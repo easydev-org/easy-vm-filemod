@@ -54,6 +54,10 @@ jobs:
               ("openbsd", "ffs2", 512),
               ("dragonfly", "hammer2", 512),
               ("illumos", "illumos-ufs", 512),
+              # Host-edited filesystems: no appliance VM; the host tools (bfs_shell /
+              # redoxfs-tool) edit the image and the same FUSE server exports it.
+              ("haiku", "bfs", 64),
+              ("redox", "redoxfs", 64),
           ]
           if osf:
               OSS = [o for o in OSS if o[0] == osf]
@@ -100,6 +104,7 @@ jobs:
         run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
 
       - name: Pull ${{ matrix.os }} appliance from ghcr
+        if: ${{ matrix.fs != 'bfs' && matrix.fs != 'redoxfs' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
@@ -109,6 +114,18 @@ jobs:
           mkdir -p /tmp/cache
           VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
           ls -la /tmp/cache
+
+      - name: Fetch host filesystem tools (bfs_shell / redoxfs-tool)
+        if: ${{ matrix.fs == 'bfs' || matrix.fs == 'redoxfs' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p tools/hostfs
+          gh release download scratch-support-v2 -R "${{ github.repository }}" -D tools/hostfs --clobber \
+            -p 'bfs_shell-linux-amd64' -p 'libroot_build.so' -p 'redoxfs-tool-linux-amd64' || true
+          # the repo already carries prebuilt tools/hostfs/{bfs_shell,redoxfs-tool,libroot_build.so}
+          ls -la tools/hostfs
 
       - name: FUSE mount full flow (${{ matrix.os }} / ${{ matrix.fs }})
         env:
@@ -126,9 +143,13 @@ jobs:
           truncate -s "${MIB}M" "$img"
           mkdir -p "$mnt" "$work"
           echo "=== mount $OSNAME/$FS ==="
+          APPLIANCE=""
+          if [ "$FS" != "bfs" ] && [ "$FS" != "redoxfs" ]; then
+            APPLIANCE="--appliance /tmp/cache/disk-$OSNAME.raw"
+          fi
           sudo /tmp/vmfilemod mount \
             --fs "$FS" --source "$img" --source-format raw \
-            --appliance "/tmp/cache/disk-$OSNAME.raw" \
+            $APPLIANCE \
             --mountpoint "$mnt" --work "$work" \
             --mkfs --timeout 600 --debug \
             > /tmp/mount-$FS.log 2>&1 &
@@ -191,6 +212,8 @@ jobs:
             ext4)      e2fsck -fn "$img" ;;
             xfs)       xfs_repair -n "$img" ;;
             btrfs)     btrfs check --readonly "$img" ;;
+            bfs)       printf 'checkfs\nquit\n' | LD_LIBRARY_PATH="$PWD/tools/hostfs" "$PWD/tools/hostfs/bfs_shell" "$img" | tail -5 || true ;;
+            redoxfs)   echo "no offline fsck for redoxfs" ;;
             *)         echo "no offline fsck for $FS" ;;
           esac
           echo "PASS fuse mount $OSNAME/$FS"

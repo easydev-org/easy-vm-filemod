@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/easydev-org/easy-vm-filemod/internal/fusefs"
 	"github.com/easydev-org/easy-vm-filemod/internal/vm"
 )
 
@@ -802,4 +803,26 @@ func (e *Editor) Apply(script []byte) ([]any, error) {
 		}
 	}
 	return results, nil
+}
+
+// OpenHostFS re-opens a host-edited filesystem image for FUSE export (after mkfs/mount).
+func (e *Editor) OpenHostFS(source, partition string) error {
+	if !IsHostFS(e.FS.Name) {
+		return fmt.Errorf("not a host-edited filesystem: %s", e.FS.Name)
+	}
+	if e.host == nil {
+		if err := e.Start(); err != nil {
+			return err
+		}
+	}
+	e.host.image = source
+	off, size := hostPartition(e.FS.Name, source, partition)
+	e.host.offset = off
+	e.host.size = size
+	return nil
+}
+
+// HostFUSEBackend returns the FUSE backend for a host-edited filesystem (bfs/redoxfs).
+func (e *Editor) HostFUSEBackend() fusefs.Backend {
+	return e.host.fuseBackend()
 }

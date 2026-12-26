@@ -636,6 +636,13 @@ func runMount(args []string) {
 	if err := ed.Open(*source, format); err != nil {
 		fatal("open: %v", err)
 	}
+	if hostFS && *mkfs {
+		// hostFS Open does not resolve the partition after mkfs; Mkfs initializes the slice.
+		if err := ed.Mkfs(*label, ""); err != nil {
+			fatal("mkfs: %v", err)
+		}
+		*mkfs = false
+	}
 	defer func() {
 		ed.Close()
 		if !*keep {
@@ -661,12 +668,16 @@ func runMount(args []string) {
 	}
 	var backend fusefs.Backend
 	if hostFS {
-		// Host-edited filesystems are not exposed through the appliance EVRP backend.
-		fatal("mount --fs %s is not supported yet (hostFS backend has no FUSE adapter)", fsInfo.Name)
-	}
-	backend, err = ed.FUSEBackend()
-	if err != nil {
-		fatal("%v", err)
+		// Host-edited filesystems (bfs/redoxfs): expose the image through the host tools.
+		if err := ed.OpenHostFS(*source, *partition); err != nil {
+			fatal("%v", err)
+		}
+		backend = ed.HostFUSEBackend()
+	} else {
+		backend, err = ed.FUSEBackend()
+		if err != nil {
+			fatal("%v", err)
+		}
 	}
 	mountUID, mountGID := uint32(*uid), uint32(*gid)
 	if *uid < 0 {

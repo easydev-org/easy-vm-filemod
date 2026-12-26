@@ -404,7 +404,7 @@ func (h *hostFS) mkdir(path string) error {
 			return nil
 		}
 	}
-	h.bfsEnsureParents(path + "/x")
+	h.bfsEnsureParents(path)
 	_, err := h.bfsRun([]string{"mkdir " + h.bfsPath(path)}, true)
 	return err
 }

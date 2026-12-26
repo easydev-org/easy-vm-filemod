@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redoxfs::{Disk, DiskCache, FileSystem, Node, TreePtr};
+use redoxfs::{Disk, DiskCache, FileSystem, Node, TreeData, TreePtr};
 use syscall::error::{Error, Result};
 
 struct SliceDisk {
@@ -120,14 +120,14 @@ fn cmd_ls(disk: &str, offset: u64, size: Option<u64>, path: &str) {
     };
     for e in entries {
         let name = e.name().unwrap_or("?");
-        let (mode, sz) = match fs.tx(|tx| {
+        let (mode, sz, mtime, uid, gid) = match fs.tx(|tx| {
             let n = tx.read_tree(e.node_ptr())?;
-            Ok((n.data().mode(), n.data().size()))
+            Ok((n.data().mode(), n.data().size(), n.data().mtime().0, n.data().uid(), n.data().gid()))
         }) {
             Ok(v) => v,
-            Err(_) => (0, 0),
+            Err(_) => (0, 0, 0, 0, 0),
         };
-        println!("{}\t{}\t{}", mode, sz, name);
+        println!("{}\t{}\t{}\t{}\t{}\t{}\t{}", mode, sz, mtime, uid, gid, e.node_ptr().id(), name);
     }
 }
 
@@ -285,10 +285,165 @@ fn cmd_mkfs(disk: &str, offset: u64, size: Option<u64>) {
     };
 }
 
+fn find<'a>(fs: &mut Fs, path: &str) -> std::result::Result<(TreePtr<Node>, TreeData<Node>, String), String> {
+    let (parent, ps) = walk(fs, path, false)?;
+    if ps.is_empty() {
+        return Err(format!("{path}: is root"));
+    }
+    let name = ps[ps.len() - 1].clone();
+    let n = fs.tx(|tx| tx.find_node(parent, &name)).map_err(|e| format!("lookup {path}: {e}"))?;
+    Ok((parent, n, name))
+}
+
+fn cmd_stat(disk: &str, offset: u64, size: Option<u64>, path: &str) {
+    let mut fs = open_fs(disk, offset, size);
+    let (mode, sz, mtime, atime, ctime, uid, gid, links, is_dir, is_link) = match find(&mut fs, path) {
+        Ok((_, n, _)) => {
+            let d = n.data();
+            (d.mode(), d.size(), d.mtime().0, d.atime().0, d.ctime().0, d.uid(), d.gid(), d.links(),
+             d.is_dir(), d.is_symlink())
+        }
+        Err(e) => {
+            // root
+            if path.trim_matches('/').is_empty() {
+                (Node::MODE_DIR | 0o755, 0, now().0, now().0, now().0, 0, 0, 0, true, false)
+            } else {
+                err(e)
+            }
+        }
+    };
+    println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", mode, sz, mtime, atime, ctime, uid, gid, links, is_dir as u8, is_link as u8);
+}
+
+fn cmd_readlink(disk: &str, offset: u64, size: Option<u64>, path: &str) {
+    let mut fs = open_fs(disk, offset, size);
+    let (_, node, _) = match find(&mut fs, path) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    if !node.data().is_symlink() {
+        err(format!("readlink {path}: not a symlink"));
+    }
+    let sz = node.data().size() as usize;
+    let ptr = node.ptr();
+    let mut out = vec![0u8; sz];
+    let mut off = 0u64;
+    while (off as usize) < sz {
+        let (a, b) = now();
+        let want = (sz - off as usize).min(1 << 20);
+        let n = match fs.tx(|tx| tx.read_node(ptr, off, &mut out[off as usize..off as usize + want], a, b)) {
+            Ok(n) => n,
+            Err(e) => err(format!("read {path}: {e}")),
+        };
+        if n == 0 { break; }
+        off += n as u64;
+    }
+    out.truncate(off as usize);
+    let mut so = std::io::stdout();
+    let _ = so.write_all(&out);
+}
+
+fn cmd_chmod(disk: &str, offset: u64, size: Option<u64>, path: &str, mode: u16) {
+    let mut fs = open_fs(disk, offset, size);
+    let (_, node, _) = match find(&mut fs, path) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    let newmode = (node.data().mode() & Node::MODE_TYPE) | (mode & Node::MODE_PERM);
+    let ptr = node.ptr();
+    if let Err(e) = fs.tx(|tx| {
+        let mut n = tx.read_tree(ptr)?;
+        n.data_mut().set_mode(newmode);
+        tx.sync_tree(n)
+    }) {
+        err(format!("chmod {path}: {e}"));
+    }
+}
+
+fn cmd_chown(disk: &str, offset: u64, size: Option<u64>, path: &str, uid: Option<u32>, gid: Option<u32>) {
+    let mut fs = open_fs(disk, offset, size);
+    let (_, node, _) = match find(&mut fs, path) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    let ptr = node.ptr();
+    if let Err(e) = fs.tx(|tx| {
+        let mut n = tx.read_tree(ptr)?;
+        if let Some(u) = uid { n.data_mut().set_uid(u); }
+        if let Some(g) = gid { n.data_mut().set_gid(g); }
+        tx.sync_tree(n)
+    }) {
+        err(format!("chown {path}: {e}"));
+    }
+}
+
+fn cmd_touch(disk: &str, offset: u64, size: Option<u64>, path: &str, mtime: u64) {
+    let mut fs = open_fs(disk, offset, size);
+    let (parent, ps) = match walk(&mut fs, path, true) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    if ps.is_empty() { err("touch: root"); }
+    let name = ps[ps.len() - 1].clone();
+    let (sec, nsec) = now();
+    if let Err(e) = fs.tx(|tx| {
+        let ptr = match tx.find_node(parent, &name) {
+            Ok(n) => n.ptr(),
+            Err(_) => tx.create_node(parent, &name, Node::MODE_FILE | 0o644, sec, nsec)?.ptr(),
+        };
+        let mut n = tx.read_tree(ptr)?;
+        n.data_mut().set_mtime(mtime, 0);
+        n.data_mut().set_atime(mtime, 0);
+        tx.sync_tree(n)
+    }) {
+        err(format!("touch {path}: {e}"));
+    }
+}
+
+fn cmd_truncate(disk: &str, offset: u64, size: Option<u64>, path: &str, len: u64) {
+    let mut fs = open_fs(disk, offset, size);
+    let (_, node, _) = match find(&mut fs, path) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    let ptr = node.ptr();
+    let (sec, nsec) = now();
+    if let Err(e) = fs.tx(|tx| tx.truncate_node(ptr, len, sec, nsec)) {
+        err(format!("truncate {path}: {e}"));
+    }
+}
+
+fn cmd_symlink(disk: &str, offset: u64, size: Option<u64>, target: &str, path: &str) {
+    let mut fs = open_fs(disk, offset, size);
+    let (parent, ps) = match walk(&mut fs, path, true) {
+        Ok(v) => v,
+        Err(e) => err(e),
+    };
+    if ps.is_empty() { err("symlink: root"); }
+    let name = ps[ps.len() - 1].clone();
+    let (sec, nsec) = now();
+    let data = target.as_bytes();
+    if let Err(e) = fs.tx(|tx| {
+        let ptr = tx.create_node(parent, &name, Node::MODE_SYMLINK | 0o777, sec, nsec)?.ptr();
+        let n = tx.write_node(ptr, 0, data, sec, nsec)?;
+        if n != data.len() { return Err(Error::new(5)); }
+        Ok(())
+    }) {
+        err(format!("symlink {path}: {e}"));
+    }
+}
+
+fn cmd_df(disk: &str, offset: u64, size: Option<u64>) {
+    let fs = open_fs(disk, offset, size);
+    let total = fs.header.size() / redoxfs::BLOCK_SIZE;
+    let free = fs.allocator().free();
+    println!("{}\t{}\t{}\t{}", total, free, total - free, redoxfs::BLOCK_SIZE);
+}
+
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: redoxfs-tool [--offset N] [--size N] <ls|cat|put|mkdir|rm|mv|mkfs> ...");
+        eprintln!("usage: redoxfs-tool [--offset N] [--size N] <ls|stat|cat|put|mkdir|rm|mv|mkfs|readlink|chmod|chown|touch|truncate|symlink|df> ...");
         process::exit(2);
     }
     let mut offset = 0u64;
@@ -326,6 +481,35 @@ fn main() {
             if rest.len() < 2 { err("mv needs SRC DST"); }
             cmd_mv(&disk, offset, size, &rest[0], &rest[1])
         }
+        "stat" => { let p = rest.first().map(|s| s.as_str()).unwrap_or(""); cmd_stat(&disk, offset, size, p) }
+        "readlink" => { let p = rest.first().map(|s| s.as_str()).unwrap_or(""); cmd_readlink(&disk, offset, size, p) }
+        "chmod" => {
+            if rest.len() < 2 { err("chmod needs MODE PATH"); }
+            let mode = u16::from_str_radix(rest[0].trim_start_matches('0'), 8).unwrap_or_else(|_| err("bad mode"));
+            cmd_chmod(&disk, offset, size, &rest[1], mode)
+        }
+        "chown" => {
+            if rest.len() < 2 { err("chown needs UID:GID PATH"); }
+            let mut sp = rest[0].split(':');
+            let uid = sp.next().and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
+            let gid = sp.next().and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
+            cmd_chown(&disk, offset, size, &rest[1], uid, gid)
+        }
+        "touch" => {
+            if rest.is_empty() { err("touch needs PATH [MTIME]"); }
+            let mt = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or_else(|| now().0);
+            cmd_touch(&disk, offset, size, &rest[0], mt)
+        }
+        "truncate" => {
+            if rest.len() < 2 { err("truncate needs PATH SIZE"); }
+            let len: u64 = rest[1].parse().unwrap_or_else(|_| err("bad size"));
+            cmd_truncate(&disk, offset, size, &rest[0], len)
+        }
+        "symlink" => {
+            if rest.len() < 2 { err("symlink needs TARGET PATH"); }
+            cmd_symlink(&disk, offset, size, &rest[0], &rest[1])
+        }
+        "df" => cmd_df(&disk, offset, size),
         "mkfs" => cmd_mkfs(&disk, offset, size),
         other => err(format!("unknown command {other}")),
     }
