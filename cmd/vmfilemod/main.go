@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -587,6 +588,8 @@ func runMount(args []string) {
 	timeout := fs.Int("timeout", 600, "boot timeout seconds")
 	ro := fs.Bool("ro", false, "mount read-only")
 	allowOther := fs.Bool("allow-other", false, "allow other users to access the mount")
+	uid := fs.Int("uid", -1, "owner uid for the FUSE mount (default: $SUDO_UID or current uid)")
+	gid := fs.Int("gid", -1, "owner gid for the FUSE mount (default: $SUDO_GID or current gid)")
 	debug := fs.Bool("debug", false, "log FUSE requests to stderr")
 	keep := fs.Bool("keep", false, "keep the appliance VM running after unmount")
 	fs.Parse(args)
@@ -665,7 +668,24 @@ func runMount(args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	mountUID, mountGID := uint32(*uid), uint32(*gid)
+	if *uid < 0 {
+		if v, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil {
+			mountUID = uint32(v)
+		} else {
+			mountUID = uint32(os.Getuid())
+		}
+	}
+	if *gid < 0 {
+		if v, err := strconv.Atoi(os.Getenv("SUDO_GID")); err == nil {
+			mountGID = uint32(v)
+		} else {
+			mountGID = uint32(os.Getgid())
+		}
+	}
 	srv, err := fusefs.Mount(backend, *mountpoint, fusefs.Options{
+		UID:         mountUID,
+		GID:         mountGID,
 		ReadOnly:    *ro,
 		AllowOther:  *allowOther,
 		DefaultPerm: false,

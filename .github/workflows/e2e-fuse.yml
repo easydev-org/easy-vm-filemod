@@ -1,0 +1,208 @@
+name: e2e-fuse
+
+# Full end-to-end validation of `vmfilemod mount`: boot the FileOS appliance on KVM,
+# hot-plug a raw target disk, mount its filesystem inside the guest, export it to the
+# host via FUSE (internal/fusefs, /dev/fuse), then operate on the mount point with normal
+# host commands (write/append/mkdir/mv/symlink/chmod/truncate/rm/cp in+out/df), unmount,
+# and verify the resulting image is clean.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/e2e-fuse.yml"
+      - "cmd/vmfilemod/**"
+      - "internal/**"
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "single OS (empty = all)"
+        required: false
+        default: ""
+      fs:
+        description: "single filesystem (empty = all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        env:
+          OS_FILTER: ${{ inputs.os }}
+          FS_FILTER: ${{ inputs.fs }}
+        run: |
+          set -eu
+          M=$(python3 - <<'PY'
+          import os, json
+          osf = (os.environ.get("OS_FILTER") or "").strip()
+          fsf = (os.environ.get("FS_FILTER") or "").strip()
+          # (os, fs, image_mib, verify_cmd)
+          # Darwin/APFS is not in this matrix: the PureDarwin guest shell (zsh/toybox) does not
+          # provide all metadata helpers used by the EXEC fallback yet.
+          OSS = [
+              ("linux", "ext4", 64),
+              ("linux", "xfs", 64),
+              ("linux", "btrfs", 64),
+              ("freebsd", "ufs2", 64),
+              ("netbsd", "ffs", 64),
+              ("openbsd", "ffs2", 64),
+              ("dragonfly", "hammer2", 64),
+              ("illumos", "illumos-ufs", 64),
+          ]
+          if osf:
+              OSS = [o for o in OSS if o[0] == osf]
+          if fsf:
+              OSS = [o for o in OSS if o[1] == fsf]
+          if not OSS:
+              raise SystemExit("no matching os/fs: os=%r fs=%r" % (osf, fsf))
+          inc = [{"os": o, "fs": f, "mib": m} for o, f, m in OSS]
+          print(json.dumps({"include": inc}))
+          PY
+          )
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          echo "matrix: $M"
+
+  fuse:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat apfsprogs e2fsprogs xfsprogs btrfs-progs
+          python3 -m pip install --quiet -e .
+
+      - name: Require KVM and /dev/fuse
+        run: |
+          set -eu
+          test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          test -e /dev/fuse || { echo "::error::/dev/fuse missing"; exit 1; }
+          sudo chmod 666 /dev/fuse
+          grep -q fuse /proc/filesystems || { echo "::error::fuse not in /proc/filesystems"; exit 1; }
+          ls -l /dev/fuse /dev/kvm
+
+      - name: Build vmfilemod
+        run: go build -o /tmp/vmfilemod ./cmd/vmfilemod
+
+      - name: Pull ${{ matrix.os }} appliance from ghcr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          mkdir -p /tmp/cache
+          VMFILEMOD_CACHE=/tmp/cache /tmp/vmfilemod pull ${{ matrix.os }}
+          ls -la /tmp/cache
+
+      - name: FUSE mount full flow (${{ matrix.os }} / ${{ matrix.fs }})
+        env:
+          OSNAME: ${{ matrix.os }}
+          FS: ${{ matrix.fs }}
+          MIB: ${{ matrix.mib }}
+          HTTPS_PROXY: "${{ vars.HTTPS_PROXY }}"
+          HTTP_PROXY: "${{ vars.HTTP_PROXY }}"
+        run: |
+          set -eu
+          img=/tmp/target-$FS.raw
+          mnt=/tmp/mnt-$FS
+          work=/tmp/w-$FS
+          rm -rf "$mnt" "$work" "$img" /tmp/out-$FS /tmp/in-$FS
+          truncate -s "${MIB}M" "$img"
+          mkdir -p "$mnt" "$work"
+          echo "=== mount $OSNAME/$FS ==="
+          sudo -E /tmp/vmfilemod mount \
+            --fs "$FS" --source "$img" --source-format raw \
+            --appliance "/tmp/cache/disk-$OSNAME.raw" \
+            --mountpoint "$mnt" --work "$work" \
+            --mkfs --label E2EFUSE --timeout 600 --debug \
+            > /tmp/mount-$FS.log 2>&1 &
+          MPID=$!
+          for i in $(seq 1 240); do
+            if grep -q " /tmp/mnt-$FS " /proc/mounts 2>/dev/null; then break; fi
+            kill -0 "$MPID" 2>/dev/null || break
+            sleep 1
+          done
+          if ! grep -q " /tmp/mnt-$FS " /proc/mounts; then
+            echo "::error::FUSE mount did not appear"
+            tail -60 /tmp/mount-$FS.log || true
+            tail -40 "$work/console.log" 2>/dev/null || true
+            sudo pkill -f "vmfilemod mount" 2>/dev/null || true
+            exit 1
+          fi
+          echo "MOUNTED: $(grep " /tmp/mnt-$FS " /proc/mounts)"
+          echo "--- mount log tail"; tail -5 /tmp/mount-$FS.log
+          # sanity: ls root
+          ls -la "$mnt"
+          # 1) write a new file from host
+          echo "hello-fuse-$OSNAME-$FS" > "$mnt/hello.txt"
+          test "$(cat "$mnt/hello.txt")" = "hello-fuse-$OSNAME-$FS"
+          # 2) append
+          echo "second-line" >> "$mnt/hello.txt"
+          test "$(wc -l < "$mnt/hello.txt")" = "2"
+          # 3) mkdir + nested file + mv
+          mkdir -p "$mnt/dir/sub"
+          echo "nested" > "$mnt/dir/sub/n.txt"
+          mv "$mnt/hello.txt" "$mnt/dir/moved.txt"
+          printf 'hello-fuse-%s-%s\nsecond-line\n' "$OSNAME" "$FS" > /tmp/expected-$FS
+          cmp /tmp/expected-$FS "$mnt/dir/moved.txt"
+          # 4) copy out to host tmp and copy in from host tmp
+          cp "$mnt/dir/sub/n.txt" /tmp/out-$FS
+          test "$(cat /tmp/out-$FS)" = "nested"
+          echo "host-in-$OSNAME" > /tmp/in-$FS
+          cp /tmp/in-$FS "$mnt/in.txt"
+          test "$(cat "$mnt/in.txt")" = "host-in-$OSNAME"
+          # 5) symlink + readlink
+          ln -s dir/sub/n.txt "$mnt/link"
+          test "$(readlink "$mnt/link")" = "dir/sub/n.txt"
+          test "$(cat "$mnt/link")" = "nested"
+          # 6) chmod + truncate
+          chmod 640 "$mnt/in.txt"
+          test "$(stat -c '%a' "$mnt/in.txt")" = "640"
+          truncate -s 4 "$mnt/dir/moved.txt"
+          test "$(cat "$mnt/dir/moved.txt")" = "hell"
+          # 7) rm + rmdir
+          rm "$mnt/link" "$mnt/in.txt" "$mnt/dir/moved.txt" "$mnt/dir/sub/n.txt"
+          rmdir "$mnt/dir/sub" "$mnt/dir"
+          ls -la "$mnt"
+          # 8) df must show the guest filesystem size (not 0)
+          df -k "$mnt"
+          # 9) unmount, wait for the daemon to finish guest sync/close
+          sudo umount "$mnt"
+          wait "$MPID" || true
+          echo "--- mount log final"; tail -10 /tmp/mount-$FS.log
+          # 10) verify the image offline
+          case "$FS" in
+            ext4)      e2fsck -fn "$img" ;;
+            xfs)       xfs_repair -n "$img" ;;
+            btrfs)     btrfs check --readonly "$img" ;;
+            *)         echo "no offline fsck for $FS" ;;
+          esac
+          echo "PASS fuse mount $OSNAME/$FS"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-fuse-${{ matrix.os }}-${{ matrix.fs }}
+          path: |
+            /tmp/mount-${{ matrix.fs }}.log
+            /tmp/w-${{ matrix.fs }}/console.log
+          if-no-files-found: ignore

@@ -506,8 +506,8 @@ func (s *Server) handleRequest(buf []byte) {
 		}
 		valid := le.Uint32(in[0:4])
 		size := int64(le.Uint64(in[16:24]))
-		atime := int64(le.Uint64(in[40:48]))
-		mtime := int64(le.Uint64(in[48:56]))
+		atime := int64(le.Uint64(in[32:40]))
+		mtime := int64(le.Uint64(in[40:48]))
 		mode := le.Uint32(in[68:72])
 		uid := le.Uint32(in[76:80])
 		gid := le.Uint32(in[80:84])
