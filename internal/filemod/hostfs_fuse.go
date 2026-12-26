@@ -31,6 +31,23 @@ func stripBfsPrompt(ln string) string {
 	return strings.TrimSpace(bfsPromptRe.ReplaceAllString(strings.TrimSpace(ln), ""))
 }
 
+// redoxErr maps redoxfs-tool failures to the errno the FUSE layer expects.
+func redoxErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	m := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(m, "no such file"), strings.Contains(m, "lookup"), strings.Contains(m, "not found"), strings.Contains(m, "enoent"):
+		return os.ErrNotExist
+	case strings.Contains(m, "permission"), strings.Contains(m, "eacces"), strings.Contains(m, "access"):
+		return os.ErrPermission
+	case strings.Contains(m, "exist"), strings.Contains(m, "eexist"):
+		return os.ErrExist
+	}
+	return err
+}
+
 func (b *hostFSBackend) Stat(p string) (fusefs.Attr, error) {
 	p = normPath(p)
 	if p == "/" {
@@ -39,7 +56,7 @@ func (b *hostFSBackend) Stat(p string) (fusefs.Attr, error) {
 	if b.h.kind == "redoxfs" {
 		out, err := b.h.redoxRun("stat", b.h.image, p)
 		if err != nil {
-			return fusefs.Attr{}, err
+			return fusefs.Attr{}, redoxErr(err)
 		}
 		cols := strings.Split(strings.TrimSpace(string(out)), "\t")
 		if len(cols) < 10 {
@@ -159,7 +176,7 @@ func (b *hostFSBackend) Readlink(p string) (string, error) {
 	if b.h.kind == "redoxfs" {
 		out, err := b.h.redoxRun("readlink", b.h.image, p)
 		if err != nil {
-			return "", err
+			return "", redoxErr(err)
 		}
 		return string(out), nil
 	}
@@ -182,7 +199,7 @@ func (b *hostFSBackend) List(p string) ([]fusefs.Entry, error) {
 	if b.h.kind == "redoxfs" {
 		out, err := b.h.redoxRun("ls", b.h.image, p)
 		if err != nil {
-			return nil, err
+			return nil, redoxErr(err)
 		}
 		var ents []fusefs.Entry
 		for _, ln := range strings.Split(string(out), "\n") {
@@ -316,7 +333,7 @@ func (b *hostFSBackend) Unlink(p string) error {
 	p = normPath(p)
 	if b.h.kind == "redoxfs" {
 		_, err := b.h.redoxRun("rm", b.h.image, p)
-		return err
+		return redoxErr(err)
 	}
 	_, err := b.h.bfsRun([]string{"rm " + b.h.bfsPath(p)}, true)
 	return err
@@ -326,7 +343,7 @@ func (b *hostFSBackend) Rmdir(p string) error {
 	p = normPath(p)
 	if b.h.kind == "redoxfs" {
 		_, err := b.h.redoxRun("rm", b.h.image, p)
-		return err
+		return redoxErr(err)
 	}
 	// bfs_shell has no rmdir; `rm -r` removes an empty dir too (refuses non-empty without -r).
 	_, err := b.h.bfsRun([]string{"rm -r " + b.h.bfsPath(p)}, true)
