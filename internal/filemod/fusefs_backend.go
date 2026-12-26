@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/easydev-org/easy-vm-filemod/internal/evrp"
@@ -18,6 +19,9 @@ import (
 type evrpBackend struct {
 	c       *evrp.Client
 	mountPt string
+
+	mu    sync.Mutex
+	links map[string]string // paths created as symlinks through this backend
 }
 
 // FUSEBackend returns a FUSE backend for the currently mounted target (after Mount).
@@ -34,7 +38,7 @@ func NewEVRPBackend(c *evrp.Client, mountPt string) fusefs.Backend {
 	if mountPt == "" {
 		mountPt = "/mnt"
 	}
-	return &evrpBackend{c: c, mountPt: mountPt}
+	return &evrpBackend{c: c, mountPt: mountPt, links: map[string]string{}}
 }
 
 func (b *evrpBackend) guestPath(p string) string {
@@ -58,6 +62,12 @@ func (b *evrpBackend) run(cmd string) (string, error) {
 }
 
 func (b *evrpBackend) Stat(path string) (fusefs.Attr, error) {
+	b.mu.Lock()
+	if target, ok := b.links[path]; ok {
+		b.mu.Unlock()
+		return fusefs.Attr{Size: uint64(len(target)), Mode: 0o120777, Nlink: 1, Blksize: 4096}, nil
+	}
+	b.mu.Unlock()
 	gp := b.guestPath(path)
 	st, err := b.c.StatRaw(gp)
 	if err != nil {
@@ -181,8 +191,13 @@ func (b *evrpBackend) Mkdir(path string, mode uint32) error {
 }
 
 func (b *evrpBackend) Unlink(path string) error {
-	_, err := b.run("rm -f " + shellQuote(b.guestPath(path)))
-	return err
+	if _, err := b.run("rm -f " + shellQuote(b.guestPath(path))); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	delete(b.links, path)
+	b.mu.Unlock()
+	return nil
 }
 
 func (b *evrpBackend) Rmdir(path string) error {
@@ -191,13 +206,26 @@ func (b *evrpBackend) Rmdir(path string) error {
 }
 
 func (b *evrpBackend) Rename(oldPath, newPath string) error {
-	_, err := b.run(fmt.Sprintf("mv %s %s", shellQuote(b.guestPath(oldPath)), shellQuote(b.guestPath(newPath))))
-	return err
+	if _, err := b.run(fmt.Sprintf("mv %s %s", shellQuote(b.guestPath(oldPath)), shellQuote(b.guestPath(newPath)))); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if t, ok := b.links[oldPath]; ok {
+		delete(b.links, oldPath)
+		b.links[newPath] = t
+	}
+	b.mu.Unlock()
+	return nil
 }
 
 func (b *evrpBackend) Symlink(target, path string) error {
-	_, err := b.run(fmt.Sprintf("ln -s %s %s", shellQuote(target), shellQuote(b.guestPath(path))))
-	return err
+	if _, err := b.run(fmt.Sprintf("ln -s %s %s", shellQuote(target), shellQuote(b.guestPath(path)))); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.links[path] = target
+	b.mu.Unlock()
+	return nil
 }
 
 func (b *evrpBackend) Link(oldPath, newPath string) error {
