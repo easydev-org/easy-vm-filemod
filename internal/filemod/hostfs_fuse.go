@@ -70,6 +70,8 @@ func (b *hostFSBackend) Stat(p string) (fusefs.Attr, error) {
 	}
 	base := path.Base(p)
 	isRootDir := p == "/"
+	var dirLine string
+	var dirFields []string
 	for _, ln := range strings.Split(out, "\n") {
 		ln = stripBfsPrompt(ln)
 		if ln == "" || strings.HasSuffix(ln, ":") || strings.HasPrefix(ln, "fssh:") || strings.HasPrefix(ln, "bfs:") || strings.HasPrefix(ln, "Error:") {
@@ -86,10 +88,25 @@ func (b *hostFSBackend) Stat(p string) (fusefs.Attr, error) {
 				name = left[len(left)-1]
 			}
 		}
+		if name == "." {
+			dirLine, dirFields = ln, f
+			continue
+		}
 		want := name == base || name == b.h.bfsPath(p) || name == p || (isRootDir && name == ".") || name == "/myfs"+p
 		if !want {
 			continue
 		}
+		return b.bfsAttrFromLine(ln, f, name)
+	}
+	if dirLine != "" && dirFields != nil && len(dirFields[0]) > 0 && dirFields[0][0] == 'd' {
+		// `ls <dir>` listed the directory's own "." entry: return the directory attributes.
+		return b.bfsAttrFromLine(dirLine, dirFields, ".")
+	}
+	return fusefs.Attr{}, os.ErrNotExist
+}
+
+func (b *hostFSBackend) bfsAttrFromLine(ln string, f []string, name string) (fusefs.Attr, error) {
+	{
 		perm := 0
 		for _, ch := range f[0] {
 			switch ch {
@@ -121,7 +138,6 @@ func (b *hostFSBackend) Stat(p string) (fusefs.Attr, error) {
 		}
 		return fusefs.Attr{Mode: modeType | pm, Size: size, UID: uint32(uid), GID: uint32(gid), Nlink: 1, Blksize: 2048}, nil
 	}
-	return fusefs.Attr{}, os.ErrNotExist
 }
 
 func parseBfsPerm(s string) uint32 {
