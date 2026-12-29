@@ -634,8 +634,31 @@ def _patch_illumos_ufs(path: pathlib.Path) -> None:
     sb[211] = 0  # fs_flags
     sb[212:214] = b"/\x00"
     d[8192:8192 + 8192] = sb
+    # makefs writes the last 16 bytes of each inode as a 4.4BSD inode tail (spare/uid/gid),
+    # but illumos reads them as ic_shadow/ic_uid/ic_gid/ic_oeftflag.  makefs leaves the
+    # build user's uid in what illumos sees as ic_shadow/ic_uid/ic_gid (e.g. 9/9 for uid 9),
+    # which makes the root mount fail with "Cannot mount root" / "Cannot find /devices".
+    # Rewrite the tail of every allocated inode from the old 16-bit ic_suid/ic_sgid.
+    ipg = struct.unpack_from("<i", sb, 184)[0]
+    ncg = struct.unpack_from("<i", sb, 44)[0]
+    fpg = struct.unpack_from("<i", sb, 188)[0]
+    fixed = 0
+    for cg in range(ncg):
+        base = cg * fpg * fsize + iblkno * fsize
+        for ino in range(ipg):
+            off = base + ino * 128
+            mode = struct.unpack_from("<H", d, off)[0]
+            if mode == 0:
+                continue
+            suid = struct.unpack_from("<H", d, off + 4)[0]
+            sgid = struct.unpack_from("<H", d, off + 6)[0]
+            struct.pack_into("<I", d, off + 112, 0)    # ic_shadow
+            struct.pack_into("<I", d, off + 116, suid)  # ic_uid (32-bit)
+            struct.pack_into("<I", d, off + 120, sgid)  # ic_gid (32-bit)
+            struct.pack_into("<I", d, off + 124, 0)    # ic_oeftflag
+            fixed += 1
     path.write_bytes(d)
-    say("illumos ufs: patched %d directories (struct direct, superblock)" % len(seen))
+    say("illumos ufs: patched %d directories (struct direct, superblock) + %d inode tails" % (len(seen), fixed))
 
 
 def _new_gpt(work: pathlib.Path, name: str, root_bytes: int, root_type: str = "8300",
@@ -751,7 +774,8 @@ def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
             o = end + fs
             continue
         if name == "etc/driver_aliases" and b"evcore " not in data:
-            data = data.rstrip(b"\n") + b'\nevcore "pci1af4,1043"\n'
+            data = data.rstrip(b"\n") + (b'\nevcore "pci1af4,1043"\n'
+                b'evcore "pci1af4,106a"\nevcore "pci1af4,106b"\n')
             nh = bytearray(h)
             nh[65:76] = b"%011o" % len(data)
             out += bytes(nh) + raw[o + 76:end] + data
@@ -1683,8 +1707,15 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
         ntm.write_text(ntm_txt.rstrip("\n") + "\nevcore 293\n")
     da = tree / "etc/driver_aliases"
     da_txt = da.read_text() if da.is_file() else ""
-    if "evcore " not in da_txt:
-        da.write_text(da_txt.rstrip("\n") + '\nevcore "pci1af4,1043"\n')
+    # Match easy-vm-virtio's virtio-serial (0x1043) and the evio-channel (0x106a) /
+    # evio-shmem (0x106b) functions (what easy-hypervisor offers instead of 0x1043).
+    for alias in ('pci1af4,1043', 'pci1af4,106a', 'pci1af4,106b'):
+        if ('evcore "%s"' % alias) not in da_txt:
+            da_txt = da_txt.rstrip("\n") + '\nevcore "%s"\n' % alias
+            da.write_text(da_txt)
+    # evio-channel RPC mode (EVRP over 0x106a instead of virtio-serial 0x1043): the driver
+    # checks the rpc_evio driver property, so provide kernel/drv/evcore.conf.
+    (tree / "kernel/drv/evcore.conf").write_text('rpc_evio=1;\n')
     for d in ("etc/svc/volatile/dladm", "etc/svc/volatile/ipadm", "etc/ipadm", "etc/dladm",
               "etc/dhcp", "etc/dev", "etc/devices", "dev", "devices", "proc", "tmp",
               "var/run", "var/log", "root", "mnt", "system/contract", "system/object",
