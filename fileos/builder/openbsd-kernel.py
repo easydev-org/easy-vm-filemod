@@ -123,9 +123,9 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
         # EASYFSMOD_MP: upstream GENERIC + the easy-vm-virtio Rust core (virtio-serial EVRP
         # driver `evcore` linked in; OpenBSD has no loadable kernel modules).  The shim sources
         # come from easy-vm-virtio (fetched from GitHub, cached in work) and the prebuilt
-        # target-spec Rust core object from the evcore-v1 release.
+        # target-spec Rust core object from the evcore-v4 release (evio-channel 106a/106b).
         repo = os.environ.get("EASYFSMOD_VIRTIO_REPO", "easydev-org/easy-vm-virtio")
-        ref = os.environ.get("EASYFSMOD_VIRTIO_REF", "main")
+        ref = os.environ.get("EASYFSMOD_VIRTIO_REF", "feat/evio")
         shim_base = "https://raw.githubusercontent.com/%s/%s/" % (repo, ref)
         shim_dir = work / "shims"
         shim_dir.mkdir(parents=True, exist_ok=True)
@@ -137,7 +137,7 @@ def build_kernel(work: pathlib.Path, *, version: str | None = None, mem_mib: int
                 _fetch(shim_base + rel, dest)
         core = shim_dir / "virtio_core_kmod.o"
         if not core.exists() or core.stat().st_size == 0:
-            rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v1")
+            rel = os.environ.get("EASYFSMOD_EVCORE_RELEASE", "evcore-v4")
             _fetch("https://github.com/easydev-org/easy-vm-filemod/releases/download/%s/evcore-openbsd-virtio_core_kmod.o" % rel, core)
         for src, dst in ((shim_dir / "evcore.c", "/tmp/evcore.c"),
                          (shim_dir / "evcore_abi.h", "/tmp/evcore_abi.h"),
