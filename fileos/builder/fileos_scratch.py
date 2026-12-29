@@ -542,8 +542,25 @@ def _patch_openbsd_ffs_oldformat(path: pathlib.Path) -> None:
     sb[209] = 1  # fs_clean
     sb[210] = 0  # fs_ronly
     d[8192:8192 + 8192] = sb
+    # makefs keeps the HOST uid/gid (e.g. 9) on every inode; the OpenBSD boot loader only
+    # trusts files owned by uid 0 (otherwise: "non-secure hd0a:/etc/boot.conf, will not
+    # proceed" and `set tty com0` never applies, leaving the kernel console on VGA).  Rewrite
+    # di_u.oldids (4..8) and di_uid/di_gid (112..120) to 0 for every allocated inode.
+    ipg = struct.unpack_from("<i", sb, 184)[0]
+    ncg = struct.unpack_from("<i", sb, 44)[0]
+    fpg = struct.unpack_from("<i", sb, 188)[0]
+    for cg in range(ncg):
+        base = cg * fpg * fsize + iblkno * fsize
+        for ino in range(ipg):
+            off = base + ino * 128
+            if off + 128 > len(d):
+                continue
+            if struct.unpack_from("<H", d, off)[0] == 0:
+                continue
+            struct.pack_into("<HH", d, off + 4, 0, 0)      # di_u.oldids (16-bit)
+            struct.pack_into("<II", d, off + 112, 0, 0)    # di_uid, di_gid (32-bit)
     path.write_bytes(d)
-    say("openbsd ffs: patched %d directories (d_type=0)" % len(seen))
+    say("openbsd ffs: patched %d directories (d_type=0) + uid/gid=0" % len(seen))
 
 
 def _patch_illumos_ufs(path: pathlib.Path) -> None:
