@@ -792,7 +792,8 @@ def _optimize_illumos_boot_archive(path: pathlib.Path) -> None:
             continue
         if name == "etc/driver_aliases" and b"evcore " not in data:
             data = data.rstrip(b"\n") + (b'\nevcore "pci1af4,1043"\n'
-                b'evcore "pci1af4,106a"\nevcore "pci1af4,106b"\n')
+                b'evcore "pci1af4,1044"\nevcore "pci1af4,1045"\n'
+                b'evcore "pci1af4,1052"\nevcore "pci1af4,106a"\nevcore "pci1af4,106b"\n')
             nh = bytearray(h)
             nh[65:76] = b"%011o" % len(data)
             out += bytes(nh) + raw[o + 76:end] + data
@@ -1726,7 +1727,8 @@ def build_illumos_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     da_txt = da.read_text() if da.is_file() else ""
     # Match easy-vm-virtio's virtio-serial (0x1043) and the evio-channel (0x106a) /
     # evio-shmem (0x106b) functions (what easy-hypervisor offers instead of 0x1043).
-    for alias in ('pci1af4,1043', 'pci1af4,106a', 'pci1af4,106b'):
+    for alias in ('pci1af4,1043', 'pci1af4,1044', 'pci1af4,1045', 'pci1af4,1052',
+                  'pci1af4,106a', 'pci1af4,106b'):
         if ('evcore "%s"' % alias) not in da_txt:
             da_txt = da_txt.rstrip("\n") + '\nevcore "%s"\n' % alias
             da.write_text(da_txt)
