@@ -1331,8 +1331,11 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(kernel, tree / "bsd")
     (tree / "bsd").chmod(0o755)
+    # The EFI loader reads the kernel through UEFI block I/O (sd0a); once the kernel boots,
+    # all virtio functions are claimed by evcore (no native vioblk), so the root filesystem
+    # is evio-blk0a.
     (tree / "etc/boot.conf").write_text("set tty com0\nboot sd0a:/bsd\n")
-    (tree / "etc/fstab").write_text("/dev/sd0a / ffs rw,wxallowed 0 1\n")
+    (tree / "etc/fstab").write_text("/dev/evio-blk0a / ffs rw,wxallowed 0 1\n")
     # OpenBSD has no tmpfs: mount_mfs is only used for /tmp; /etc, /var and /root stay on the
     # writable FFS root. Static dev nodes (0,0 console, 2,2 null) come from the makefs spec.
     _bsd_common_rc(tree, dev_mode="static", tmpfs="mfs", dhcp="dhcpleased", interface_guess="vio0",
@@ -1355,6 +1358,8 @@ def build_openbsd_scratch(work: pathlib.Path, agent: pathlib.Path, kernel: pathl
     with open(spec, "a") as f:
         f.write("./dev/sd0a type=block mode=0640 uid=0 gid=5 device=native,4,0\n")
         f.write("./dev/rsd0a type=char mode=0640 uid=0 gid=5 device=native,13,0\n")
+        f.write("./dev/evio-blk0a type=block mode=0640 uid=0 gid=5 device=native,19,0\n")
+        f.write("./dev/revio-blk0a type=char mode=0640 uid=0 gid=5 device=native,19,0\n")
     root_mib = 128
     rootimg = work / "openbsd-root.ffs"
     _makefs_ffs(work, rootimg, tree, version=1, size_mb=root_mib, free_files=20000, spec=spec)
